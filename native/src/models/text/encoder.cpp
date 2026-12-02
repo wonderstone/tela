@@ -9,6 +9,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "models/text/config.h"
+#include "models/text/embeddings.h"
 #include "models/text/layer.h"
 #include "models/text/tokenizer.h"
 #include "models/text/tokens.h"
@@ -137,7 +138,7 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
 }
 
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
-                 const std::byte* embed_table, std::span<const std::uint8_t> vision_keep) {
+                 const Embeddings& embeddings, std::span<const std::uint8_t> vision_keep) {
   const int base = s.rows;
   const auto table = rope(t);
   constexpr std::size_t pairs = head_dim / 2;
@@ -151,8 +152,7 @@ void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, b
       },
       [&](std::size_t r) {
         s.text.push_back(base + kept++);
-        const auto* row = reinterpret_cast<const __nv_bfloat16*>(embed_table + std::size_t(t.ids[r]) * row_bytes);
-        s.embeds.insert(s.embeds.end(), row, row + hidden);
+        embeddings.append(t.ids[r], s.embeds);
         s.rope.insert(s.rope.end(), table.begin() + r * pairs, table.begin() + (r + 1) * pairs);
       });
   for (std::size_t g = 0; g < t.grids.size(); ++g) {
@@ -719,10 +719,8 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     any_capture = any_capture || c.capture_saliency;
   }
   const TensorView& embed_view = e.file.at("model.embed_tokens.weight");
-  if (embed_view.dtype != Dtype::bf16)
-    throw std::runtime_error("text encoder: model.embed_tokens.weight must be BF16, got " +
-                             std::string(dtype_name(embed_view.dtype)));
-  const std::byte* table = embed_view.data;
+  constexpr std::string_view scale_key = "model.embed_tokens.weight_scale";
+  const Embeddings table(embed_view, embed_view.dtype == Dtype::i8 && e.file.has(scale_key) ? &e.file.at(scale_key) : nullptr);
   const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), save_prefix);
 
   for (std::size_t first = 0; first < clips.size(); first += step) {
