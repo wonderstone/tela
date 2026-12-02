@@ -360,6 +360,10 @@ int load_w4a4_blocks(Model& model, Load& l, Heap& scratch, const std::filesystem
 void export_self_contained_w4a4(const std::filesystem::path& checkpoint, const lora::Stack& stack,
                                 const std::filesystem::path& out_path, cudaStream_t stream,
                                 const W4A4LoadOptions& w4a4) {
+  for (const lora::Linear& projection : adaln_linears()) {
+    if (lora::factor_bytes(stack, lora::Apply::fold, projection.key) > 0)
+      throw std::runtime_error("W4A4 export does not support LoRA folding for " + projection.key);
+  }
   const auto t0 = Clock::now();
   const Safetensors file(checkpoint);
   const bool file_self_contained = is_self_contained_w4a4(file);

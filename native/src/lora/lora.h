@@ -40,6 +40,7 @@ struct Factors {
 struct Linear {
   std::string key;
   int rows = 0, cols = 0;
+  bool fold_only = false;
 };
 
 struct Stack {

@@ -36,6 +36,8 @@ struct Load {
   float* values = nullptr;
   void* stage = nullptr;
   void* factors = nullptr;
+  float* adaln_values = nullptr;
+  void* adaln_factors = nullptr;
 
   std::byte* block_stage = nullptr;
   std::size_t block_base_offset = 0;
@@ -71,7 +73,7 @@ void upload(const Load& l, void* to, const void* from, std::size_t bytes);
 void drain_uploader(const Load& l);
 
 template <class T>
-const T* upload(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
+T* upload(const Load& l, const std::string& name, const std::vector<std::int64_t>& shape) {
   constexpr Dtype target_dtype = std::is_same_v<T, float> ? Dtype::f32 : Dtype::bf16;
   const ResolvedTensor res = resolve_tensor(l, name);
   const TensorView& view = expect_float(*res.file, *res.path, res.name, shape);
@@ -86,9 +88,11 @@ const T* upload(const Load& l, const std::string& name, const std::vector<std::i
     read_into(*res.file, res.name, converted.data(), count);
     upload(l, to, converted.data(), bytes);
   }
-  return static_cast<const T*>(to);
+  return static_cast<T*>(to);
 }
 
+int reserve_adaln_fold(Load& l, Arena& scratch);
+const __nv_bfloat16* load_adaln(const Load& l, const lora::Linear& projection);
 const float* upload_adaln_bias(const Load& l, const std::string& name, std::int64_t count);
 linear::Weight wrap_weight(void* memory, linear::Format format, int rows, int cols);
 linear::Format check_linear(const Load& l, const lora::Linear& linear);

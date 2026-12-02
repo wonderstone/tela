@@ -149,6 +149,8 @@ Stack open(std::span<const File> files, std::span<const Linear> linears) {
         linear = by_key.find(std::string(dm_prefix) + std::string(canonical));
       if (linear == by_key.end())
         throw std::runtime_error(file.path.string() + ": tensor '" + name + "' (key '" + std::string(raw_key) + "') names no linear of the model");
+      if (file.apply == Apply::branch && linear->second->fold_only)
+        throw std::runtime_error(file.path.string() + ": key '" + std::string(raw_key) + "' requires :fold");
       if (kind == Kind::down) {
         check_factors(file, map, *linear->second, raw_key, pair);
       } else if (kind == Kind::up) {

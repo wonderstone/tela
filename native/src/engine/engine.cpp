@@ -336,7 +336,7 @@ void load_weights(h3_engine& e) {
   e.is_ready = false;
   const bool dwd_has_dit = has_dit_adapter_tensors(e.options.dwd_adapter);
   const std::vector<lora::File> eff = effective_loras(e.options, dwd_has_dit);
-  e.stack = lora::open(eff, model::linears());
+  e.stack = lora::open(eff, model::lora_targets());
   e.model.vram_budget = e.options.vram_budget;
   const std::vector<lora::File> fold_loras = loras_with(eff, lora::Apply::fold);
   model::W4A4LoadOptions w4a4_opts{
@@ -839,7 +839,7 @@ void set(h3_engine& e, const char* const* pairs, int count) {
     if (is_reload) {
       load_weights(e);
     } else {
-      if (is_rebranch) { e.stack = lora::open(next_eff, model::linears()); model::attach_branches(e.model, e.stack, e.stream); }
+      if (is_rebranch) { e.stack = lora::open(next_eff, model::lora_targets()); model::attach_branches(e.model, e.stack, e.stream); }
       if (is_ref_lora_changed) load_ref_lora(e);
       if (is_recache) e.cache = make_cache(e);
     }
@@ -937,7 +937,7 @@ void quantize_checkpoint(const char* const* options, int count, const char* out_
   ScopeGuard destroy_stream{[&] { if (stream) cudaStreamDestroy(stream); }};
   const bool dwd_has_dit = has_dit_adapter_tensors(opts.dwd_adapter);
   const std::vector<lora::File> eff_loras = effective_loras(opts, dwd_has_dit);
-  const lora::Stack stack = lora::open(eff_loras, model::linears());
+  const lora::Stack stack = lora::open(eff_loras, model::lora_targets());
   model::W4A4LoadOptions w4a4_opts{
       .w4a4_weights = opts.w4a4_weights, .act_scales = {}, .fold_loras = loras_with(eff_loras, lora::Apply::fold),
       .adapter_overlay = dwd_has_dit ? opts.dwd_adapter : fs::path{}, .vram_budget = opts.vram_budget,

@@ -427,6 +427,39 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear) {
   if (!factors.empty()) lora::fold(l.values, linear.rows, linear.cols, factors, l.stream);
 }
 
+int reserve_adaln_fold(Load& l, Arena& scratch) {
+  std::size_t value_bytes = 0, factor_bytes = 0;
+  int patched = 0;
+  for (const lora::Linear& projection : adaln_linears()) {
+    const std::size_t bytes = lora::factor_bytes(l.stack, lora::Apply::fold, projection.key);
+    if (bytes == 0) continue;
+    ++patched;
+    value_bytes = std::max(value_bytes, std::size_t(projection.rows) * projection.cols * sizeof(float));
+    factor_bytes = std::max(factor_bytes, bytes);
+  }
+  if (patched > 0) {
+    value_bytes = round_up(value_bytes, std::size_t(256));
+    scratch.resize(value_bytes + factor_bytes);
+    l.adaln_values = reinterpret_cast<float*>(scratch.at(0));
+    l.adaln_factors = scratch.at(value_bytes);
+  }
+  return patched;
+}
+
+const __nv_bfloat16* load_adaln(const Load& l, const lora::Linear& projection) {
+  auto* weights = upload<__nv_bfloat16>(l, strip_diffusion_prefix(projection.key) + ".weight",
+                                       {projection.rows, projection.cols});
+  if (lora::factor_bytes(l.stack, lora::Apply::fold, projection.key) == 0) return weights;
+  if (!l.adaln_values || !l.adaln_factors)
+    throw std::runtime_error("AdaLN fold scratch unavailable for " + projection.key);
+  const linear::Weight weight{.codes = weights, .rows = projection.rows, .cols = projection.cols};
+  linear::bf16::dequantize_weight(weight, l.adaln_values, l.stream);
+  const auto factors = lora::read_factors(l.stack, lora::Apply::fold, projection.key, l.adaln_factors, l.stream);
+  lora::fold(l.adaln_values, projection.rows, projection.cols, factors, l.stream);
+  linear::bf16::quantize_weight(l.adaln_values, weight, l.stream);
+  return weights;
+}
+
 std::size_t block_header_bytes() {
   std::size_t off = 0;
   auto add = [&](std::size_t b) { off = round_up(off, std::size_t(256)) + b; };
@@ -446,7 +479,7 @@ void load_block_header(const Load& l, int i, Block& block) {
   block.norm2 = upload<bf16>(l, at + "norm2.weight", {hidden});
   block.q_norm = upload<bf16>(l, at + "attn.q_norm.weight", {head_dim});
   block.k_norm = upload<bf16>(l, at + "attn.k_norm.weight", {head_dim});
-  block.adaln = upload<bf16>(l, at + "adaln_proj.linear.weight", {adaln_rows, curve_dim});
+  block.adaln = load_adaln(l, adaln_linears()[i]);
   block.adaln_bias = upload_adaln_bias(l, at + "adaln_proj.linear.bias", adaln_rows);
 }
 
@@ -633,7 +666,7 @@ void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weig
     w.audio_patch_bias = detail::upload<float>(l, "audio_patch_proj.bias", {hidden});
   }
   w.head_norm = detail::upload<bf16>(l, "final_layer.norm.weight", {hidden});
-  w.head_adaln = detail::upload<bf16>(l, "final_layer.adaln_proj.linear.weight", {2 * hidden, curve_dim});
+  w.head_adaln = detail::load_adaln(l, adaln_linears().back());
   w.head_adaln_bias = detail::upload_adaln_bias(l, "final_layer.adaln_proj.linear.bias", 2 * hidden);
   if (w.pdd_steps <= 1) {
     w.video_head = detail::upload<bf16>(l, "final_layer.video_out.weight", {video_in, hidden});
@@ -797,6 +830,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   model.vram_budget = w4a4.vram_budget;
   Weights& w = model.weights = {};
 
+  Arena adaln_scratch;
+  const int adaln_patched = detail::reserve_adaln_fold(l, adaln_scratch);
   const std::vector<lora::Linear> linears = model::linears();
   const ResidencyPlan plan = plan_dit_residency(model, l, linears, stack, w4a4, self_contained);
   load_non_block_weights(file, l, w);
@@ -844,6 +879,8 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
   }
   uploader.drain();
   gpu::sync_setup(stream);
+  if (adaln_patched > 0)
+    log("lora_fold", std::format("folded {} AdaLN projections", adaln_patched));
 }
 
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {

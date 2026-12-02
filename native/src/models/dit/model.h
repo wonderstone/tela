@@ -182,6 +182,8 @@ struct Model {
 };
 
 std::vector<lora::Linear> linears();
+std::span<const lora::Linear> adaln_linears();
+std::vector<lora::Linear> lora_targets();
 
 using CalibrateProgress = std::function<void(int done, int total, double elapsed_ms, std::string_view key)>;
 
