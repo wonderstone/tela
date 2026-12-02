@@ -1,4 +1,5 @@
 #include "models/dit/dwd_head.h"
+#include "models/dit/convrot.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -39,7 +40,6 @@ constexpr int k_reg_tokens = 4, k_global = k_reg_tokens + 1;
 constexpr int k_block_t = 5, k_window = 16, k_time_shift = 2, k_ring = 2;
 constexpr int k_rope_pairs = 24;
 constexpr float k_rope_theta = 100.f, k_dit_norm_eps = 1e-5f, k_dec_eps = 1e-5f;
-constexpr std::string_view k_convrot_quant = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 
 __device__ __constant__ float k_color_mean[3] = {-0.03f, -0.088f, -0.188f};
 __device__ __constant__ float k_color_std[3] = {0.458f, 0.448f, 0.45f};
@@ -461,7 +461,7 @@ bool is_int8_linear(const Safetensors& st, const std::string& prefix) {
   if (!st.has(prefix + ".comfy_quant")) return false;
   if (st.at(prefix + ".weight").dtype != Dtype::i8) return false;
   const TensorView& cq = st.at(prefix + ".comfy_quant");
-  if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes) != k_convrot_quant)
+  if (!detail::is_convrot256(cq))
     throw std::runtime_error("dwd_head: " + prefix + ".comfy_quant is not ConvRot-256 int8_tensorwise");
   return true;
 }

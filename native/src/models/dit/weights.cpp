@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "models/dit/weights_internal.h"
+#include "models/dit/convrot.h"
 
 #include <cuda_fp16.h>
 #include <nlohmann/json.hpp>
@@ -27,6 +28,18 @@
 namespace h3::model {
 
 namespace detail {
+
+bool is_convrot256(const TensorView& descriptor) {
+  if (descriptor.dtype != Dtype::u8 || descriptor.shape.size() != 1 || descriptor.bytes == 0) return false;
+  const auto* data = reinterpret_cast<const char*>(descriptor.data);
+  const auto j = nlohmann::json::parse(data, data + descriptor.bytes, nullptr, false);
+  if (!j.is_object() || !j.contains("format") || j.at("format") != "int8_tensorwise" ||
+      !j.contains("convrot") || j.at("convrot") != true || !j.contains("convrot_groupsize")) return false;
+  const auto& group = j.at("convrot_groupsize");
+  // Physical per-row F32 scale shape is checked alongside the weight.
+  return group.is_number_integer() && group == 256 && (!j.contains("per_row") || j.at("per_row") == true);
+}
+
 
 class PinnedUploader {
  public:
@@ -174,7 +187,6 @@ namespace {
 
 using linear::Format;
 
-constexpr std::string_view quant_text = R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 constexpr std::int64_t adaln_rows = 6 * modalities * hidden;
 
 std::string shape_text(const std::vector<std::int64_t>& shape) {
@@ -390,8 +402,8 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   expect(*res.file, *res.path, res.name, Dtype::i8, shape);
   expect(*res.file, *res.path, stem + ".weight_scale", Dtype::f32, {linear.rows, 1});
   const TensorView& quant = res.file->at(stem + ".comfy_quant");
-  if (std::string_view(reinterpret_cast<const char*>(quant.data), quant.bytes) != quant_text)
-    throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant is not " + std::string(quant_text));
+  if (!is_convrot256(quant))
+    throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant requires ConvRot-256 int8_tensorwise");
   return Format::int8;
 }
 
