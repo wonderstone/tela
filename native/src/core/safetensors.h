@@ -65,4 +65,39 @@ std::vector<T> read_as(const Safetensors& file, std::string_view name) {
 
 void write_safetensors(const std::filesystem::path& file, std::span<const std::pair<std::string, TensorView>> tensors);
 
+class ShardedSafetensors {
+ public:
+  explicit ShardedSafetensors(const std::filesystem::path& path);
+  ~ShardedSafetensors() = default;
+  ShardedSafetensors(const ShardedSafetensors&) = delete;
+  ShardedSafetensors& operator=(const ShardedSafetensors&) = delete;
+  ShardedSafetensors(ShardedSafetensors&&) noexcept = default;
+
+  bool has(std::string_view name) const;
+  const TensorView& at(std::string_view name) const;
+  const std::vector<std::string>& names() const { return names_; }
+  void advise_dontneed() const noexcept;
+
+ private:
+  std::filesystem::path root_;
+  std::vector<Safetensors> shards_;
+  std::vector<std::string> names_;
+  std::unordered_map<std::string, std::size_t> shard_of_;
+};
+
+void read_into(const ShardedSafetensors& file, std::string_view name, float* dst, std::size_t count);
+void read_into(const ShardedSafetensors& file, std::string_view name, __half* dst, std::size_t count);
+void read_into(const ShardedSafetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count);
+void read_into(const ShardedSafetensors& file, std::string_view name, std::int8_t* dst, std::size_t count);
+
+template <class T>
+std::vector<T> read_as(const ShardedSafetensors& file, std::string_view name) {
+  const TensorView& v = file.at(name);
+  std::size_t count = 1;
+  for (std::int64_t d : v.shape) count *= static_cast<std::size_t>(d);
+  std::vector<T> out(count);
+  read_into(file, name, out.data(), count);
+  return out;
+}
+
 }

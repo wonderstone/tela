@@ -235,5 +235,151 @@ void read_into(const Safetensors& file, std::string_view name, std::int8_t* dst,
   std::memcpy(dst, v.data, v.bytes);
 }
 
+namespace {
+
+void read_view_into(const TensorView& v, std::string_view name, float* dst, std::size_t count) {
+  if (v.dtype == Dtype::f32) {
+    if (v.bytes != count * 4) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    std::memcpy(dst, v.data, v.bytes);
+  } else if (v.dtype == Dtype::f16) {
+    if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const __half*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __half2float(src[i]);
+  } else if (v.dtype == Dtype::bf16) {
+    if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(src[i]);
+  } else {
+    throw std::runtime_error(std::string(name) + ": unsupported dtype for float read");
+  }
+}
+
+void read_view_into(const TensorView& v, std::string_view name, __half* dst, std::size_t count) {
+  if (v.dtype == Dtype::f16) {
+    if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    std::memcpy(dst, v.data, v.bytes);
+  } else if (v.dtype == Dtype::f32) {
+    if (v.bytes != count * 4) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const float*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(src[i]);
+  } else if (v.dtype == Dtype::bf16) {
+    if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(__bfloat162float(src[i]));
+  } else {
+    throw std::runtime_error(std::string(name) + ": unsupported dtype for fp16 read");
+  }
+}
+
+void read_view_into(const TensorView& v, std::string_view name, __nv_bfloat16* dst, std::size_t count) {
+  if (v.dtype == Dtype::bf16) {
+    if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    std::memcpy(dst, v.data, v.bytes);
+  } else if (v.dtype == Dtype::f32) {
+    if (v.bytes != count * 4) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const float*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(src[i]);
+  } else if (v.dtype == Dtype::f16) {
+    if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const __half*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(src[i]));
+  } else {
+    throw std::runtime_error(std::string(name) + ": unsupported dtype for bf16 read");
+  }
+}
+
+void read_view_into(const TensorView& v, std::string_view name, std::int8_t* dst, std::size_t count) {
+  if (v.dtype != Dtype::i8) throw std::runtime_error(std::string(name) + ": expected I8 tensor");
+  if (v.bytes != count) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+  std::memcpy(dst, v.data, v.bytes);
+}
+
+}
+
+ShardedSafetensors::ShardedSafetensors(const std::filesystem::path& path) : root_(path) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> shard_files;
+  if (fs::is_regular_file(path) && path.extension() == ".safetensors") {
+    shard_files.push_back(path);
+  } else {
+    fs::path index_file;
+    fs::path dir = fs::is_directory(path) ? path : path.parent_path();
+    if (fs::is_regular_file(path) && path.extension() == ".json") {
+      index_file = path;
+    } else if (fs::is_directory(path)) {
+      for (const auto& entry : fs::directory_iterator(path)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string fn = entry.path().filename().string();
+        if (fn.ends_with(".safetensors.index.json")) {
+          index_file = entry.path();
+          break;
+        }
+      }
+    }
+    if (!index_file.empty()) {
+      std::ifstream in(index_file);
+      if (!in) fail(index_file, "cannot open safetensors index");
+      const auto j = nlohmann::json::parse(in, nullptr, false);
+      if (!j.is_object() || !j.contains("weight_map") || !j["weight_map"].is_object())
+        fail(index_file, "malformed safetensors index (missing weight_map)");
+      std::unordered_map<std::string, std::size_t> seen;
+      for (const auto& [k, v] : j["weight_map"].items()) {
+        if (!v.is_string()) fail(index_file, "non-string shard filename in weight_map");
+        const std::string rel = v.get<std::string>();
+        if (seen.find(rel) == seen.end()) {
+          seen.emplace(rel, shard_files.size());
+          shard_files.push_back(dir / rel);
+        }
+      }
+      std::sort(shard_files.begin(), shard_files.end());
+    } else if (fs::is_directory(path)) {
+      for (const auto& entry : fs::directory_iterator(path)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".safetensors")
+          shard_files.push_back(entry.path());
+      }
+      std::sort(shard_files.begin(), shard_files.end());
+    }
+  }
+  if (shard_files.empty()) fail(path, "no safetensors shards found");
+
+  shards_.reserve(shard_files.size());
+  for (std::size_t si = 0; si < shard_files.size(); ++si) {
+    shards_.emplace_back(shard_files[si]);
+    for (const std::string& name : shards_.back().names()) {
+      if (shard_of_.find(name) == shard_of_.end()) {
+        shard_of_.emplace(name, si);
+        names_.push_back(name);
+      }
+    }
+  }
+}
+
+bool ShardedSafetensors::has(std::string_view name) const {
+  return shard_of_.find(std::string(name)) != shard_of_.end();
+}
+
+const TensorView& ShardedSafetensors::at(std::string_view name) const {
+  const auto it = shard_of_.find(std::string(name));
+  if (it == shard_of_.end()) fail(root_, "no tensor " + std::string(name));
+  return shards_[it->second].at(name);
+}
+
+void ShardedSafetensors::advise_dontneed() const noexcept {
+  for (const auto& s : shards_) s.advise_dontneed();
+}
+
+void read_into(const ShardedSafetensors& file, std::string_view name, float* dst, std::size_t count) {
+  read_view_into(file.at(name), name, dst, count);
+}
+void read_into(const ShardedSafetensors& file, std::string_view name, __half* dst, std::size_t count) {
+  read_view_into(file.at(name), name, dst, count);
+}
+void read_into(const ShardedSafetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count) {
+  read_view_into(file.at(name), name, dst, count);
+}
+void read_into(const ShardedSafetensors& file, std::string_view name, std::int8_t* dst, std::size_t count) {
+  read_view_into(file.at(name), name, dst, count);
+}
+
 }
 

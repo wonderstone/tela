@@ -3,6 +3,7 @@
 #include "doctor.h"
 #include "engine/media.h"
 #include "h3/engine.h"
+#include "longcat_cli.h"
 #include "preview.h"
 #include "serve.h"
 
@@ -195,6 +196,29 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "qwen21-allow-root") {
       cfg.qwen21.enabled = true;
       cfg.qwen21.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "longcat") {
+      cfg.longcat.enabled = true;
+    } else if (key == "longcat-model-dir") {
+      cfg.longcat.enabled = true;
+      cfg.longcat.model_dir = cur.need(key, eq);
+    } else if (key == "longcat-vae") {
+      cfg.longcat.enabled = true;
+      cfg.longcat.vae_path = cur.need(key, eq);
+    } else if (key == "longcat-lora-a") {
+      cfg.longcat.enabled = true;
+      cfg.longcat.lora_a_path = cur.need(key, eq);
+    } else if (key == "longcat-lora-b") {
+      cfg.longcat.enabled = true;
+      cfg.longcat.lora_b_path = cur.need(key, eq);
+    } else if (key == "longcat-fold-lora") {
+      cfg.longcat.enabled = true;
+      cfg.longcat.fold_lora = true;
+    } else if (key == "longcat-v16") {
+      cfg.longcat.enabled = true;
+      cfg.longcat.is_v16 = true;
+    } else if (key == "longcat-allow-root") {
+      cfg.longcat.enabled = true;
+      cfg.longcat.allowed_roots.push_back(cur.need(key, eq));
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   return cfg;
@@ -427,7 +451,8 @@ int main(int argc, char** argv) {
     if (cmd == "serve") return cli::run_serve(parse_serve(rest));
     if (cmd == "doctor") return cli::run_doctor(rest);
     if (cmd == "quantize") return run_quantize(parse_quantize(rest));
-    usage("the command is `render`, `serve`, `doctor`, or `quantize`");
+    if (cmd == "longcat") return cli::run_longcat(rest);
+    usage("the command is `render`, `serve`, `doctor`, `quantize`, or `longcat`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

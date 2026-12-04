@@ -2,6 +2,7 @@
 
 #include "core/parse.h"
 #include "engine/media.h"
+#include "longcat_serve.h"
 #include "qwen21_serve.h"
 #include "h3/engine.h"
 
@@ -33,6 +34,7 @@ struct ServeConfig {
   int port = 8765, device = 0;
   std::vector<std::string> engine_options;
   Qwen21ServeConfig qwen21;
+  LongCatServeConfig longcat;
 };
 
 struct HttpRequest {
