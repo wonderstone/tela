@@ -133,7 +133,7 @@ HttpRequest read_http(Socket fd) {
     if (buf.size() > k_max_headers && hdr_end == std::string::npos) throw std::runtime_error("HTTP headers too large");
   }
   HttpRequest req = parse_http_request(buf);
-  if (req.method == "POST" && req.path != "/free" && !req.has_content_length)
+  if (req.method == "POST" && req.path != "/free" && req.path != "/v1/qwen21/unload" && !req.has_content_length)
     throw std::runtime_error("POST request requires Content-Length header");
   if (req.content_length > k_max_body) throw std::runtime_error("HTTP body exceeds 16 MiB limit");
   while (req.body.size() < req.content_length) {
@@ -153,6 +153,7 @@ struct ServerState {
   std::vector<std::string> base_options, last_options;
   std::mutex render_mu;
   std::atomic<std::uint64_t> renders{0};
+  std::unique_ptr<Qwen21Server, Qwen21ServerDeleter> qwen21_srv;
 };
 
 std::pair<std::uint64_t, std::uint64_t> vram_mb(int device) {
@@ -260,6 +261,20 @@ void handle_client(Socket client_fd, ServerState& st) {
   set_sock_timeout(client_fd, SO_SNDTIMEO, k_io_deadline_s);
   try {
     const HttpRequest req = read_http(client_fd);
+    if (st.qwen21_srv) {
+      if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/qwen21/health")) {
+        send_json(client_fd, 200, "OK", qwen21_health(*st.qwen21_srv, st.device, st.gpu_name));
+      } else if (req.method == "POST" && (req.path == "/free" || req.path == "/v1/qwen21/unload")) {
+        send_json(client_fd, 200, "OK", qwen21_unload(*st.qwen21_srv, st.device));
+      } else if (req.method == "POST" && req.path == "/v1/qwen21/generate") {
+        try { send_json(client_fd, 200, "OK", qwen21_generate(*st.qwen21_srv, req.body, st.device)); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else {
+        send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "not found"}});
+      }
+      return;
+    }
     if (req.method == "GET" && req.path == "/health") {
       const auto [free_mb, total_mb] = vram_mb(st.device);
       send_json(client_fd, 200, "OK",
@@ -381,12 +396,16 @@ int run_serve(const ServeConfig& cfg) {
   st.base_options.insert(st.base_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
   st.last_options = st.base_options;
 
-  std::vector<const char*> ptrs;
-  ptrs.reserve(st.base_options.size());
-  for (const std::string& o : st.base_options) ptrs.push_back(o.c_str());
-  st.engine = h3_open(ptrs.data(), int(ptrs.size()));
-  if (!st.engine) throw std::runtime_error(h3_error(nullptr));
   struct EngineGuard { h3_engine*& p; ~EngineGuard() { if (p) h3_close(p); } } eng_guard{st.engine};
+  if (cfg.qwen21.enabled) {
+    st.qwen21_srv = create_qwen21_server(cfg.qwen21, cfg.device);
+  } else {
+    std::vector<const char*> ptrs;
+    ptrs.reserve(st.base_options.size());
+    for (const std::string& o : st.base_options) ptrs.push_back(o.c_str());
+    st.engine = h3_open(ptrs.data(), int(ptrs.size()));
+    if (!st.engine) throw std::runtime_error(h3_error(nullptr));
+  }
 
   cudaDeviceProp props{};
   st.gpu_name = (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) ? parse::clean_gpu_name(props.name) : "CUDA GPU";

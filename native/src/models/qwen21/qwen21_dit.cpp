@@ -138,11 +138,19 @@ SequencePlan build_sequence_plan(int txt_len, const std::vector<std::pair<int, i
     throw std::invalid_argument("qwen21_dit::build_sequence_plan: invalid dimensions");
   }
   const int num_refs = static_cast<int>(ref_hw.size());
+  for (const auto& [rh, rw] : ref_hw) {
+    if (rh <= 0 || rw <= 0) {
+      throw std::invalid_argument("qwen21_dit::build_sequence_plan: reference dimensions must be > 0");
+    }
+  }
   std::vector<int> slots;
   slots.reserve(static_cast<std::size_t>(num_refs));
   for (int i = 0; i < num_refs; ++i) {
     int s = (i < static_cast<int>(image_slots.size())) ? image_slots[static_cast<std::size_t>(i)] : txt_len;
     s = std::clamp(s, 0, txt_len);
+    if (!slots.empty() && s < slots.back()) {
+      throw std::invalid_argument("qwen21_dit::build_sequence_plan: image_slots must be non-decreasing");
+    }
     slots.push_back(s);
   }
   std::vector<int> bounds;
@@ -255,8 +263,12 @@ void Qwen21DiT::load(const std::filesystem::path& path, cudaStream_t stream) {
       const std::string skey = key.substr(0, key.size() - 6) + "weight_scale";
       const auto& ts = st.at(pfx + skey);
       if (ts.dtype != Dtype::f32) throw std::runtime_error("qwen21_dit::load: expected F32 scale for " + skey);
-      (void)sz.alloc<std::byte>(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
-      (void)sz.alloc<std::byte>(static_cast<std::size_t>(rows) * sizeof(float));
+      const std::size_t w_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+      const std::size_t s_bytes = static_cast<std::size_t>(rows) * sizeof(float);
+      if (t.bytes != w_bytes) throw std::runtime_error("qwen21_dit::load: I8 weight size mismatch for " + key);
+      if (ts.bytes != s_bytes) throw std::runtime_error("qwen21_dit::load: scale size mismatch for " + skey);
+      (void)sz.alloc<std::byte>(w_bytes);
+      (void)sz.alloc<std::byte>(s_bytes);
     } else {
       plan_bf16(key, rows, cols);
     }
@@ -338,12 +350,19 @@ void Qwen21DiT::load(const std::filesystem::path& path, cudaStream_t stream) {
   gpu::sync_download(stream);
 }
 
+void Qwen21DiT::unload() {
+  blocks.clear();
+  weight_arena.release();
+  scratch_arena.release();
+}
+
 void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len,
                                    const std::vector<RefLatentView>& refs,
                                    const std::vector<int>& image_slots,
                                    int target_h, int target_w,
                                    PrefixCache& out_cache, SequencePlan& out_plan,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream,
+                                   const LoraStack* lora) {
   std::vector<std::pair<int, int>> ref_hw;
   ref_hw.reserve(refs.size());
   int max_ref_hw = 0;
@@ -398,10 +417,12 @@ void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len
   (void)ssz.alloc<std::byte>(plen_s * d * sizeof(__nv_bfloat16));              // attn_out / tmp_out
   (void)ssz.alloc<std::byte>(plen_s * d * sizeof(__nv_bfloat16));              // norm_buf
   (void)ssz.alloc<std::byte>(plen_s * h_mlp * sizeof(__nv_bfloat16));          // mlp_mid
+  const bool need_gate_up_buf = (block_format != linear::Format::int8) || (lora != nullptr && lora->has_any_gate_up());
   if (block_format == linear::Format::int8) {
     (void)ssz.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, plen, cfg.inner_dim));
     (void)ssz.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, plen, cfg.mlp_hidden));
-  } else {
+  }
+  if (need_gate_up_buf) {
     (void)ssz.alloc<std::byte>(plen_s * 2 * h_mlp * sizeof(__nv_bfloat16));    // mlp_gate_up
   }
   const bool need_seg_prefix = (out_plan.prefix_segments.size() > 1);
@@ -409,7 +430,10 @@ void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len
     (void)ssz.alloc<std::byte>(layer_kv_bytes);                                // seg_prefix_kv
   }
 
-  if (scratch_arena.capacity() < ssz.bytes()) scratch_arena.resize(ssz.bytes());
+  if (scratch_arena.capacity() < ssz.bytes()) {
+    if (scratch_arena.capacity() > 0) gpu::sync_download(stream);
+    scratch_arena.resize(ssz.bytes());
+  }
   Bump sc = Bump::over(scratch_arena.at(0), scratch_arena.capacity());
 
   auto* t_emb = reinterpret_cast<__nv_bfloat16*>(sc.alloc<std::byte>(256 * sizeof(__nv_bfloat16)));
@@ -433,7 +457,8 @@ void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len
   if (block_format == linear::Format::int8) {
     coded_d = sc.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, plen, cfg.inner_dim));
     coded_mlp = sc.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, plen, cfg.mlp_hidden));
-  } else {
+  }
+  if (need_gate_up_buf) {
     mlp_gate_up = reinterpret_cast<__nv_bfloat16*>(sc.alloc<std::byte>(plen_s * 2 * h_mlp * sizeof(__nv_bfloat16)));
   }
   __nv_bfloat16* seg_prefix_kv = need_seg_prefix
@@ -482,8 +507,10 @@ void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len
   // 4. Run 32 transformer blocks on prefix, caching K/V per layer
   for (int li = 0; li < cfg.num_layers; ++li) {
     const auto& blk = blocks[static_cast<std::size_t>(li)];
+    const bool has_qkv_lora = (lora != nullptr && lora->has_block_qkv(li));
     if (block_format == linear::Format::int8) {
-      const auto cqkv = ops::layernorm_mod_h256_quantize(h, scale1, plen, cfg.inner_dim, cfg.eps, coded_d, stream);
+      const auto cqkv = ops::layernorm_mod_h256_quantize(
+          h, scale1, plen, cfg.inner_dim, cfg.eps, coded_d, stream, has_qkv_lora ? norm_buf : nullptr);
       linear::int8::multiply(cqkv, blk.to_q, q, stream);
       linear::int8::multiply(cqkv, blk.to_k, k, stream);
       linear::int8::multiply(cqkv, blk.to_v, v, stream);
@@ -492,6 +519,11 @@ void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len
       bf16_linear(blk.to_q, norm_buf, q, plen, stream);
       bf16_linear(blk.to_k, norm_buf, k, plen, stream);
       bf16_linear(blk.to_v, norm_buf, v, plen, stream);
+    }
+    if (has_qkv_lora) {
+      lora->apply(li, LoraTarget::to_q, norm_buf, q, plen, cfg.inner_dim, stream);
+      lora->apply(li, LoraTarget::to_k, norm_buf, k, plen, cfg.inner_dim, stream);
+      lora->apply(li, LoraTarget::to_v, norm_buf, v, plen, cfg.inner_dim, stream);
     }
 
     ops::qk_rmsnorm_rope_cache_bf16(q, k, v, blk.norm_q, blk.norm_k, prefix_rope, plen, cfg.num_heads, cfg.eps,
@@ -530,19 +562,36 @@ void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len
     } else {
       bf16_linear(blk.to_out, attn_out, norm_buf, plen, stream);
     }
+    if (lora != nullptr && lora->has_block_target(li, LoraTarget::to_out)) {
+      lora->apply(li, LoraTarget::to_out, attn_out, norm_buf, plen, cfg.inner_dim, stream);
+    }
     ops::residual_gate_add_bf16(h, norm_buf, gate1, plen, cfg.inner_dim, stream);
 
     // MLP
+    const bool has_gu_lora = (lora != nullptr && lora->has_block_target(li, LoraTarget::gate_up));
     if (block_format == linear::Format::int8) {
-      const auto cmlp = ops::layernorm_mod_h256_quantize(h, scale2, plen, cfg.inner_dim, cfg.eps, coded_d, stream);
-      linear::int8::multiply_swiglu(cmlp, blk.gate_up, mlp_mid, stream);
+      const auto cmlp = ops::layernorm_mod_h256_quantize(
+          h, scale2, plen, cfg.inner_dim, cfg.eps, coded_d, stream, has_gu_lora ? norm_buf : nullptr);
+      if (has_gu_lora) {
+        linear::int8::multiply(cmlp, blk.gate_up, mlp_gate_up, stream);
+        lora->apply(li, LoraTarget::gate_up, norm_buf, mlp_gate_up, plen, 2 * cfg.mlp_hidden, stream);
+        ops::swiglu_split_bf16(mlp_gate_up, mlp_mid, plen, cfg.mlp_hidden, stream);
+      } else {
+        linear::int8::multiply_swiglu(cmlp, blk.gate_up, mlp_mid, stream);
+      }
       const auto cmid = linear::int8::quantize(linear::Input::plain, mlp_mid, plen, cfg.mlp_hidden, coded_mlp, stream);
       linear::int8::multiply(cmid, blk.mlp_out, norm_buf, stream);
     } else {
       ops::layernorm_mod_bf16(h, scale2, norm_buf, plen, cfg.inner_dim, cfg.eps, stream);
       bf16_linear(blk.gate_up, norm_buf, mlp_gate_up, plen, stream);
+      if (has_gu_lora) {
+        lora->apply(li, LoraTarget::gate_up, norm_buf, mlp_gate_up, plen, 2 * cfg.mlp_hidden, stream);
+      }
       ops::swiglu_split_bf16(mlp_gate_up, mlp_mid, plen, cfg.mlp_hidden, stream);
       bf16_linear(blk.mlp_out, mlp_mid, norm_buf, plen, stream);
+    }
+    if (lora != nullptr && lora->has_block_target(li, LoraTarget::mlp_out)) {
+      lora->apply(li, LoraTarget::mlp_out, mlp_mid, norm_buf, plen, cfg.inner_dim, stream);
     }
     ops::residual_gate_add_bf16(h, norm_buf, gate2, plen, cfg.inner_dim, stream);
   }
@@ -550,10 +599,14 @@ void Qwen21DiT::build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len
 
 void Qwen21DiT::forward_target(const __nv_bfloat16* x_nchw, int target_h, int target_w, float timestep,
                                const PrefixCache& cache, const SequencePlan& plan,
-                               __nv_bfloat16* out_nchw, cudaStream_t stream) {
+                               __nv_bfloat16* out_nchw, cudaStream_t stream,
+                               const LoraStack* lora) {
   const int hw = target_h * target_w;
   if (hw != plan.target_len) {
     throw std::invalid_argument("qwen21_dit::forward_target: target_h*target_w != plan.target_len");
+  }
+  if (cache.prefix_len != plan.prefix_len) {
+    throw std::invalid_argument("qwen21_dit::forward_target: cache.prefix_len != plan.prefix_len");
   }
   const std::size_t d = static_cast<std::size_t>(cfg.inner_dim);
   const std::size_t h_mlp = static_cast<std::size_t>(cfg.mlp_hidden);
@@ -574,14 +627,19 @@ void Qwen21DiT::forward_target(const __nv_bfloat16* x_nchw, int target_h, int ta
   (void)ssz.alloc<std::byte>(hw_s * d * sizeof(__nv_bfloat16));                    // attn_out
   (void)ssz.alloc<std::byte>(hw_s * d * sizeof(__nv_bfloat16));                    // norm_buf
   (void)ssz.alloc<std::byte>(hw_s * h_mlp * sizeof(__nv_bfloat16));                // mlp_mid
+  const bool need_gate_up_buf = (block_format != linear::Format::int8) || (lora != nullptr && lora->has_any_gate_up());
   if (block_format == linear::Format::int8) {
     (void)ssz.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, hw, cfg.inner_dim));
     (void)ssz.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, hw, cfg.mlp_hidden));
-  } else {
+  }
+  if (need_gate_up_buf) {
     (void)ssz.alloc<std::byte>(hw_s * 2 * h_mlp * sizeof(__nv_bfloat16));          // mlp_gate_up
   }
 
-  if (scratch_arena.capacity() < ssz.bytes()) scratch_arena.resize(ssz.bytes());
+  if (scratch_arena.capacity() < ssz.bytes()) {
+    if (scratch_arena.capacity() > 0) gpu::sync_download(stream);
+    scratch_arena.resize(ssz.bytes());
+  }
   Bump sc = Bump::over(scratch_arena.at(0), scratch_arena.capacity());
 
   auto* t_emb = reinterpret_cast<__nv_bfloat16*>(sc.alloc<std::byte>(256 * sizeof(__nv_bfloat16)));
@@ -604,7 +662,8 @@ void Qwen21DiT::forward_target(const __nv_bfloat16* x_nchw, int target_h, int ta
   if (block_format == linear::Format::int8) {
     coded_d = sc.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, hw, cfg.inner_dim));
     coded_mlp = sc.alloc<std::byte>(linear::int8::coded_bytes(linear::Input::plain, hw, cfg.mlp_hidden));
-  } else {
+  }
+  if (need_gate_up_buf) {
     mlp_gate_up = reinterpret_cast<__nv_bfloat16*>(sc.alloc<std::byte>(hw_s * 2 * h_mlp * sizeof(__nv_bfloat16)));
   }
 
@@ -624,8 +683,10 @@ void Qwen21DiT::forward_target(const __nv_bfloat16* x_nchw, int target_h, int ta
   // 2. 32 transformer blocks (target-only queries attending to [cached prefix_kv, target_kv])
   for (int li = 0; li < cfg.num_layers; ++li) {
     const auto& blk = blocks[static_cast<std::size_t>(li)];
+    const bool has_qkv_lora = (lora != nullptr && lora->has_block_qkv(li));
     if (block_format == linear::Format::int8) {
-      const auto cqkv = ops::layernorm_mod_h256_quantize(h, scale1, hw, cfg.inner_dim, cfg.eps, coded_d, stream);
+      const auto cqkv = ops::layernorm_mod_h256_quantize(
+          h, scale1, hw, cfg.inner_dim, cfg.eps, coded_d, stream, has_qkv_lora ? norm_buf : nullptr);
       linear::int8::multiply(cqkv, blk.to_q, q, stream);
       linear::int8::multiply(cqkv, blk.to_k, k, stream);
       linear::int8::multiply(cqkv, blk.to_v, v, stream);
@@ -634,6 +695,11 @@ void Qwen21DiT::forward_target(const __nv_bfloat16* x_nchw, int target_h, int ta
       bf16_linear(blk.to_q, norm_buf, q, hw, stream);
       bf16_linear(blk.to_k, norm_buf, k, hw, stream);
       bf16_linear(blk.to_v, norm_buf, v, hw, stream);
+    }
+    if (has_qkv_lora) {
+      lora->apply(li, LoraTarget::to_q, norm_buf, q, hw, cfg.inner_dim, stream);
+      lora->apply(li, LoraTarget::to_k, norm_buf, k, hw, cfg.inner_dim, stream);
+      lora->apply(li, LoraTarget::to_v, norm_buf, v, hw, cfg.inner_dim, stream);
     }
 
     ops::qk_rmsnorm_rope_cache_bf16(q, k, v, blk.norm_q, blk.norm_k, target_rope, hw, cfg.num_heads, cfg.eps,
@@ -664,18 +730,35 @@ void Qwen21DiT::forward_target(const __nv_bfloat16* x_nchw, int target_h, int ta
     } else {
       bf16_linear(blk.to_out, attn_out, norm_buf, hw, stream);
     }
+    if (lora != nullptr && lora->has_block_target(li, LoraTarget::to_out)) {
+      lora->apply(li, LoraTarget::to_out, attn_out, norm_buf, hw, cfg.inner_dim, stream);
+    }
     ops::residual_gate_add_bf16(h, norm_buf, gate1, hw, cfg.inner_dim, stream);
 
+    const bool has_gu_lora = (lora != nullptr && lora->has_block_target(li, LoraTarget::gate_up));
     if (block_format == linear::Format::int8) {
-      const auto cmlp = ops::layernorm_mod_h256_quantize(h, scale2, hw, cfg.inner_dim, cfg.eps, coded_d, stream);
-      linear::int8::multiply_swiglu(cmlp, blk.gate_up, mlp_mid, stream);
+      const auto cmlp = ops::layernorm_mod_h256_quantize(
+          h, scale2, hw, cfg.inner_dim, cfg.eps, coded_d, stream, has_gu_lora ? norm_buf : nullptr);
+      if (has_gu_lora) {
+        linear::int8::multiply(cmlp, blk.gate_up, mlp_gate_up, stream);
+        lora->apply(li, LoraTarget::gate_up, norm_buf, mlp_gate_up, hw, 2 * cfg.mlp_hidden, stream);
+        ops::swiglu_split_bf16(mlp_gate_up, mlp_mid, hw, cfg.mlp_hidden, stream);
+      } else {
+        linear::int8::multiply_swiglu(cmlp, blk.gate_up, mlp_mid, stream);
+      }
       const auto cmid = linear::int8::quantize(linear::Input::plain, mlp_mid, hw, cfg.mlp_hidden, coded_mlp, stream);
       linear::int8::multiply(cmid, blk.mlp_out, norm_buf, stream);
     } else {
       ops::layernorm_mod_bf16(h, scale2, norm_buf, hw, cfg.inner_dim, cfg.eps, stream);
       bf16_linear(blk.gate_up, norm_buf, mlp_gate_up, hw, stream);
+      if (has_gu_lora) {
+        lora->apply(li, LoraTarget::gate_up, norm_buf, mlp_gate_up, hw, 2 * cfg.mlp_hidden, stream);
+      }
       ops::swiglu_split_bf16(mlp_gate_up, mlp_mid, hw, cfg.mlp_hidden, stream);
       bf16_linear(blk.mlp_out, mlp_mid, norm_buf, hw, stream);
+    }
+    if (lora != nullptr && lora->has_block_target(li, LoraTarget::mlp_out)) {
+      lora->apply(li, LoraTarget::mlp_out, mlp_mid, norm_buf, hw, cfg.inner_dim, stream);
     }
     ops::residual_gate_add_bf16(h, norm_buf, gate2, hw, cfg.inner_dim, stream);
   }
@@ -695,20 +778,21 @@ void Qwen21DiT::sample_euler(__nv_bfloat16* x_nchw, int target_h, int target_w,
                              const std::vector<float>& sigmas, float cfg_scale,
                              cudaStream_t stream,
                              double* out_prefix_ms,
-                             double* out_steps_ms) {
+                             double* out_steps_ms,
+                             const LoraStack* lora) {
   if (sigmas.size() < 2) throw std::invalid_argument("qwen21_dit::sample_euler: need >= 2 sigmas");
   const bool use_cfg = (cfg_scale != 1.0f) && (uncond_context != nullptr);
 
   const auto t0 = std::chrono::steady_clock::now();
   PrefixCache cond_cache;
   SequencePlan cond_plan;
-  build_prefix_cache(cond_context, cond_len, cond_refs, cond_slots, target_h, target_w, cond_cache, cond_plan, stream);
+  build_prefix_cache(cond_context, cond_len, cond_refs, cond_slots, target_h, target_w, cond_cache, cond_plan, stream, lora);
 
   PrefixCache uncond_cache;
   SequencePlan uncond_plan;
   if (use_cfg) {
     build_prefix_cache(uncond_context, uncond_len, uncond_refs, uncond_slots, target_h, target_w,
-                       uncond_cache, uncond_plan, stream);
+                       uncond_cache, uncond_plan, stream, lora);
   }
   gpu::sync_download(stream);
   const auto t1 = std::chrono::steady_clock::now();
@@ -730,9 +814,9 @@ void Qwen21DiT::sample_euler(__nv_bfloat16* x_nchw, int target_h, int target_w,
     const float sigma_next = sigmas[static_cast<std::size_t>(i + 1)];
     const float dt = sigma_next - sigma;
 
-    forward_target(x_nchw, target_h, target_w, sigma, cond_cache, cond_plan, v_cond, stream);
+    forward_target(x_nchw, target_h, target_w, sigma, cond_cache, cond_plan, v_cond, stream, lora);
     if (use_cfg) {
-      forward_target(x_nchw, target_h, target_w, sigma, uncond_cache, uncond_plan, v_uncond, stream);
+      forward_target(x_nchw, target_h, target_w, sigma, uncond_cache, uncond_plan, v_uncond, stream, lora);
       ops::cfg_combine_bf16(v_uncond, v_cond, v_cond, cfg_scale, n_elems, stream);
     }
     ops::euler_step_bf16(x_nchw, v_cond, dt, n_elems, stream);

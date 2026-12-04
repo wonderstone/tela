@@ -12,7 +12,8 @@ namespace h3::qwen21_dit::ops {
 // Fused LayerNorm(affine=False, eps) * (1 + scale) + ConvRot-256 (H_4^{\otimes 4}) + per-row INT8 quantize.
 // Supports cols == 4096 (16 groups of 256). Output written into int8::CodedBuf layout at `memory`.
 linear::Coded layernorm_mod_h256_quantize(const __nv_bfloat16* x, const __nv_bfloat16* scale,
-                                          int rows, int cols, float eps, void* memory, cudaStream_t stream);
+                                          int rows, int cols, float eps, void* memory, cudaStream_t stream,
+                                          __nv_bfloat16* norm_out = nullptr);
 
 // Fused LayerNorm(affine=False, eps) * (1 + scale) -> BF16 (for turbo_bf16 and norm_out).
 void layernorm_mod_bf16(const __nv_bfloat16* x, const __nv_bfloat16* scale, __nv_bfloat16* out,

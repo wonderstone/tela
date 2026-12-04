@@ -178,6 +178,20 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
       const std::string val = cur.need(key, eq);
       cfg.device = parse_flag_int<int>(key, val);
       cfg.engine_options.push_back("device=" + val);
+    } else if (key == "qwen21") {
+      cfg.qwen21.enabled = true;
+    } else if (key == "qwen21-te") {
+      cfg.qwen21.enabled = true;
+      cfg.qwen21.te_path = cur.need(key, eq);
+    } else if (key == "qwen21-tok") {
+      cfg.qwen21.enabled = true;
+      cfg.qwen21.tok_dir = cur.need(key, eq);
+    } else if (key == "qwen21-vae") {
+      cfg.qwen21.enabled = true;
+      cfg.qwen21.vae_path = cur.need(key, eq);
+    } else if (key == "qwen21-dit") {
+      cfg.qwen21.enabled = true;
+      cfg.qwen21.dit_path = cur.need(key, eq);
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   return cfg;

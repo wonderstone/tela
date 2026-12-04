@@ -2,6 +2,7 @@
 
 #include "core/parse.h"
 #include "engine/media.h"
+#include "qwen21_serve.h"
 #include "h3/engine.h"
 
 #include <nlohmann/json.hpp>
@@ -31,6 +32,7 @@ struct ServeConfig {
   std::string host = "127.0.0.1";
   int port = 8765, device = 0;
   std::vector<std::string> engine_options;
+  Qwen21ServeConfig qwen21;
 };
 
 struct HttpRequest {

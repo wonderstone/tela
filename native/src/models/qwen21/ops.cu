@@ -89,6 +89,7 @@ layernorm_mod_h256_quantize_4096_kernel(const __nv_bfloat16* __restrict__ x,
                                         const __nv_bfloat16* __restrict__ scale_mod,
                                         std::int8_t* __restrict__ codes,
                                         float* __restrict__ row_scale,
+                                        __nv_bfloat16* __restrict__ norm_out,
                                         float eps) {
   constexpr int cols = 4096;
   __shared__ float warp_sum[k_warps];
@@ -142,6 +143,19 @@ layernorm_mod_h256_quantize_4096_kernel(const __nv_bfloat16* __restrict__ x,
   for (int j = 0; j < 16; ++j) {
     v[j] = (v[j] - mean) * inv_std * (1.f + s[j]);
   }
+  if (norm_out != nullptr) {
+    uint4 a, b;
+    auto* pa = reinterpret_cast<__nv_bfloat162*>(&a);
+    auto* pb = reinterpret_cast<__nv_bfloat162*>(&b);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      pa[i] = __floats2bfloat162_rn(v[2 * i], v[2 * i + 1]);
+      pb[i] = __floats2bfloat162_rn(v[8 + 2 * i], v[8 + 2 * i + 1]);
+    }
+    auto* dst = reinterpret_cast<uint4*>(norm_out + std::size_t(row) * cols + col0);
+    dst[0] = a;
+    dst[1] = b;
+  }
 
   float* sm = scratch + hw * k_smem_stride;
   rotate_group16(v, sm, t, half_mask);
@@ -161,7 +175,7 @@ layernorm_mod_h256_quantize_4096_kernel(const __nv_bfloat16* __restrict__ x,
   const float inv = 127.f / top;
   if (threadIdx.x == 0) row_scale[row] = top / 127.f;
 
-  std::int8_t out[16];
+  alignas(16) std::int8_t out[16];
 #pragma unroll
   for (int j = 0; j < 16; ++j) {
     out[j] = static_cast<std::int8_t>(fminf(127.f, fmaxf(-127.f, rintf(v[j] * inv))));
@@ -390,8 +404,8 @@ __global__ void euler_step_kernel(__nv_bfloat16* __restrict__ x, const __nv_bflo
 }
 
 __global__ void cfg_combine_kernel(const __nv_bfloat16* __restrict__ uncond,
-                                   const __nv_bfloat16* __restrict__ cond,
-                                   __nv_bfloat16* __restrict__ out,
+                                   const __nv_bfloat16* cond,
+                                   __nv_bfloat16* out,
                                    float cfg_scale, std::size_t n) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -420,7 +434,8 @@ __global__ void pack_kv_prefix_128_kernel(const __nv_bfloat16* __restrict__ k,
 }  // namespace
 
 linear::Coded layernorm_mod_h256_quantize(const __nv_bfloat16* x, const __nv_bfloat16* scale,
-                                          int rows, int cols, float eps, void* memory, cudaStream_t stream) {
+                                          int rows, int cols, float eps, void* memory, cudaStream_t stream,
+                                          __nv_bfloat16* norm_out) {
   if (cols != 4096) {
     throw std::invalid_argument("qwen21_dit layernorm_mod_h256_quantize: expected cols=4096, got " +
                                 std::to_string(cols));
@@ -428,7 +443,7 @@ linear::Coded layernorm_mod_h256_quantize(const __nv_bfloat16* x, const __nv_bfl
   auto out = linear::int8::coded_at(memory, rows, cols);
   if (rows > 0) {
     layernorm_mod_h256_quantize_4096_kernel<<<rows, k_warps * 32, 0, stream>>>(
-        x, scale, out.codes, out.scale, eps);
+        x, scale, out.codes, out.scale, norm_out, eps);
     CUDA_CHECK(cudaGetLastError());
   }
   return out.view();

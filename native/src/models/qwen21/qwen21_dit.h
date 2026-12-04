@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "kernels/linear/linear.h"
+#include "models/qwen21/qwen21_lora.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -107,6 +108,8 @@ struct Qwen21DiT {
 
   // Load either NoctQ_V4 INT8 ConvRot or turbo_bf16 BF16 safetensors.
   void load(const std::filesystem::path& path, cudaStream_t stream);
+  void unload();
+  bool loaded() const { return !blocks.empty(); }
 
   // Build step-independent t=0 Prefix KV Cache (text + 0..8 ordered refs) across all 32 blocks.
   void build_prefix_cache(const __nv_bfloat16* txt_context, int txt_len,
@@ -114,13 +117,15 @@ struct Qwen21DiT {
                           const std::vector<int>& image_slots,
                           int target_h, int target_w,
                           PrefixCache& out_cache, SequencePlan& out_plan,
-                          cudaStream_t stream);
+                          cudaStream_t stream,
+                          const LoraStack* lora = nullptr);
 
   // Run one denoising forward pass for target latent x_nchw [64, target_h, target_w] at timestep t in [0, 1],
   // attending to cached prefix K/V. Writes velocity prediction to out_nchw [64, target_h, target_w].
   void forward_target(const __nv_bfloat16* x_nchw, int target_h, int target_w, float timestep,
                       const PrefixCache& cache, const SequencePlan& plan,
-                      __nv_bfloat16* out_nchw, cudaStream_t stream);
+                      __nv_bfloat16* out_nchw, cudaStream_t stream,
+                      const LoraStack* lora = nullptr);
 
   // Full FlowMatch Euler sampling loop (supports CFG when cfg_scale > 1.0 and uncond_context != nullptr).
   // `x_nchw` starts as initial standard normal noise [64, target_h, target_w] and is updated in-place to final latent.
@@ -132,7 +137,8 @@ struct Qwen21DiT {
                     const std::vector<float>& sigmas, float cfg_scale,
                     cudaStream_t stream,
                     double* out_prefix_ms = nullptr,
-                    double* out_steps_ms = nullptr);
+                    double* out_steps_ms = nullptr,
+                    const LoraStack* lora = nullptr);
 };
 
 }  // namespace h3::qwen21_dit

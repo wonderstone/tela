@@ -1,4 +1,5 @@
 #include "models/qwen21/qwen21_dit.h"
+#include "models/qwen21/qwen21_lora.h"
 
 #include <cmath>
 #include <cstdio>
@@ -84,6 +85,35 @@ void test_sequence_plan_multiref_parity() {
   check(near(plan.rope_cos_sin[base + 36].y, std::sin(-2.f), 1e-5f), "ref0 axis2 sin");
 }
 
+void test_lora_key_mapping() {
+  int bi = -1, off = 0;
+  h3::qwen21_dit::LoraTarget tgt = h3::qwen21_dit::LoraTarget::to_q;
+  bool ia = false, ib = false, ial = false;
+
+  // Unfused gate_layer + proj (qwen21_next_scene_step2500 convention)
+  check(h3::qwen21_dit::parse_lora_key("diffusion_model.transformer_blocks.15.img_mlp.gate_layer.lora_A.weight",
+                                       bi, tgt, off, ia, ib, ial), "gate_layer parse");
+  check(bi == 15 && tgt == h3::qwen21_dit::LoraTarget::gate_up && off == 0 && ia && !ib, "gate_layer fields");
+
+  check(h3::qwen21_dit::parse_lora_key("diffusion_model.transformer_blocks.15.img_mlp.proj.lora_B.weight",
+                                       bi, tgt, off, ia, ib, ial), "proj parse");
+  check(bi == 15 && tgt == h3::qwen21_dit::LoraTarget::gate_up && off == 12288 && !ia && ib, "proj fields");
+
+  // Fused gate_up (ReVulva convention)
+  check(h3::qwen21_dit::parse_lora_key("diffusion_model.transformer_blocks.31.img_mlp.gate_up.lora_A.weight",
+                                       bi, tgt, off, ia, ib, ial), "gate_up parse");
+  check(bi == 31 && tgt == h3::qwen21_dit::LoraTarget::gate_up && off == 0 && ia, "gate_up fields");
+
+  // Unsorted image_slots must throw
+  bool threw = false;
+  try {
+    (void)h3::qwen21_dit::build_sequence_plan(20, {{4, 4}, {4, 4}}, {12, 5}, 4, 4);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check(threw, "unsorted image_slots did not throw");
+}
+
 }  // namespace
 
 int main() {
@@ -91,6 +121,7 @@ int main() {
   test_timestep_embedding();
   test_sequence_plan_0ref();
   test_sequence_plan_multiref_parity();
+  test_lora_key_mapping();
   std::printf("PASS qwen21_dit_math\n");
   return 0;
 }
