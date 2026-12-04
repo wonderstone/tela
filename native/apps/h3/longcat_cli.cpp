@@ -89,6 +89,7 @@ int run_longcat(const std::vector<std::string>& args) {
   float shift = 7.0f, mix_alpha = 1.0f;
   std::uint64_t seed = 20261113;
   bool fold_lora = false, is_v16 = false, profile = false;
+  std::string attn_str = "int8_f16";
 
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
@@ -119,6 +120,7 @@ int run_longcat(const std::vector<std::string>& args) {
     else if (a == "--fold-lora") fold_lora = true;
     else if (a == "--v16") is_v16 = true;
     else if (a == "--profile") profile = true;
+    else if (a == "--attn") attn_str = next();
     else throw std::runtime_error("longcat: unknown flag " + a);
   }
 
@@ -229,6 +231,9 @@ int run_longcat(const std::vector<std::string>& args) {
   sreq.use_distill = true;
   sreq.is_v16 = is_v16;
   sreq.shift = shift;
+  sreq.attn_mode = (attn_str == "bf16") ? longcat::AttnMode::bf16
+                   : (attn_str == "int8") ? longcat::AttnMode::int8
+                                          : longcat::AttnMode::int8_f16;
   sreq.lora_a = lora_a.empty() ? nullptr : &lora_a;
   sreq.lora_b = lora_b.empty() ? nullptr : &lora_b;
   sreq.mix_steps = mix_steps;
@@ -248,7 +253,7 @@ int run_longcat(const std::vector<std::string>& args) {
   // 5. Decode via co-resident Wan 3D VAE (release DiT scratch arena first, keep DiT weights resident!)
   dit.scratch_arena.release();
   const auto dec_t0 = std::chrono::steady_clock::now();
-  const std::vector<std::uint8_t> rgb = vae.decode_to_rgb_u8(latents_dev, T_lat, H_lat, W_lat, stream);
+  const std::vector<std::uint8_t> rgb = vae.decode_to_rgb_u8(latents_dev, T_lat, H_lat, W_lat, stream, trim_frames);
   const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dec_t0).count();
 
   const int out_frames = (trim_frames > 0 && trim_frames < frames) ? trim_frames : frames;
@@ -266,6 +271,7 @@ int run_longcat(const std::vector<std::string>& args) {
       {"steps", steps},
       {"fold_lora", fold_lora},
       {"is_v16", is_v16},
+      {"attn_mode", attn_str},
       {"vae_load_ms", vae_load_ms},
       {"dit_load_ms", dit_load_ms},
       {"encode_ms", encode_ms},

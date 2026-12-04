@@ -22,14 +22,14 @@ inline constexpr float kLatentsStd[16] = {
 };
 
 struct Conv3dW {
-  float* weight = nullptr;  // [out_c, in_c, kt, kh, kw] FP32
-  float* bias = nullptr;    // [out_c] FP32
+  __nv_bfloat16* weight = nullptr;  // [out_c, in_c, kt, kh, kw] BF16 for 71 TFLOPS Tensor Core GEMM
+  float* bias = nullptr;            // [out_c] FP32
   int out_c = 0, in_c = 0, kt = 1, kh = 1, kw = 1;
 };
 
 struct Conv2dW {
-  float* weight = nullptr;  // [out_c, in_c, kh, kw] FP32
-  float* bias = nullptr;    // [out_c] FP32
+  __nv_bfloat16* weight = nullptr;  // [out_c, in_c, kh, kw] BF16
+  float* bias = nullptr;            // [out_c] FP32
   int out_c = 0, in_c = 0, kh = 1, kw = 1;
 };
 
@@ -95,21 +95,22 @@ struct WanVAE {
   void encode_rgb_u8(const std::uint8_t* rgb_host, int T_vid, int H, int W, float* latents_dev, cudaStream_t stream);
 
   // Decode normalized latents [16, T_lat, H_lat, W_lat] FP32 (device) -> RGB uint8 [T_out, H_lat*8, W_lat*8, 3] (host).
-  // T_out = 1 + (T_lat - 1) * 4.
+  // If max_out_frames > 0, stops decoding once >= max_out_frames video frames are produced.
   std::vector<std::uint8_t> decode_to_rgb_u8(const float* latents_dev, int T_lat, int H_lat, int W_lat,
-                                             cudaStream_t stream);
+                                             cudaStream_t stream, int max_out_frames = 0);
 };
 
 // Low-level CUDA ops (implemented in wan_vae_ops.cu)
+void wan_f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t n, cudaStream_t stream);
 void wan_rms_norm_silu_f32(const float* x, const float* gamma, float* out, int C, int T, int H, int W,
                            bool apply_silu, cudaStream_t stream);
-void wan_im2col_3d_causal_f32(const float* x, const float* cache, int cache_t, float* col,
-                              int C, int T, int H, int W, int kt, int kh, int kw,
-                              int pad_t_left, int pad_h, int pad_w, int stride_t,
-                              int n_begin, int n_count, cudaStream_t stream);
-void wan_im2col_2d_f32(const float* x, float* col, int C, int T, int H, int W,
-                       int kh, int kw, int pad_l, int pad_r, int pad_t, int pad_b, int stride,
-                       int n_begin, int n_count, cudaStream_t stream);
+void wan_im2col_3d_causal_bf16(const float* x, const float* cache, int cache_t, __nv_bfloat16* col,
+                               int C, int T, int H, int W, int kt, int kh, int kw,
+                               int pad_t_left, int pad_h, int pad_w, int stride_t,
+                               int n_begin, int n_count, cudaStream_t stream);
+void wan_im2col_2d_bf16(const float* x, __nv_bfloat16* col, int C, int T, int H, int W,
+                        int kh, int kw, int pad_l, int pad_r, int pad_t, int pad_b, int stride,
+                        int n_begin, int n_count, cudaStream_t stream);
 void wan_add_bias_f32(float* y, const float* bias, int C, int N, cudaStream_t stream);
 void wan_add_f32(float* a, const float* b, std::size_t n, cudaStream_t stream);
 void wan_upsample_2d_nearest_f32(const float* x, float* out, int C, int T, int H, int W, cudaStream_t stream);

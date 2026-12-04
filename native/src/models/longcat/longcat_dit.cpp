@@ -3,6 +3,8 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/safetensors.h"
+#include "kernels/attn/attn.h"
+#include "kernels/attn/phases.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "models/longcat/longcat_ops.h"
@@ -475,6 +477,7 @@ void LongCatDiT::encode_audio(const __nv_bfloat16* audio_embs, int T_vid, int T_
 
 void LongCatDiT::forward_step(const float* latents_f32, float timestep, const __nv_bfloat16* text_proj,
                               const __nv_bfloat16* audio_proj, const float2* rope_cos_sin,
+                              const std::int32_t* attn_order, void* attn_ws,
                               const SampleRequest& req, int step_idx, float* v_pred_f32,
                               ProfileStats* prof, cudaStream_t stream) {
   const int T = req.T_lat;
@@ -601,7 +604,43 @@ void LongCatDiT::forward_step(const float* latents_f32, float timestep, const __
     rms_norm_heads_bf16(k_ptr, b.attn_k_norm, N_tot, cfg.num_heads, cfg.head_dim, 3 * D, cfg.eps, stream);
     apply_rope_3d_interleaved_bf16(q_ptr, k_ptr, rope_cos_sin, N_tot, cfg.num_heads, cfg.head_dim, 3 * D, stream);
 
-    if (N_cond > 0) {
+    if (req.attn_mode != AttnMode::bf16 && attn_order != nullptr && attn_ws != nullptr) {
+      // M3 SM86 Fast Attention: INT8 QK (284 TOPS) + FP16-accum PV (142 TFLOPS) or U8S8 PV (284 TOPS)!
+      const attn::Path apath = (req.attn_mode == AttnMode::int8) ? attn::Path::mma_int8 : attn::Path::mma_int8_f16;
+      attn::Source src;
+      src.q = q_ptr;
+      src.k = k_ptr;
+      src.v = v_ptr;
+      src.row_stride = 3 * D;
+      src.head_stride = cfg.head_dim;
+      src.input = attn::Input::normed;
+      src.queries = N_tot;
+      const attn::DenseOperands ops = attn::carve_dense(apath, attn_ws, N_tot, cfg.num_heads);
+      attn::Device dev{};
+      cudaDeviceGetAttribute(&dev.sms, cudaDevAttrMultiProcessorCount, 0);
+      int smem_attr = 0;
+      cudaDeviceGetAttribute(&smem_attr, cudaDevAttrMaxSharedMemoryPerMultiprocessor, 0);
+      dev.smem_per_sm = static_cast<std::size_t>(smem_attr);
+      dev.l2 = linear::device_l2_bytes(0);
+      attn::prepare_dense(apath, src, attn_order, N_tot, cfg.num_heads, ops, stream);
+      attn::run_dense(apath, src, attn_order, N_tot, cfg.num_heads, ops, attn::pick_shape(apath, dev), h_out, stream);
+      // Overwrite cond frames [0..N_cond-1] with cond-only self-attention (<0.2ms) so cond never attends to noise!
+      if (N_cond > 0) {
+        flash::Args fa_c;
+        fa_c.q = q_ptr;
+        fa_c.k = k_ptr;
+        fa_c.v = v_ptr;
+        fa_c.row_stride = 3 * D;
+        fa_c.head_stride = cfg.head_dim;
+        fa_c.rows = N_cond;
+        fa_c.q_heads = cfg.num_heads;
+        fa_c.kv_heads = cfg.num_heads;
+        fa_c.head_dim = cfg.head_dim;
+        fa_c.mask = flash::Mask::full;
+        fa_c.out = h_out;
+        flash::attend(fa_c, stream);
+      }
+    } else if (N_cond > 0) {
       // Cond tokens attend only to cond tokens
       flash::Args fa_c;
       fa_c.q = q_ptr;
@@ -789,12 +828,27 @@ ProfileStats LongCatDiT::sample(float* latents_f32, const __nv_bfloat16* raw_tex
   __nv_bfloat16* audio_proj = nullptr;
   float2* rope_dev = nullptr;
   float* v_pred = nullptr;
+  std::int32_t* attn_order = nullptr;
+  void* attn_ws = nullptr;
 
   const std::size_t lat_elems = std::size_t(cfg.out_channels) * req.T_lat * req.H_lat * req.W_lat;
   CUDA_CHECK(cudaMalloc(&text_proj, std::size_t(cfg.model_max_length) * cfg.hidden_size * 2));
   CUDA_CHECK(cudaMalloc(&audio_proj, std::size_t(req.T_lat) * cfg.audio_context_tokens * cfg.audio_out_dim * 2));
   CUDA_CHECK(cudaMalloc(&rope_dev, std::size_t(N_tot) * (cfg.head_dim / 2) * sizeof(float2)));
   CUDA_CHECK(cudaMalloc(&v_pred, lat_elems * sizeof(float)));
+
+  if (req.attn_mode != AttnMode::bf16) {
+    const attn::Path apath = (req.attn_mode == AttnMode::int8) ? attn::Path::mma_int8 : attn::Path::mma_int8_f16;
+    const std::size_t ws_bytes = attn::dense_bytes(apath, N_tot, cfg.num_heads);
+    CUDA_CHECK(cudaMalloc(&attn_ws, ws_bytes));
+    std::vector<std::int32_t> order_host(std::size_t(cfg.num_heads) * N_tot);
+    for (int h = 0; h < cfg.num_heads; ++h)
+      for (int r = 0; r < N_tot; ++r)
+        order_host[std::size_t(h) * N_tot + r] = r;
+    CUDA_CHECK(cudaMalloc(&attn_order, order_host.size() * sizeof(std::int32_t)));
+    CUDA_CHECK(cudaMemcpyAsync(attn_order, order_host.data(), order_host.size() * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice, stream));
+  }
 
   try {
     encode_caption(raw_text, text_mask, text_proj, stream);
@@ -813,8 +867,8 @@ ProfileStats LongCatDiT::sample(float* latents_f32, const __nv_bfloat16* raw_tex
       const float timestep = sigma * float(cfg.num_train_timesteps);
       const auto st0 = std::chrono::steady_clock::now();
 
-      forward_step(latents_f32, timestep, text_proj, audio_proj, rope_dev, req, step, v_pred,
-                   req.profile ? &stats : nullptr, stream);
+      forward_step(latents_f32, timestep, text_proj, audio_proj, rope_dev, attn_order, attn_ws,
+                   req, step, v_pred, req.profile ? &stats : nullptr, stream);
       // LongCat DiT predicts -v_flow (pipeline_longcat_video_avatar.py:1048: noise_pred = -noise_pred),
       // so Euler step is latents += (sigma_next - sigma) * (-v_pred) = (sigma - sigma_next) * v_pred.
       euler_step_latents_f32(latents_f32, v_pred, sigma - sigma_next, cfg.out_channels, req.T_lat,
@@ -835,12 +889,16 @@ ProfileStats LongCatDiT::sample(float* latents_f32, const __nv_bfloat16* raw_tex
     cudaFree(audio_proj);
     cudaFree(rope_dev);
     cudaFree(v_pred);
+    if (attn_order) cudaFree(attn_order);
+    if (attn_ws) cudaFree(attn_ws);
     return stats;
   } catch (...) {
     cudaFree(text_proj);
     cudaFree(audio_proj);
     cudaFree(rope_dev);
     cudaFree(v_pred);
+    if (attn_order) cudaFree(attn_order);
+    if (attn_ws) cudaFree(attn_ws);
     throw;
   }
 }

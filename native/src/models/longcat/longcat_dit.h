@@ -90,6 +90,12 @@ struct LoadOptions {
   bool fuse_ffn = true;
 };
 
+enum class AttnMode : std::uint8_t {
+  bf16,
+  int8_f16,
+  int8,
+};
+
 struct SampleRequest {
   int T_lat = 24;              // 24 for 93f, 20 for 77f
   int H_lat = 60;              // 480 / 8
@@ -101,6 +107,7 @@ struct SampleRequest {
   bool use_distill = true;
   bool is_v16 = false;
   float shift = 7.0f;
+  AttnMode attn_mode = AttnMode::int8_f16;
   // Runtime LoRA scheduling (optional; nullptr = none):
   // For 1.5 runtime A/B: lora_a = dmd_lora, mix_steps = steps
   // For 1.6 dual LoRA: lora_a = loraA (DMD) for step < mix_steps, lora_b = loraB (OPSD) for step >= mix_steps (or mixed)
@@ -167,6 +174,7 @@ struct LongCatDiT {
   // Run one DiT denoising step: latents [16, T_lat, H_lat, W_lat] FP32 -> v_pred [16, T_lat, H_lat, W_lat] FP32.
   void forward_step(const float* latents_f32, float timestep, const __nv_bfloat16* text_proj,
                     const __nv_bfloat16* audio_proj, const float2* rope_cos_sin,
+                    const std::int32_t* attn_order, void* attn_ws,
                     const SampleRequest& req, int step_idx, float* v_pred_f32,
                     ProfileStats* prof, cudaStream_t stream);
 

@@ -37,11 +37,16 @@ __global__ void wan_rms_norm_silu_kernel(const float* __restrict__ x, const floa
 // Causal 3D im2col: input x [C, T, H, W], optional cache [C, cache_t, H, W] placed before t=0.
 // Virtual temporal sequence has length cache_t + T, with left zero padding = pad_t_left - cache_t (clamped >= 0).
 // Output col: [C * kt * kh * kw, T_out * H * W] (row-major, K x N for SGEMM: W[C_out, K] @ col[K, N] = Y[C_out, N]).
-__global__ void wan_im2col_3d_causal_kernel(const float* __restrict__ x, const float* __restrict__ cache,
-                                            int cache_t, float* __restrict__ col,
-                                            int C, int T, int H, int W, int kt, int kh, int kw,
-                                            int pad_t_left, int pad_h, int pad_w, int stride_t,
-                                            int n_begin, int n_count) {
+__global__ void wan_f32_to_bf16_kernel(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = __float2bfloat16_rn(src[i]);
+}
+
+__global__ void wan_im2col_3d_causal_bf16_kernel(const float* __restrict__ x, const float* __restrict__ cache,
+                                                 int cache_t, __nv_bfloat16* __restrict__ col,
+                                                 int C, int T, int H, int W, int kt, int kh, int kw,
+                                                 int pad_t_left, int pad_h, int pad_w, int stride_t,
+                                                 int n_begin, int n_count) {
   const int K_spatial = kt * kh * kw;
   const int K = C * K_spatial;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -65,26 +70,26 @@ __global__ void wan_im2col_3d_causal_kernel(const float* __restrict__ x, const f
   const int ih = oh + dh - pad_h;
   const int iw = ow + dw - pad_w;
   if (ih < 0 || ih >= H || iw < 0 || iw >= W) {
-    col[idx] = 0.f;
+    col[idx] = __float2bfloat16_rn(0.f);
     return;
   }
   const int vt = ot * stride_t + dt;
   const int it = vt - pad_t_left;
+  float v = 0.f;
   if (it >= 0 && it < T) {
-    col[idx] = x[((std::size_t(c) * T + it) * H + ih) * W + iw];
+    v = x[((std::size_t(c) * T + it) * H + ih) * W + iw];
   } else if (it < 0 && cache != nullptr && (it + cache_t) >= 0) {
     const int ct = it + cache_t;
-    col[idx] = cache[((std::size_t(c) * cache_t + ct) * H + ih) * W + iw];
-  } else {
-    col[idx] = 0.f;
+    v = cache[((std::size_t(c) * cache_t + ct) * H + ih) * W + iw];
   }
+  col[idx] = __float2bfloat16_rn(v);
 }
 
-// 2D im2col over [C, T, H, W] -> [C * kh * kw, n_count] for output slice [n_begin .. n_begin + n_count)
-__global__ void wan_im2col_2d_kernel(const float* __restrict__ x, float* __restrict__ col,
-                                     int C, int T, int H, int W, int kh, int kw,
-                                     int pad_l, int pad_t, int stride, int H_out, int W_out,
-                                     int n_begin, int n_count) {
+// 2D im2col over [C, T, H, W] -> [C * kh * kw, n_count] BF16 for output slice [n_begin .. n_begin + n_count)
+__global__ void wan_im2col_2d_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __restrict__ col,
+                                          int C, int T, int H, int W, int kh, int kw,
+                                          int pad_l, int pad_t, int stride, int H_out, int W_out,
+                                          int n_begin, int n_count) {
   const int K = C * kh * kw;
   const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::size_t total = std::size_t(K) * n_count;
@@ -104,11 +109,8 @@ __global__ void wan_im2col_2d_kernel(const float* __restrict__ x, float* __restr
 
   const int ih = oh * stride + dh - pad_t;
   const int iw = ow * stride + dw - pad_l;
-  if (ih < 0 || ih >= H || iw < 0 || iw >= W) {
-    col[idx] = 0.f;
-  } else {
-    col[idx] = x[((std::size_t(c) * T + ot) * H + ih) * W + iw];
-  }
+  const float v = (ih < 0 || ih >= H || iw < 0 || iw >= W) ? 0.f : x[((std::size_t(c) * T + ot) * H + ih) * W + iw];
+  col[idx] = __float2bfloat16_rn(v);
 }
 
 __global__ void wan_add_bias_kernel(float* __restrict__ y, const float* __restrict__ bias, int C, int N) {
@@ -254,25 +256,31 @@ void wan_rms_norm_silu_f32(const float* x, const float* gamma, float* out, int C
   CUDA_CHECK(cudaGetLastError());
 }
 
-void wan_im2col_3d_causal_f32(const float* x, const float* cache, int cache_t, float* col,
-                              int C, int T, int H, int W, int kt, int kh, int kw,
-                              int pad_t_left, int pad_h, int pad_w, int stride_t,
-                              int n_begin, int n_count, cudaStream_t stream) {
+void wan_f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  wan_f32_to_bf16_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void wan_im2col_3d_causal_bf16(const float* x, const float* cache, int cache_t, __nv_bfloat16* col,
+                               int C, int T, int H, int W, int kt, int kh, int kw,
+                               int pad_t_left, int pad_h, int pad_w, int stride_t,
+                               int n_begin, int n_count, cudaStream_t stream) {
   const std::size_t total = std::size_t(C) * kt * kh * kw * n_count;
   if (total == 0) return;
-  wan_im2col_3d_causal_kernel<<<unsigned((total + 255) / 256), 256, 0, stream>>>(
+  wan_im2col_3d_causal_bf16_kernel<<<unsigned((total + 255) / 256), 256, 0, stream>>>(
       x, cache, cache_t, col, C, T, H, W, kt, kh, kw, pad_t_left, pad_h, pad_w, stride_t, n_begin, n_count);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void wan_im2col_2d_f32(const float* x, float* col, int C, int T, int H, int W,
-                       int kh, int kw, int pad_l, int pad_r, int pad_t, int pad_b, int stride,
-                       int n_begin, int n_count, cudaStream_t stream) {
+void wan_im2col_2d_bf16(const float* x, __nv_bfloat16* col, int C, int T, int H, int W,
+                        int kh, int kw, int pad_l, int pad_r, int pad_t, int pad_b, int stride,
+                        int n_begin, int n_count, cudaStream_t stream) {
   const int H_out = (H + pad_t + pad_b - kh) / stride + 1;
   const int W_out = (W + pad_l + pad_r - kw) / stride + 1;
   const std::size_t total = std::size_t(C) * kh * kw * n_count;
   if (total == 0) return;
-  wan_im2col_2d_kernel<<<unsigned((total + 255) / 256), 256, 0, stream>>>(
+  wan_im2col_2d_bf16_kernel<<<unsigned((total + 255) / 256), 256, 0, stream>>>(
       x, col, C, T, H, W, kh, kw, pad_l, pad_t, stride, H_out, W_out, n_begin, n_count);
   CUDA_CHECK(cudaGetLastError());
 }

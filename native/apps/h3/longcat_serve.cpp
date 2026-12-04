@@ -224,6 +224,7 @@ nlohmann::json longcat_generate(LongCatServer& srv, const std::string& body_json
   const std::uint64_t seed = j.value("seed", std::uint64_t(20261113));
   const bool fold_lora = j.value("fold_lora", srv.cfg.fold_lora);
   const bool is_v16 = j.value("is_v16", srv.cfg.is_v16);
+  const std::string attn_str = j.value("attn_mode", std::string("int8_f16"));
   const int num_segments = std::max(1, j.value("num_segments", 1));
   const int num_cond_frames = j.value("num_cond_frames", 13);  // 13 frames -> 4 cond latents for avc continuation
   const bool profile = j.value("profile", false);
@@ -334,6 +335,9 @@ nlohmann::json longcat_generate(LongCatServer& srv, const std::string& body_json
       sreq.use_distill = true;
       sreq.is_v16 = is_v16;
       sreq.shift = shift;
+      sreq.attn_mode = (attn_str == "bf16") ? longcat::AttnMode::bf16
+                       : (attn_str == "int8") ? longcat::AttnMode::int8
+                                              : longcat::AttnMode::int8_f16;
       sreq.lora_a = srv.lora_a.empty() ? nullptr : &srv.lora_a;
       sreq.lora_b = srv.lora_b.empty() ? nullptr : &srv.lora_b;
       sreq.mix_steps = mix_steps;
@@ -346,7 +350,8 @@ nlohmann::json longcat_generate(LongCatServer& srv, const std::string& body_json
       // 5. Decode co-resident Wan 3D VAE
       srv.dit.scratch_arena.release();
       const auto dec_t0 = Clock::now();
-      const auto seg_rgb = srv.vae.decode_to_rgb_u8(latents_dev, T_lat, H_lat, W_lat, srv.stream);
+      const int max_dec = (num_segments == 1 && trim_frames > 0) ? trim_frames : 0;
+      const auto seg_rgb = srv.vae.decode_to_rgb_u8(latents_dev, T_lat, H_lat, W_lat, srv.stream, max_dec);
       total_decode_ms += ms_since(dec_t0);
 
       // Save tail frames for next avc continuation segment

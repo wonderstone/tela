@@ -30,6 +30,16 @@ float* upload_f32(Heap& heap, const Safetensors& sf, const std::string& name, cu
   return dev;
 }
 
+__nv_bfloat16* upload_bf16(Heap& heap, const Safetensors& sf, const std::string& name, cudaStream_t stream) {
+  const TensorView& v = sf.at(name);
+  const std::size_t n = tensor_elems(v);
+  std::vector<__nv_bfloat16> host(n);
+  read_into(sf, name, host.data(), n);
+  auto* dev = static_cast<__nv_bfloat16*>(heap.alloc(n * 2, 256));
+  CUDA_CHECK(cudaMemcpyAsync(dev, host.data(), n * 2, cudaMemcpyHostToDevice, stream));
+  return dev;
+}
+
 Conv3dW load_conv3d(Heap& heap, const Safetensors& sf, const std::string& prefix, cudaStream_t stream) {
   const TensorView& v = sf.at(prefix + ".weight");
   if (v.shape.size() != 5) throw std::runtime_error("wan_vae: expected 5D conv3d " + prefix);
@@ -39,7 +49,7 @@ Conv3dW load_conv3d(Heap& heap, const Safetensors& sf, const std::string& prefix
   w.kt = static_cast<int>(v.shape[2]);
   w.kh = static_cast<int>(v.shape[3]);
   w.kw = static_cast<int>(v.shape[4]);
-  w.weight = upload_f32(heap, sf, prefix + ".weight", stream);
+  w.weight = upload_bf16(heap, sf, prefix + ".weight", stream);
   w.bias = sf.has(prefix + ".bias") ? upload_f32(heap, sf, prefix + ".bias", stream) : nullptr;
   return w;
 }
@@ -52,7 +62,7 @@ Conv2dW load_conv2d(Heap& heap, const Safetensors& sf, const std::string& prefix
   w.in_c = static_cast<int>(v.shape[1]);
   w.kh = static_cast<int>(v.shape[2]);
   w.kw = static_cast<int>(v.shape[3]);
-  w.weight = upload_f32(heap, sf, prefix + ".weight", stream);
+  w.weight = upload_bf16(heap, sf, prefix + ".weight", stream);
   w.bias = sf.has(prefix + ".bias") ? upload_f32(heap, sf, prefix + ".bias", stream) : nullptr;
   return w;
 }
@@ -168,6 +178,47 @@ DevTensor make_next_cache(const DevTensor& x, const FeatCacheSlot& prev, int max
   return out;
 }
 
+// Row-major BF16 GEMM into FP32 output: Y[M, N] (ldy) = W[M, K] (BF16) @ X[K, N] (BF16)
+void bf16_gemm_rm_to_f32(const __nv_bfloat16* W, const __nv_bfloat16* X, float* Y,
+                         int M, int N, int K, int ldy, void* blas_ws, std::size_t blas_ws_bytes, cudaStream_t stream) {
+  // In column-major cuBLASLt: Y^T[N, M] = X^T[N, K] @ W^T[K, M]
+  // DenseGemm computes row-major out[m, n] = x[m, k] @ w[n, k]^T when trans_w=true, trans_x=false.
+  // Passing x=X (row-major [K, N] -> col-major [N, K], trans_x=true gives [N, K]), w=W (row-major [M, K], trans_w=true):
+  // Let's use cublasLt directly via DenseGemm with m=M, n=N? No, DenseGemm has fixed trans_w/trans_x!
+  // DenseGemm: C_cm[n, m] = op(W)_cm @ op(X)_cm where W_rm[n, k] (trans_w=true => op(W)=W_rm^T[k, n]? No: C_rm[m, n] = X_rm[m, k] @ W_rm[n, k]^T).
+  // Here we want Y_rm[M, N] = W_rm[M, K] @ X_rm[K, N]!
+  // Transpose both sides: Y_rm^T[N, M] = X_rm^T[N, K] @ W_rm^T[K, M].
+  // Since Y_rm has ldy = N_total, we want op(A) = X_rm [N, K]^T (trans_x=true, ldx=N), op(B) = W_rm [M, K] (trans_w=true, ldw=K),
+  // Wait: in DenseGemm (blas.cpp), C_rm[m, n] has stride ldy = n. So let's call cublasLt directly?
+  // Even simpler: W is [M, K], X is [K, N]: use cublasLtMatmul directly (12 lines, zero ambiguity)!
+  cublasLtMatmulDesc_t op = nullptr;
+  cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
+  const cublasOperation_t no_t = CUBLAS_OP_N;
+  linear::check_blas(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "wan_bf16 desc");
+  linear::check_blas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSA, &no_t, sizeof(no_t)), "ta");
+  linear::check_blas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_TRANSB, &no_t, sizeof(no_t)), "tb");
+  // Column-major: C[N, M] (ldc=ldy) = A[N, K] (X, lda=N) @ B[K, M] (W, ldb=K)
+  linear::check_blas(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, N, K, N), "a_desc");
+  linear::check_blas(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, K, M, K), "b_desc");
+  linear::check_blas(cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_32F, N, M, ldy), "c_desc");
+  cublasLtMatmulPreference_t pref = nullptr;
+  cublasLtMatmulHeuristicResult_t res{};
+  int found = 0;
+  linear::check_blas(cublasLtMatmulPreferenceCreate(&pref), "pref");
+  linear::check_blas(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                          &blas_ws_bytes, sizeof(blas_ws_bytes)), "ws");
+  linear::check_blas(cublasLtMatmulAlgoGetHeuristic(linear::blas_handle(), op, a_desc, b_desc, c_desc, c_desc,
+                                                   pref, 1, &res, &found), "heur");
+  const float alpha = 1.f, beta = 0.f;
+  linear::check_blas(cublasLtMatmul(linear::blas_handle(), op, &alpha, X, a_desc, W, b_desc, &beta, Y, c_desc,
+                                    Y, c_desc, found > 0 ? &res.algo : nullptr, blas_ws, blas_ws_bytes, stream), "matmul");
+  cublasLtMatmulPreferenceDestroy(pref);
+  cublasLtMatrixLayoutDestroy(a_desc);
+  cublasLtMatrixLayoutDestroy(b_desc);
+  cublasLtMatrixLayoutDestroy(c_desc);
+  cublasLtMatmulDescDestroy(op);
+}
+
 DevTensor run_conv3d(const Conv3dW& w, const DevTensor& x, FeatCacheSlot* cache_slot,
                      int pad_t_left, int pad_h, int pad_w, int stride_t,
                      ColBuf& col_buf, void* blas_ws, std::size_t blas_ws_bytes, cudaStream_t stream) {
@@ -177,21 +228,20 @@ DevTensor run_conv3d(const Conv3dW& w, const DevTensor& x, FeatCacheSlot* cache_
   const int N = T_out * x.H * x.W;
 
   if (w.kt == 1 && w.kh == 1 && w.kw == 1 && stride_t == 1) {
-    // Direct 1x1x1 GEMM: W[out_c, in_c] @ X[in_c, N]
-    linear::sgemm_rm(false, false, w.out_c, N, w.in_c, 1.f, w.weight, w.in_c, x.ptr, N, 0.f, y.ptr, N,
-                     true, blas_ws, blas_ws_bytes, stream);
+    auto* x_bf16 = reinterpret_cast<__nv_bfloat16*>(col_buf.ensure((std::size_t(K) * N + 1) / 2));
+    wan_f32_to_bf16(x.ptr, x_bf16, std::size_t(K) * N, stream);
+    bf16_gemm_rm_to_f32(w.weight, x_bf16, y.ptr, w.out_c, N, K, N, blas_ws, blas_ws_bytes, stream);
   } else {
     const float* cache_ptr = (cache_slot && cache_slot->has_data && !cache_slot->is_rep) ? cache_slot->buf.ptr : nullptr;
     const int cache_t = cache_ptr ? cache_slot->buf.T : 0;
-    constexpr std::size_t kMaxColElems = 32 * 1024 * 1024;  // 128 MiB cap -> 100% VRAM resident
+    constexpr std::size_t kMaxColElems = 32 * 1024 * 1024;  // 64 MiB BF16 cap -> 100% VRAM resident
     const int chunk_n = std::max(1, std::min(N, int(kMaxColElems / std::max(1, K))));
-    float* col = col_buf.ensure(std::size_t(K) * chunk_n);
+    auto* col = reinterpret_cast<__nv_bfloat16*>(col_buf.ensure((std::size_t(K) * chunk_n + 1) / 2));
     for (int n0 = 0; n0 < N; n0 += chunk_n) {
       const int cn = std::min(chunk_n, N - n0);
-      wan_im2col_3d_causal_f32(x.ptr, cache_ptr, cache_t, col, x.C, x.T, x.H, x.W,
-                               w.kt, w.kh, w.kw, pad_t_left, pad_h, pad_w, stride_t, n0, cn, stream);
-      linear::sgemm_rm(false, false, w.out_c, cn, K, 1.f, w.weight, K, col, cn, 0.f, y.ptr + n0, N,
-                       true, blas_ws, blas_ws_bytes, stream);
+      wan_im2col_3d_causal_bf16(x.ptr, cache_ptr, cache_t, col, x.C, x.T, x.H, x.W,
+                                w.kt, w.kh, w.kw, pad_t_left, pad_h, pad_w, stride_t, n0, cn, stream);
+      bf16_gemm_rm_to_f32(w.weight, col, y.ptr + n0, w.out_c, cn, K, N, blas_ws, blas_ws_bytes, stream);
     }
   }
   if (w.bias != nullptr) wan_add_bias_f32(y.ptr, w.bias, w.out_c, N, stream);
@@ -207,17 +257,17 @@ DevTensor run_conv2d(const Conv2dW& w, const DevTensor& x, int pad_l, int pad_r,
   const int N = x.T * H_out * W_out;
 
   if (w.kh == 1 && w.kw == 1 && stride == 1 && pad_l == 0 && pad_t == 0) {
-    linear::sgemm_rm(false, false, w.out_c, N, w.in_c, 1.f, w.weight, w.in_c, x.ptr, N, 0.f, y.ptr, N,
-                     true, blas_ws, blas_ws_bytes, stream);
+    auto* x_bf16 = reinterpret_cast<__nv_bfloat16*>(col_buf.ensure((std::size_t(K) * N + 1) / 2));
+    wan_f32_to_bf16(x.ptr, x_bf16, std::size_t(K) * N, stream);
+    bf16_gemm_rm_to_f32(w.weight, x_bf16, y.ptr, w.out_c, N, K, N, blas_ws, blas_ws_bytes, stream);
   } else {
-    constexpr std::size_t kMaxColElems = 32 * 1024 * 1024;  // 128 MiB cap
+    constexpr std::size_t kMaxColElems = 32 * 1024 * 1024;  // 64 MiB BF16 cap
     const int chunk_n = std::max(1, std::min(N, int(kMaxColElems / std::max(1, K))));
-    float* col = col_buf.ensure(std::size_t(K) * chunk_n);
+    auto* col = reinterpret_cast<__nv_bfloat16*>(col_buf.ensure((std::size_t(K) * chunk_n + 1) / 2));
     for (int n0 = 0; n0 < N; n0 += chunk_n) {
       const int cn = std::min(chunk_n, N - n0);
-      wan_im2col_2d_f32(x.ptr, col, x.C, x.T, x.H, x.W, w.kh, w.kw, pad_l, pad_r, pad_t, pad_b, stride, n0, cn, stream);
-      linear::sgemm_rm(false, false, w.out_c, cn, K, 1.f, w.weight, K, col, cn, 0.f, y.ptr + n0, N,
-                       true, blas_ws, blas_ws_bytes, stream);
+      wan_im2col_2d_bf16(x.ptr, col, x.C, x.T, x.H, x.W, w.kh, w.kw, pad_l, pad_r, pad_t, pad_b, stride, n0, cn, stream);
+      bf16_gemm_rm_to_f32(w.weight, col, y.ptr + n0, w.out_c, cn, K, N, blas_ws, blas_ws_bytes, stream);
     }
   }
   if (w.bias != nullptr) wan_add_bias_f32(y.ptr, w.bias, w.out_c, N, stream);
@@ -454,17 +504,18 @@ void WanVAE::encode_rgb_u8(const std::uint8_t* rgb_host, int T_vid, int H, int W
 }
 
 std::vector<std::uint8_t> WanVAE::decode_to_rgb_u8(const float* latents_dev, int T_lat, int H_lat, int W_lat,
-                                                   cudaStream_t stream) {
+                                                   cudaStream_t stream, int max_out_frames) {
   if (!loaded) throw std::runtime_error("WanVAE::decode_to_rgb_u8 called before load()");
   const auto t0 = std::chrono::steady_clock::now();
   const int H = H_lat * 8;
   const int W = W_lat * 8;
-  const int T_out = 1 + (T_lat - 1) * 4;
+  const int eff_T_lat = (max_out_frames > 0) ? std::min(T_lat, 1 + (max_out_frames - 1 + 3) / 4) : T_lat;
+  const int T_out = 1 + (eff_T_lat - 1) * 4;
 
   // Un-normalize a copy + post_quant_conv
-  DevTensor z(16, T_lat, H_lat, W_lat);
-  CUDA_CHECK(cudaMemcpyAsync(z.ptr, latents_dev, z.elems() * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-  wan_normalize_latents_f32(z.ptr, T_lat, H_lat, W_lat, true, stream);
+  DevTensor z(16, eff_T_lat, H_lat, W_lat);
+  copy_t_slice(latents_dev, 16, T_lat, 0, z.ptr, eff_T_lat, 0, eff_T_lat, H_lat * W_lat, stream);
+  wan_normalize_latents_f32(z.ptr, eff_T_lat, H_lat, W_lat, true, stream);
 
   ColBuf col_buf;
   z = run_conv3d(post_quant_conv, z, nullptr, 0, 0, 0, 1, col_buf, blas_ws, blas_ws_bytes, stream);
@@ -476,9 +527,9 @@ std::vector<std::uint8_t> WanVAE::decode_to_rgb_u8(const float* latents_dev, int
   CUDA_CHECK(cudaMalloc(&chunk_rgb_dev, std::size_t(4) * H * W * 3));
 
   int out_frame = 0;
-  for (int it = 0; it < T_lat; ++it) {
+  for (int it = 0; it < eff_T_lat; ++it) {
     DevTensor x(16, 1, H_lat, W_lat);
-    copy_t_slice(z.ptr, 16, T_lat, it, x.ptr, 1, 0, 1, H_lat * W_lat, stream);
+    copy_t_slice(z.ptr, 16, eff_T_lat, it, x.ptr, 1, 0, 1, H_lat * W_lat, stream);
 
     int idx = 0;
     {
