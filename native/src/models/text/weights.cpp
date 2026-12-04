@@ -6,6 +6,8 @@
 #include "core/parse.h"
 #include "core/perf.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -121,8 +123,8 @@ linear::Weight bf16_linear(Placer& at, int slot, const std::string& name, int ro
 }
 
 template <class LayerT>
-void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l) {
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l, const Config& cfg) {
+  const int q = cfg.q_heads * cfg.head_dim, kv = cfg.kv_heads * cfg.head_dim;
   const std::string a = p + "self_attn.", m = p + "mlp.";
   const auto scales = [&](const std::string& name, int rows) {
     return reinterpret_cast<float*>(at(slot, name + ".weight_scale", std::size_t(rows) * sizeof(float), Dtype::f32));
@@ -130,38 +132,38 @@ void walk_layer_tail(Placer& at, int slot, const std::string& p, LayerT& l) {
   l.qkv.scale = scales(a + "q_proj", q);
   scales(a + "k_proj", kv);
   scales(a + "v_proj", kv);
-  l.gate_up.scale = scales(m + "gate_proj", ffn);
-  scales(m + "up_proj", ffn);
-  l.o.scale = scales(a + "o_proj", hidden);
-  l.down.scale = scales(m + "down_proj", hidden);
-  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", hidden);
-  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", hidden);
-  l.q_norm = bf16s(at, slot, a + "q_norm.weight", head_dim);
-  l.k_norm = bf16s(at, slot, a + "k_norm.weight", head_dim);
+  l.gate_up.scale = scales(m + "gate_proj", cfg.ffn);
+  scales(m + "up_proj", cfg.ffn);
+  l.o.scale = scales(a + "o_proj", cfg.hidden);
+  l.down.scale = scales(m + "down_proj", cfg.hidden);
+  l.ln1 = bf16s(at, slot, p + "input_layernorm.weight", cfg.hidden);
+  l.ln2 = bf16s(at, slot, p + "post_attention_layernorm.weight", cfg.hidden);
+  l.q_norm = bf16s(at, slot, a + "q_norm.weight", cfg.head_dim);
+  l.k_norm = bf16s(at, slot, a + "k_norm.weight", cfg.head_dim);
 }
 
-Layer walk_layer(Placer& at, int slot, const std::string& p) {
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+Layer walk_layer(Placer& at, int slot, const std::string& p, const Config& cfg) {
+  const int q = cfg.q_heads * cfg.head_dim, kv = cfg.kv_heads * cfg.head_dim;
   const std::string a = p + "self_attn.", m = p + "mlp.";
   const auto codes = [&](const std::string& name, int rows, int cols) { return at(slot, name + ".weight", std::size_t(rows) * cols, Dtype::i8); };
   Layer l;
-  l.qkv = {.rows = qkv_rows, .cols = hidden};
-  l.gate_up = {.rows = 2 * ffn, .cols = hidden};
-  l.o = {.rows = hidden, .cols = q};
-  l.down = {.rows = hidden, .cols = ffn};
-  l.qkv.codes = codes(a + "q_proj", q, hidden);
-  codes(a + "k_proj", kv, hidden);
-  codes(a + "v_proj", kv, hidden);
-  l.gate_up.codes = codes(m + "gate_proj", ffn, hidden);
-  codes(m + "up_proj", ffn, hidden);
-  l.o.codes = codes(a + "o_proj", hidden, q);
-  l.down.codes = codes(m + "down_proj", hidden, ffn);
-  walk_layer_tail(at, slot, p, l);
+  l.qkv = {.rows = cfg.qkv_rows(), .cols = cfg.hidden};
+  l.gate_up = {.rows = 2 * cfg.ffn, .cols = cfg.hidden};
+  l.o = {.rows = cfg.hidden, .cols = q};
+  l.down = {.rows = cfg.hidden, .cols = cfg.ffn};
+  l.qkv.codes = codes(a + "q_proj", q, cfg.hidden);
+  codes(a + "k_proj", kv, cfg.hidden);
+  codes(a + "v_proj", kv, cfg.hidden);
+  l.gate_up.codes = codes(m + "gate_proj", cfg.ffn, cfg.hidden);
+  codes(m + "up_proj", cfg.ffn, cfg.hidden);
+  l.o.codes = codes(a + "o_proj", cfg.hidden, q);
+  l.down.codes = codes(m + "down_proj", cfg.hidden, cfg.ffn);
+  walk_layer_tail(at, slot, p, l, cfg);
   return l;
 }
 
-LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, std::vector<W4Job>* w4_jobs = nullptr) {
-  constexpr int q = q_heads * head_dim, kv = kv_heads * head_dim;
+LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, const Config& cfg, std::vector<W4Job>* w4_jobs = nullptr) {
+  const int q = cfg.q_heads * cfg.head_dim, kv = cfg.kv_heads * cfg.head_dim;
   const std::string a = p + "self_attn.", m = p + "mlp.";
   auto reserve_codes = [&](int rows, int cols) {
     return reinterpret_cast<std::uint8_t*>(at.reserve(slot, std::size_t(rows) * cols / 2));
@@ -171,26 +173,26 @@ LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, std::vector<W4
   };
 
   LayerW4 l;
-  l.qkv = {.rows = qkv_rows, .cols = hidden};
-  l.gate_up = {.rows = 2 * ffn, .cols = hidden};
-  l.o = {.rows = hidden, .cols = q};
-  l.down = {.rows = hidden, .cols = ffn};
+  l.qkv = {.rows = cfg.qkv_rows(), .cols = cfg.hidden};
+  l.gate_up = {.rows = 2 * cfg.ffn, .cols = cfg.hidden};
+  l.o = {.rows = cfg.hidden, .cols = q};
+  l.down = {.rows = cfg.hidden, .cols = cfg.ffn};
 
-  auto* q_c = reserve_codes(q, hidden);
-  auto* k_c = reserve_codes(kv, hidden);
-  auto* v_c = reserve_codes(kv, hidden);
-  auto* g_c = reserve_codes(ffn, hidden);
-  auto* u_c = reserve_codes(ffn, hidden);
-  auto* o_c = reserve_codes(hidden, q);
-  auto* d_c = reserve_codes(hidden, ffn);
+  auto* q_c = reserve_codes(q, cfg.hidden);
+  auto* k_c = reserve_codes(kv, cfg.hidden);
+  auto* v_c = reserve_codes(kv, cfg.hidden);
+  auto* g_c = reserve_codes(cfg.ffn, cfg.hidden);
+  auto* u_c = reserve_codes(cfg.ffn, cfg.hidden);
+  auto* o_c = reserve_codes(cfg.hidden, q);
+  auto* d_c = reserve_codes(cfg.hidden, cfg.ffn);
 
-  auto* q_p = reserve_params(q, hidden);
-  auto* k_p = reserve_params(kv, hidden);
-  auto* v_p = reserve_params(kv, hidden);
-  auto* g_p = reserve_params(ffn, hidden);
-  auto* u_p = reserve_params(ffn, hidden);
-  auto* o_p = reserve_params(hidden, q);
-  auto* d_p = reserve_params(hidden, ffn);
+  auto* q_p = reserve_params(q, cfg.hidden);
+  auto* k_p = reserve_params(kv, cfg.hidden);
+  auto* v_p = reserve_params(kv, cfg.hidden);
+  auto* g_p = reserve_params(cfg.ffn, cfg.hidden);
+  auto* u_p = reserve_params(cfg.ffn, cfg.hidden);
+  auto* o_p = reserve_params(cfg.hidden, q);
+  auto* d_p = reserve_params(cfg.hidden, cfg.ffn);
 
   l.qkv.codes = q_c, l.gate_up.codes = g_c, l.o.codes = o_c, l.down.codes = d_c;
   l.qkv.params = q_p, l.gate_up.params = g_p, l.o.params = o_p, l.down.params = d_p;
@@ -204,22 +206,22 @@ LayerW4 walk_layer_w4(Placer& at, int slot, const std::string& p, std::vector<W4
                                  " bytes), expected I8 (" + std::to_string(expect) + " bytes)");
       w4_jobs->push_back({reinterpret_cast<const std::int8_t*>(tv.data), c, pr, rows, cols});
     };
-    add(a + "q_proj", q_c, q_p, q, hidden);
-    add(a + "k_proj", k_c, k_p, kv, hidden);
-    add(a + "v_proj", v_c, v_p, kv, hidden);
-    add(m + "gate_proj", g_c, g_p, ffn, hidden);
-    add(m + "up_proj", u_c, u_p, ffn, hidden);
-    add(a + "o_proj", o_c, o_p, hidden, q);
-    add(m + "down_proj", d_c, d_p, hidden, ffn);
+    add(a + "q_proj", q_c, q_p, q, cfg.hidden);
+    add(a + "k_proj", k_c, k_p, kv, cfg.hidden);
+    add(a + "v_proj", v_c, v_p, kv, cfg.hidden);
+    add(m + "gate_proj", g_c, g_p, cfg.ffn, cfg.hidden);
+    add(m + "up_proj", u_c, u_p, cfg.ffn, cfg.hidden);
+    add(a + "o_proj", o_c, o_p, cfg.hidden, q);
+    add(m + "down_proj", d_c, d_p, cfg.hidden, cfg.ffn);
   }
 
-  walk_layer_tail(at, slot, p, l);
+  walk_layer_tail(at, slot, p, l, cfg);
   return l;
 }
 
-Merger walk_merger(Placer& at, int slot, const std::string& p, int norm_width) {
+Merger walk_merger(Placer& at, int slot, const std::string& p, int norm_width, int out_hidden) {
   return {bf16_linear(at, slot, p + "linear_fc1", merged_cols, merged_cols),
-          bf16_linear(at, slot, p + "linear_fc2", hidden, merged_cols),
+          bf16_linear(at, slot, p + "linear_fc2", out_hidden, merged_cols),
           bf16s(at, slot, p + "norm.weight", norm_width),
           bf16s(at, slot, p + "norm.bias", norm_width)};
 }
@@ -244,14 +246,16 @@ int vision_piece_for_deepstack(int tap, int v_pieces) {
   return tap;
 }
 
-Vision walk_vision(Placer& at, int v_pieces) {
+Vision walk_vision(Placer& at, int v_pieces, const Config& cfg) {
+  const std::string vp =
+      (at.checkpoint() && at.checkpoint()->has("model.visual.patch_embed.proj.weight")) ? "model.visual." : "visual.";
   Vision v;
-  v.patch = bf16_linear(at, 0, "visual.patch_embed.proj", vision_hidden, patch_cols);
-  v.pos = bf16s(at, 0, "visual.pos_embed.weight", std::size_t(pos_grid) * pos_grid * vision_hidden);
+  v.patch = bf16_linear(at, 0, vp + "patch_embed.proj", vision_hidden, patch_cols);
+  v.pos = bf16s(at, 0, vp + "pos_embed.weight", std::size_t(pos_grid) * pos_grid * vision_hidden);
   int tap = 0;
   for (int b = 0; b < vision_blocks; ++b) {
     const int slot = vision_piece_for_block(b, v_pieces);
-    const std::string p = "visual.blocks." + std::to_string(b) + ".";
+    const std::string p = vp + "blocks." + std::to_string(b) + ".";
     VisionBlock& block = v.blocks[b];
     block.qkv = bf16_linear(at, slot, p + "attn.qkv", 3 * vision_hidden, vision_hidden);
     block.proj = bf16_linear(at, slot, p + "attn.proj", vision_hidden, vision_hidden);
@@ -263,11 +267,11 @@ Vision walk_vision(Placer& at, int v_pieces) {
     block.norm2_b = bf16s(at, slot, p + "norm2.bias", vision_hidden);
     if (tap < 3 && b == deepstack_blocks[tap]) {
       const int ds_slot = vision_piece_for_deepstack(tap, v_pieces);
-      v.deepstack[tap] = walk_merger(at, ds_slot, "visual.deepstack_merger_list." + std::to_string(tap) + ".", merged_cols);
+      v.deepstack[tap] = walk_merger(at, ds_slot, vp + "deepstack_merger_list." + std::to_string(tap) + ".", merged_cols, cfg.hidden);
       ++tap;
     }
   }
-  v.merger = walk_merger(at, v_pieces - 1, "visual.merger.", vision_hidden);
+  v.merger = walk_merger(at, v_pieces - 1, vp + "merger.", vision_hidden, cfg.hidden);
   return v;
 }
 
@@ -426,15 +430,16 @@ struct AllocatedHost {
 };
 
 template <class WalkLayer>
-AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, WalkLayer&& walk_layer_fn, bool allow_pageable = true) {
-  const int total_pieces = v_pieces + layers;
+AllocatedHost allocate_host(WeightPrecision precision, int v_pieces, const Config& cfg, WalkLayer&& walk_layer_fn, bool allow_pageable = true) {
+  const int total_pieces = v_pieces + cfg.layers;
   Placer sizing(std::vector<std::byte*>(total_pieces, nullptr));
-  walk_vision(sizing, v_pieces);
-  for (int layer = 0; layer < layers; ++layer) walk_layer_fn(sizing, v_pieces + layer);
+  walk_vision(sizing, v_pieces, cfg);
+  for (int layer = 0; layer < cfg.layers; ++layer) walk_layer_fn(sizing, v_pieces + layer);
 
   AllocatedHost out;
   out.host.precision = precision;
   out.host.vision_piece_count = v_pieces;
+  out.host.config = cfg;
   std::vector<std::size_t> starts(total_pieces);
   for (int p = 0; p < total_pieces; ++p) {
     starts[p] = out.total;
@@ -483,52 +488,99 @@ Pageable::~Pageable() {
   if (data_) os::free_hugepage(data_, size_);
 }
 
-Layer layer_at(const std::byte* slot) {
-  Placer view({const_cast<std::byte*>(slot)});
-  return walk_layer(view, 0, "");
+bool is_convrot256_descriptor(const TensorView& descriptor) {
+  if (descriptor.dtype != Dtype::u8 || descriptor.bytes == 0) return false;
+  try {
+    const auto j = nlohmann::json::parse(reinterpret_cast<const char*>(descriptor.data),
+                                         reinterpret_cast<const char*>(descriptor.data) + descriptor.bytes);
+    if (!j.is_object() || j.value("format", "") != "int8_tensorwise") return false;
+    if (!j.contains("convrot") || j.at("convrot") != true) return false;
+    if (!j.contains("convrot_groupsize")) return true;  // default 256 per spec
+    const auto& g = j.at("convrot_groupsize");
+    return g.is_number_integer() && g.get<int>() == 256;
+  } catch (...) {
+    return false;
+  }
 }
 
-LayerW4 layer_w4_at(const std::byte* slot) {
-  Placer view({const_cast<std::byte*>(slot)});
-  return walk_layer_w4(view, 0, "");
+Config detect_config(const Safetensors& checkpoint) {
+  const TensorView& emb = checkpoint.at("model.embed_tokens.weight");
+  if (emb.shape.size() != 2 || emb.shape[1] <= 0)
+    throw std::runtime_error("text encoder: invalid model.embed_tokens.weight shape");
+  const TensorView& q_proj = checkpoint.at("model.layers.0.self_attn.q_proj.weight");
+  const TensorView& k_proj = checkpoint.at("model.layers.0.self_attn.k_proj.weight");
+  const TensorView& q_norm = checkpoint.at("model.layers.0.self_attn.q_norm.weight");
+  const TensorView& gate = checkpoint.at("model.layers.0.mlp.gate_proj.weight");
+  if (q_proj.shape.size() != 2 || k_proj.shape.size() != 2 || q_norm.shape.size() != 1 || gate.shape.size() != 2)
+    throw std::runtime_error("text encoder: unexpected layer 0 tensor rank");
+  Config cfg;
+  cfg.hidden = int(emb.shape[1]);
+  cfg.head_dim = int(q_norm.shape[0]);
+  if (cfg.head_dim <= 0 || q_proj.shape[0] % cfg.head_dim != 0 || k_proj.shape[0] % cfg.head_dim != 0)
+    throw std::runtime_error("text encoder: invalid head dimensions");
+  cfg.q_heads = int(q_proj.shape[0]) / cfg.head_dim;
+  cfg.kv_heads = int(k_proj.shape[0]) / cfg.head_dim;
+  cfg.ffn = int(gate.shape[0]);
+  int n_layers = 0;
+  while (checkpoint.has("model.layers." + std::to_string(n_layers) + ".input_layernorm.weight")) ++n_layers;
+  if (n_layers <= 0) throw std::runtime_error("text encoder: no model.layers found");
+  cfg.layers = n_layers;
+  const std::size_t q = std::size_t(cfg.q_heads) * cfg.head_dim;
+  const std::size_t kv = std::size_t(cfg.kv_heads) * cfg.head_dim;
+  if (cfg.hidden % 256 != 0 || cfg.ffn % 256 != 0 || (q * cfg.hidden) % align != 0 || (kv * cfg.hidden) % align != 0 ||
+      (std::size_t(cfg.ffn) * cfg.hidden) % align != 0 || (q * 4) % align != 0 || (kv * 4) % align != 0 ||
+      (std::size_t(cfg.ffn) * 4) % align != 0)
+    throw std::runtime_error("text encoder: unsupported unaligned model dimensions");
+  return cfg;
 }
 
-Vision vision_at(std::span<const std::byte* const> slot_ptrs) {
+Layer layer_at(const std::byte* slot, const Config& cfg) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return walk_layer(view, 0, "", cfg);
+}
+
+LayerW4 layer_w4_at(const std::byte* slot, const Config& cfg) {
+  Placer view({const_cast<std::byte*>(slot)});
+  return walk_layer_w4(view, 0, "", cfg);
+}
+
+Vision vision_at(std::span<const std::byte* const> slot_ptrs, const Config& cfg) {
   const int n = int(slot_ptrs.size());
   if (n != vision_pieces && n != vision_pieces_w4)
     throw std::invalid_argument("vision_at: expected 3 or 5 vision pieces, got " + std::to_string(n));
   std::vector<std::byte*> bases(n);
   for (int i = 0; i < n; ++i) bases[i] = const_cast<std::byte*>(slot_ptrs[i]);
   Placer view(std::move(bases));
-  return walk_vision(view, n);
+  return walk_vision(view, n, cfg);
 }
 
-Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2) {
+Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2, const Config& cfg) {
   const std::byte* const ptrs[3] = {v0, v1, v2};
-  return vision_at(ptrs);
+  return vision_at(ptrs, cfg);
 }
 
 Host load(const Safetensors& checkpoint) {
+  const Config cfg = detect_config(checkpoint);
   AllocatedHost alloc = allocate_host(
-      WeightPrecision::int8, vision_pieces, [](Placer& p, int slot) { walk_layer(p, slot, ""); },
+      WeightPrecision::int8, vision_pieces, cfg, [&](Placer& p, int slot) { walk_layer(p, slot, "", cfg); },
        false);
   if (!alloc.host.is_pinned()) {
 
-    Placer view(std::vector<std::byte*>(vision_pieces + layers, nullptr), &checkpoint);
-    walk_vision(view, vision_pieces);
-    for (int layer = 0; layer < layers; ++layer)
-      walk_layer(view, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
+    Placer view(std::vector<std::byte*>(vision_pieces + cfg.layers, nullptr), &checkpoint);
+    walk_vision(view, vision_pieces, cfg);
+    for (int layer = 0; layer < cfg.layers; ++layer)
+      walk_layer(view, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".", cfg);
     alloc.host.pieces.copies = view.take_copies();
-    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={}",
+    log("text_weights", std::format("host=mmap gb={:.2f} slot_mb={:.1f} pieces={} layers={} hidden={}",
                                     double(alloc.total) / 1e9, double(alloc.host.pieces.slot_bytes) / 1048576.0,
-                                    alloc.host.pieces.copies.size()));
+                                    alloc.host.pieces.copies.size(), cfg.layers, cfg.hidden));
     return std::move(alloc.host);
   }
 
   Placer loading(alloc.bases, &checkpoint);
-  walk_vision(loading, vision_pieces);
-  for (int layer = 0; layer < layers; ++layer)
-    walk_layer(loading, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".");
+  walk_vision(loading, vision_pieces, cfg);
+  for (int layer = 0; layer < cfg.layers; ++layer)
+    walk_layer(loading, vision_pieces + layer, "model.layers." + std::to_string(layer) + ".", cfg);
 
   std::atomic<std::size_t> next = 0;
   const std::vector<Job>& jobs = loading.jobs();
@@ -550,8 +602,9 @@ Host load(const Safetensors& checkpoint) {
 
 Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   const auto t0 = std::chrono::steady_clock::now();
+  const Config cfg = detect_config(checkpoint);
   AllocatedHost alloc =
-      allocate_host(WeightPrecision::int4, vision_pieces_w4, [](Placer& p, int slot) { walk_layer_w4(p, slot, ""); });
+      allocate_host(WeightPrecision::int4, vision_pieces_w4, cfg, [&](Placer& p, int slot) { walk_layer_w4(p, slot, "", cfg); });
 
   std::uint64_t ckpt_bytes = 0, ckpt_mtime = 0;
   const fs::path cache = w4_cache_path(checkpoint_path, ckpt_bytes, ckpt_mtime);
@@ -559,10 +612,10 @@ Host load_w4(const Safetensors& checkpoint, const fs::path& checkpoint_path) {
   if (!hit) {
     Placer loading(alloc.bases, &checkpoint);
     std::vector<W4Job> w4_jobs;
-    w4_jobs.reserve(std::size_t(layers) * 7);
-    walk_vision(loading, vision_pieces_w4);
-    for (int layer = 0; layer < layers; ++layer)
-      walk_layer_w4(loading, vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", &w4_jobs);
+    w4_jobs.reserve(std::size_t(cfg.layers) * 7);
+    walk_vision(loading, vision_pieces_w4, cfg);
+    for (int layer = 0; layer < cfg.layers; ++layer)
+      walk_layer_w4(loading, vision_pieces_w4 + layer, "model.layers." + std::to_string(layer) + ".", cfg, &w4_jobs);
 
     struct Slice { const W4Job* job; int row_begin, row_end; };
     std::vector<Slice> slices;

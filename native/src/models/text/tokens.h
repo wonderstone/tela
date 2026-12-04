@@ -31,6 +31,25 @@ Tokens present(const Tokenizer& tokenizer, const Picture& sheet,
                std::string_view picture_label = "<Picture %d>: ");
 Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position);
 
-std::vector<float2> rope(const Tokens& tokens);
+inline constexpr std::string_view qwen21_default_system_prompt =
+    "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
+
+struct VisionSpan {
+  int start = 0;  // index in full token sequence of first <|image_pad|>
+  int count = 0;  // number of merged vision tokens
+};
+
+struct Qwen21Tokens {
+  Tokens tokens;
+  int system_prefix_len = 0;            // tokens before second <|im_start|> (dropped post-LM)
+  std::vector<VisionSpan> vision_spans; // per-reference <|image_pad|> spans in full sequence
+  std::vector<int> image_slots;         // insertion indices after dropping system prefix & vision spans
+};
+
+Qwen21Tokens present_qwen21(const Tokenizer& tokenizer, std::string_view prompt,
+                            std::span<const Picture> refs = {},
+                            std::string_view system_prompt = qwen21_default_system_prompt);
+
+std::vector<float2> rope(const Tokens& tokens, const Config& cfg = qwen3_vl_32b());
 
 }

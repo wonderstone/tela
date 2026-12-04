@@ -42,6 +42,7 @@ struct Host {
   Pieces pieces;
   WeightPrecision precision = WeightPrecision::int8;
   int vision_piece_count = vision_pieces;
+  Config config = qwen3_vl_32b();
 
   bool is_pinned() const { return region != nullptr; }
   std::byte* data() const { return region ? region->data() : pageable ? pageable->data() : nullptr; }
@@ -82,9 +83,11 @@ struct Vision {
 
 Host load(const Safetensors& checkpoint);
 Host load_w4(const Safetensors& checkpoint, const std::filesystem::path& checkpoint_path = {});
-Layer layer_at(const std::byte* slot);
-LayerW4 layer_w4_at(const std::byte* slot);
-Vision vision_at(std::span<const std::byte* const> slot_ptrs);
-Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2);
+bool is_convrot256_descriptor(const TensorView& descriptor);
+
+Layer layer_at(const std::byte* slot, const Config& cfg = qwen3_vl_32b());
+LayerW4 layer_w4_at(const std::byte* slot, const Config& cfg = qwen3_vl_32b());
+Vision vision_at(std::span<const std::byte* const> slot_ptrs, const Config& cfg = qwen3_vl_32b());
+Vision vision_at(const std::byte* v0, const std::byte* v1, const std::byte* v2, const Config& cfg = qwen3_vl_32b());
 
 }

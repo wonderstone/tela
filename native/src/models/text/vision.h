@@ -25,6 +25,7 @@ struct VisionOut {
 std::size_t vision_bytes(std::span<const Span> spans);
 void patchify(std::span<const Span> spans, void* rgb_scratch, float* out, cudaStream_t stream);
 
-void run_vision(Ring& ring, std::span<const Span> spans, void* scratch, const VisionOut& out, cudaStream_t stream);
+void run_vision(Ring& ring, std::span<const Span> spans, void* scratch, const VisionOut& out, cudaStream_t stream,
+                const Config& cfg = qwen3_vl_32b());
 
 }

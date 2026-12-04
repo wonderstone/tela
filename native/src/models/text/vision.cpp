@@ -172,14 +172,14 @@ void run_block(const VisionBlock& blk, const Buffers& b, int span_count, cudaStr
   vision_ops::add_residual(b.x, b.buf_b, std::size_t(rows) * vision_hidden, stream);
 }
 
-void run_merger(const Merger& m, const Buffers& b, int norm_width, __nv_bfloat16* out, cudaStream_t stream) {
+void run_merger(const Merger& m, const Buffers& b, int norm_width, __nv_bfloat16* out, int out_hidden, cudaStream_t stream) {
   const int merged_rows = b.patches / (merge * merge);
   const int norm_rows = (norm_width == merged_cols) ? merged_rows : b.patches;
   vision_ops::layer_norm(b.x, m.norm_w, m.norm_b, norm_rows, norm_width, vision_eps, b.buf_b, stream);
   tf32_linear(b.buf_b, merged_rows, m.fc1, b.buf_a, b, stream);
   vision_ops::gelu_exact(b.buf_a, std::size_t(merged_rows) * merged_cols, stream);
   tf32_linear(b.buf_a, merged_rows, m.fc2, b.buf_b, b, stream);
-  to_bf16(b.buf_b, out, std::size_t(merged_rows) * hidden, stream);
+  to_bf16(b.buf_b, out, std::size_t(merged_rows) * out_hidden, stream);
 }
 
 Buffers chunk_view(const Buffers& base, const SpanChunk& c) {
@@ -242,7 +242,7 @@ void patchify(std::span<const Span> spans, void* rgb_scratch, float* out, cudaSt
 }
 
 void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, void* scratch, const VisionOut& out,
-                       int max_chunk_patches, cudaStream_t stream) {
+                       int max_chunk_patches, cudaStream_t stream, const Config& cfg = qwen3_vl_32b()) {
   if (v_pieces != vision_pieces && v_pieces != vision_pieces_w4)
     throw std::invalid_argument("run_vision_pieces: unsupported vision piece count " + std::to_string(v_pieces));
   if (spans.empty()) {
@@ -281,7 +281,7 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
 
   std::vector<const std::byte*> slot_ptrs(v_pieces);
   for (int p = 0; p < v_pieces; ++p) slot_ptrs[p] = ring.slot(p);
-  const Vision v = vision_at(slot_ptrs);
+  const Vision v = vision_at(slot_ptrs, cfg);
 
   auto stage = [&](int piece, bool need_patch, auto&& fn) {
     run_vision_piece(ring, piece, spans, chunks, b, single_chunk, need_patch, stream, fn);
@@ -291,7 +291,7 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
     vision_ops::add_pos_embed(bc.buf_b, v.pos, bc.segs, bc.grids, int(c.span_count), bc.patches, bc.x, stream);
   };
   auto emit_ds = [&](int tap, const SpanChunk& c, const Buffers& bc) {
-    run_merger(v.deepstack[tap], bc, merged_cols, out.deepstack[tap] + std::size_t(c.merged_begin) * hidden, stream);
+    run_merger(v.deepstack[tap], bc, merged_cols, out.deepstack[tap] + std::size_t(c.merged_begin) * cfg.hidden, cfg.hidden, stream);
   };
 
   if (v_pieces == vision_pieces) {
@@ -308,7 +308,7 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
       run_vision_block(v, c, bc, deepstack_blocks[1] + 1, deepstack_blocks[2] + 1, stream);
       emit_ds(2, c, bc);
       run_vision_block(v, c, bc, deepstack_blocks[2] + 1, vision_blocks, stream);
-      run_merger(v.merger, bc, vision_hidden, out.merged + std::size_t(c.merged_begin) * hidden, stream);
+      run_merger(v.merger, bc, vision_hidden, out.merged + std::size_t(c.merged_begin) * cfg.hidden, cfg.hidden, stream);
     });
   } else {
     stage(0, true, [&](const SpanChunk& c, const Buffers& bc) {
@@ -329,13 +329,14 @@ void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, vo
     stage(4, false, [&](const SpanChunk& c, const Buffers& bc) {
       emit_ds(2, c, bc);
       run_vision_block(v, c, bc, 25, vision_blocks, stream);
-      run_merger(v.merger, bc, vision_hidden, out.merged + std::size_t(c.merged_begin) * hidden, stream);
+      run_merger(v.merger, bc, vision_hidden, out.merged + std::size_t(c.merged_begin) * cfg.hidden, cfg.hidden, stream);
     });
   }
 }
 
-void run_vision(Ring& ring, std::span<const Span> spans, void* scratch, const VisionOut& out, cudaStream_t stream) {
-  run_vision_pieces(ring, vision_pieces, spans, scratch, out, 0, stream);
+void run_vision(Ring& ring, std::span<const Span> spans, void* scratch, const VisionOut& out, cudaStream_t stream,
+                const Config& cfg) {
+  run_vision_pieces(ring, vision_pieces, spans, scratch, out, 0, stream, cfg);
 }
 
 }

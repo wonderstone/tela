@@ -16,11 +16,10 @@ namespace h3::text_encoder {
 
 namespace {
 
-std::pair<int, int> smart_resize(int height, int width) {
+std::pair<int, int> smart_resize(int height, int width, double max_pixels = 12845056.0) {
   if (height <= 0 || width <= 0) throw std::runtime_error("tokens: picture dimensions must be positive");
   constexpr int factor = patch * merge;
   constexpr double min_pixels = 3136.0;
-  constexpr double max_pixels = 12845056.0;
   int h_bar = int(std::nearbyint(double(height) / factor)) * factor;
   int w_bar = int(std::nearbyint(double(width) / factor)) * factor;
   if (double(h_bar) * w_bar > max_pixels) {
@@ -55,8 +54,9 @@ void append_text(Tokens& out, const Tokenizer& tokenizer, std::string_view text)
   out.tags.insert(out.tags.end(), ids.size(), 1);
 }
 
-void append_vision(Tokens& out, const Picture& pic, std::vector<std::pair<int, int>>& spans) {
-  const auto [hb, wb] = smart_resize(pic.h, pic.w);
+void append_vision(Tokens& out, const Picture& pic, std::vector<std::pair<int, int>>& spans,
+                   double max_pixels = 12845056.0, std::int32_t pad_id = 0) {
+  const auto [hb, wb] = smart_resize(pic.h, pic.w, max_pixels);
   const Grid grid{hb / patch, wb / patch};
   const int mh = grid.h / merge, mw = grid.w / merge;
   const int count = mh * mw;
@@ -64,7 +64,7 @@ void append_vision(Tokens& out, const Picture& pic, std::vector<std::pair<int, i
   out.ids.push_back(vision_start);
   out.tags.push_back(0);
   const int start = int(out.ids.size());
-  out.ids.resize(std::size_t(start) + count, 0);
+  out.ids.resize(std::size_t(start) + count, pad_id);
   out.tags.resize(std::size_t(start) + count, 0);
   for (int k = 0; k < count; ++k) out.vision.push_back(start + k);
   out.grids.push_back(grid);
@@ -166,11 +166,46 @@ Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, fl
   return out;
 }
 
-std::vector<float2> rope(const Tokens& tokens) {
+Qwen21Tokens present_qwen21(const Tokenizer& tokenizer, std::string_view prompt,
+                            std::span<const Picture> refs, std::string_view system_prompt) {
+  if (refs.size() > 8)
+    throw std::invalid_argument("present_qwen21: at most 8 reference images are supported");
+
+  Qwen21Tokens res;
+  std::vector<std::pair<int, int>> spans;
+
+  if (!system_prompt.empty()) append_text(res.tokens, tokenizer, system_prompt);
+  res.system_prefix_len = int(res.tokens.ids.size());
+
+  append_text(res.tokens, tokenizer, "<|im_start|>user\n");
+  constexpr double qwen3vl_max_pixels = 16777216.0;
+  for (std::size_t i = 0; i < refs.size(); ++i) {
+    std::string label = (i == 0 ? "" : " ") + std::string("<image") + std::to_string(i + 1) + ">";
+    append_text(res.tokens, tokenizer, label);
+    append_vision(res.tokens, refs[i], spans, qwen3vl_max_pixels, image_pad);
+  }
+  append_text(res.tokens, tokenizer, prompt.empty() ? std::string_view(" ") : prompt);
+  append_text(res.tokens, tokenizer, "<|im_end|>\n<|im_start|>assistant\n");
+
+  fill_positions(res.tokens, spans, 0, 0.f);
+
+  res.vision_spans.reserve(spans.size());
+  res.image_slots.reserve(spans.size());
+  int dropped_vision = 0;
+  for (const auto& [start, count] : spans) {
+    res.vision_spans.push_back({start, count});
+    res.image_slots.push_back(start - res.system_prefix_len - dropped_vision);
+    dropped_vision += count;
+  }
+  return res;
+}
+
+std::vector<float2> rope(const Tokens& tokens, const Config& cfg) {
   const int rows = int(tokens.ids.size());
-  constexpr int pairs = head_dim / 2;
-  std::array<float, pairs> inv_freq{};
-  for (int j = 0; j < pairs; ++j) inv_freq[j] = 1.0f / std::pow(rope_theta, float(2 * j) / float(head_dim));
+  const int pairs = cfg.head_dim / 2;
+  std::vector<float> inv_freq(static_cast<std::size_t>(pairs));
+  for (int j = 0; j < pairs; ++j)
+    inv_freq[j] = 1.0f / std::pow(cfg.rope_theta, float(2 * j) / float(cfg.head_dim));
 
   std::vector<float2> out(std::size_t(rows) * pairs);
   for (int r = 0; r < rows; ++r) {
@@ -178,7 +213,9 @@ std::vector<float2> rope(const Tokens& tokens) {
     const float h_pos = tokens.positions[std::size_t(rows) + r];
     const float w_pos = tokens.positions[std::size_t(2) * rows + r];
     for (int j = 0; j < pairs; ++j) {
-      const float pos = (j < mrope_hw_pairs && j % 3 == 1) ? h_pos : (j < mrope_hw_pairs && j % 3 == 2) ? w_pos : t_pos;
+      const float pos = (j < cfg.mrope_hw_pairs && j % 3 == 1) ? h_pos
+                      : (j < cfg.mrope_hw_pairs && j % 3 == 2) ? w_pos
+                                                               : t_pos;
       const double angle = double(inv_freq[j] * pos);
       out[std::size_t(r) * pairs + j] = float2{float(std::cos(angle)), float(std::sin(angle))};
     }
