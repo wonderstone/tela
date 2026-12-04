@@ -122,7 +122,7 @@ endif()
 
 # The encoder and decoder models, each one library at the model level that only engine/codecs.cpp calls.
 # Each spec maps target suffix -> folder under src/models/ so test auto-discovery stays unchanged.
-foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "qwen21_vae:models/vae/qwen21")
+foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "qwen21_vae:models/vae/qwen21" "qwen21_dit:models/qwen21")
   string(REPLACE ":" ";" pair ${spec})
   list(GET pair 0 target)
   list(GET pair 1 folder)
@@ -143,7 +143,7 @@ if(_h3_cg_dir)
     target_link_libraries(h3 PRIVATE m pthread)
   endif()
 endif()
-foreach(target text_encoder vae audio_vae qwen21_vae)
+foreach(target text_encoder vae audio_vae qwen21_vae qwen21_dit)
   if(TARGET h3_${target})
     target_link_libraries(h3 PRIVATE h3_${target})
   endif()

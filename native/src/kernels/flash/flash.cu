@@ -303,7 +303,7 @@ constexpr int smem_bytes_for =
 template <int D, int warps>
 constexpr int min_ctas_for = (D == 128) ? (warps == 4 ? 2 : 1) : 2;
 
-template <int D, int warps, bool is_causal>
+template <int D, int warps, bool is_causal, bool has_prefix = is_causal>
 __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_kernel(Args a, int max_tiles) {
   constexpr int D_pad = k_pad<D>;
   constexpr int threads = warps * 32;
@@ -388,14 +388,14 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
   __syncthreads();
 
-  const int prefix_rows = (is_causal && a.prefix != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
-  const int n_prefix_tiles = is_causal ? ((prefix_rows + k_tile - 1) / k_tile) : 0;
+  const int prefix_rows = (has_prefix && a.prefix != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
+  const int n_prefix_tiles = has_prefix ? ((prefix_rows + k_tile - 1) / k_tile) : 0;
   const int max_seg_k = is_causal ? min(seg_len, q_local0 + Br) : seg_len;
   const int n_seg_tiles = (max_seg_k + k_tile - 1) / k_tile;
   const int total_tiles = n_prefix_tiles + n_seg_tiles;
 
-  const __nv_bfloat16* pk_base = (is_causal && prefix_rows > 0) ? (a.prefix + std::size_t(kv_h) * prefix_rows * D) : a.k;
-  const __nv_bfloat16* pv_base = (is_causal && prefix_rows > 0) ? (a.prefix + std::size_t(a.kv_heads + kv_h) * prefix_rows * D) : a.v;
+  const __nv_bfloat16* pk_base = (has_prefix && prefix_rows > 0) ? (a.prefix + std::size_t(kv_h) * prefix_rows * D) : a.k;
+  const __nv_bfloat16* pv_base = (has_prefix && prefix_rows > 0) ? (a.prefix + std::size_t(a.kv_heads + kv_h) * prefix_rows * D) : a.v;
   const __nv_bfloat16* sk_base = a.k + std::size_t(seg_begin) * a.row_stride + std::size_t(kv_h) * a.head_stride;
   const __nv_bfloat16* sv_base = a.v + std::size_t(seg_begin) * a.row_stride + std::size_t(kv_h) * a.head_stride;
 
@@ -418,13 +418,13 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   };
 
   auto issue_half = [&](int t, bool is_v, uint32_t slot_base) {
-    if constexpr (is_causal) {
+    if constexpr (has_prefix) {
       if (t < n_prefix_tiles) {
         issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
         return;
       }
     }
-    const int j = is_causal ? (t - n_prefix_tiles) : t;
+    const int j = has_prefix ? (t - n_prefix_tiles) : t;
     issue_tile(is_v ? sv_base : sk_base, j * k_tile, seg_len, a.row_stride, slot_base);
   };
 
@@ -442,7 +442,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const int v_chunk_half = lane >> 4;
 
   auto apply_mask = [&](int t, float (&s)[8][4]) {
-    if constexpr (is_causal) {
+    if constexpr (has_prefix) {
       if (t < n_prefix_tiles) {
         const int k0 = t * k_tile;
         if (k0 + k_tile > prefix_rows) {
@@ -455,7 +455,9 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
         }
         return;
       }
-      const int k0 = (t - n_prefix_tiles) * k_tile;
+    }
+    const int k0 = (has_prefix ? (t - n_prefix_tiles) : t) * k_tile;
+    if constexpr (is_causal) {
       if (k0 + k_tile - 1 > q_local0) {
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -468,7 +470,6 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
         }
       }
     } else {
-      const int k0 = t * k_tile;
       if (k0 + k_tile > seg_len) {
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
@@ -582,16 +583,16 @@ int smem_per_sm_for_current_device() {
   return smem;
 }
 
-template <int D, int warps, bool is_causal>
+template <int D, int warps, bool is_causal, bool has_prefix = is_causal>
 void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
-  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal>>(bytes);
+  if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, has_prefix>>(bytes);
   constexpr int Br = warps * 16;
   const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
   const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
   if (max_tiles <= 0) return;
   const dim3 grid(max_tiles, a.q_heads);
-  attend_kernel<D, warps, is_causal><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
+  attend_kernel<D, warps, is_causal, has_prefix><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -608,13 +609,15 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
   // D<=72 uses 8 warps (Br=128) when 2 CTAs fit in SMEM; D=128 uses 4 warps (Br=64) so 2 CTAs fit in 100 KB SMEM at 0 spills.
   if constexpr (D <= 72) {
     if (smem_per_sm_for_current_device() >= 2 * smem_bytes_for<D, 8> + 1024) {
-      if (a.mask == Mask::causal) launch_attend<D, 8, true>(a, stream);
-      else launch_attend<D, 8, false>(a, stream);
+      if (a.mask == Mask::causal) launch_attend<D, 8, true, true>(a, stream);
+      else if (a.prefix != nullptr && a.prefix_rows > 0) launch_attend<D, 8, false, true>(a, stream);
+      else launch_attend<D, 8, false, false>(a, stream);
       return;
     }
   }
-  if (a.mask == Mask::causal) launch_attend<D, 4, true>(a, stream);
-  else launch_attend<D, 4, false>(a, stream);
+  if (a.mask == Mask::causal) launch_attend<D, 4, true, true>(a, stream);
+  else if (a.prefix != nullptr && a.prefix_rows > 0) launch_attend<D, 4, false, true>(a, stream);
+  else launch_attend<D, 4, false, false>(a, stream);
 }
 
 }
