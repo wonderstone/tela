@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace h3::cli {
 
@@ -14,6 +15,7 @@ struct Qwen21ServeConfig {
   std::filesystem::path tok_dir;
   std::filesystem::path vae_path;
   std::filesystem::path dit_path;
+  std::vector<std::filesystem::path> allowed_roots;
 };
 
 struct Qwen21Server;

@@ -108,9 +108,17 @@ bool parse_lora_key(const std::string& raw_key, int& block_idx, LoraTarget& targ
   block_idx = -1;
 
   std::string k = raw_key;
-  for (const char* pfx : {"model.diffusion_model.", "diffusion_model.", "transformer.", "base_model.model."}) {
-    const std::size_t len = std::strlen(pfx);
-    if (k.compare(0, len, pfx) == 0) k.erase(0, len);
+  bool stripped = true;
+  while (stripped) {
+    stripped = false;
+    for (const char* pfx : {"base_model.model.", "model.diffusion_model.", "diffusion_model.", "transformer."}) {
+      const std::size_t len = std::strlen(pfx);
+      if (k.compare(0, len, pfx) == 0) {
+        k.erase(0, len);
+        stripped = true;
+        break;
+      }
+    }
   }
 
   std::string base;
@@ -263,8 +271,18 @@ LoraLoadReport LoraStack::load(const std::vector<LoraSpec>& specs, cudaStream_t 
       const int rank = static_cast<int>(p.a->shape[0]);
       const int in_dim = static_cast<int>(p.a->shape[1]);
       const int out_dim = static_cast<int>(p.b->shape[0]);
+      if (rank <= 0 || in_dim <= 0 || out_dim <= 0) {
+        throw std::invalid_argument("qwen21_lora: non-positive LoRA tensor dimension");
+      }
       if (static_cast<int>(p.b->shape[1]) != rank) {
-        throw std::runtime_error("qwen21_lora: rank mismatch between lora_A and lora_B");
+        throw std::invalid_argument("qwen21_lora: rank mismatch between lora_A and lora_B");
+      }
+      const auto tgt_e = static_cast<LoraTarget>(std::get<1>(kid));
+      const int col_off = std::get<2>(kid);
+      const int exp_in = (tgt_e == LoraTarget::mlp_out) ? 12288 : 4096;
+      const int exp_out = (tgt_e == LoraTarget::gate_up) ? 24576 : 4096;
+      if (in_dim != exp_in || col_off < 0 || col_off + out_dim > exp_out) {
+        throw std::invalid_argument("qwen21_lora: LoRA shape out of bounds for target projection");
       }
       const float alpha = p.alpha ? read_scalar_f32(*p.alpha) : static_cast<float>(rank);
       const float scale = spec.strength * (alpha / static_cast<float>(rank));
@@ -348,7 +366,7 @@ void LoraStack::apply(int li, LoraTarget t, const __nv_bfloat16* x, __nv_bfloat1
     g1.compute = CUBLAS_COMPUTE_32F;
     g1.alpha = 1.0f;
     g1.beta = 0.0f;
-    g1.min_align = 16;
+    g1.min_align = ((br.rank % 8) == 0 && (br.in_dim % 8) == 0) ? 16u : 0u;
     linear::dense_gemm(g1, stream);
 
     // Step 2: y[:, off : off + out_dim] += scale * (mid [rows, rank] @ B^T [rank, out_dim])
@@ -365,7 +383,7 @@ void LoraStack::apply(int li, LoraTarget t, const __nv_bfloat16* x, __nv_bfloat1
     g2.ldy = y_stride;
     g2.alpha = br.scale;
     g2.beta = 1.0f;
-    g2.min_align = 16;
+    g2.min_align = ((br.rank % 8) == 0 && (br.out_dim % 8) == 0 && (br.out_col_offset % 8) == 0) ? 16u : 0u;
     linear::dense_gemm(g2, stream);
   }
 }

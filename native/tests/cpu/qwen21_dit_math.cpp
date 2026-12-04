@@ -104,6 +104,11 @@ void test_lora_key_mapping() {
                                        bi, tgt, off, ia, ib, ial), "gate_up parse");
   check(bi == 31 && tgt == h3::qwen21_dit::LoraTarget::gate_up && off == 0 && ia, "gate_up fields");
 
+  // Nested PEFT prefix stripping (base_model.model.transformer.*)
+  check(h3::qwen21_dit::parse_lora_key("base_model.model.transformer.transformer_blocks.3.attn.to_q.lora_down.weight",
+                                       bi, tgt, off, ia, ib, ial), "nested PEFT parse");
+  check(bi == 3 && tgt == h3::qwen21_dit::LoraTarget::to_q && off == 0 && ia && !ib, "nested PEFT fields");
+
   // Unsorted image_slots must throw
   bool threw = false;
   try {

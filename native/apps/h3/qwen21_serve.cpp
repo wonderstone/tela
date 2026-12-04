@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/safetensors.h"
 #include "engine/media.h"
 #include "gpu/profile.h"
 #include "models/qwen21/qwen21_dit.h"
@@ -105,6 +106,77 @@ std::pair<int, int> fit_ref_dimensions(int w, int h) {
   return {nw, nh};
 }
 
+
+bool is_dit_bf16_checkpoint(const std::filesystem::path& p) {
+  const Safetensors st(p);
+  const std::string pfx = st.has("img_in.weight") ? "" : "model.diffusion_model.";
+  const std::string probe = pfx + "transformer_blocks.0.attn.to_q.weight";
+  if (!st.has(probe)) {
+    throw std::invalid_argument("qwen21 generate: checkpoint missing " + probe);
+  }
+  return st.at(probe).dtype == Dtype::bf16;
+}
+
+std::filesystem::path validate_safe_path(const std::filesystem::path& raw,
+                                         const std::vector<std::filesystem::path>& allowed_roots,
+                                         bool must_exist, const char* label) {
+  const std::string s = raw.string();
+  if (s.empty() || s.find('\0') != std::string::npos) {
+    throw std::invalid_argument(std::string("qwen21 generate: empty or invalid path for ") + label);
+  }
+  if (s.rfind("\\\\", 0) == 0 || s.rfind("//", 0) == 0) {
+    throw std::invalid_argument(std::string("qwen21 generate: UNC path disallowed for ") + label);
+  }
+  if (s.size() > 2 && s.find(':', 2) != std::string::npos) {
+    throw std::invalid_argument(std::string("qwen21 generate: ADS path disallowed for ") + label);
+  }
+  for (const auto& part : raw) {
+    if (part == "..") {
+      throw std::invalid_argument(std::string("qwen21 generate: '..' traversal disallowed for ") + label);
+    }
+  }
+  std::error_code ec;
+  const auto norm = std::filesystem::weakly_canonical(raw, ec);
+  if (ec) {
+    throw std::invalid_argument(std::string("qwen21 generate: cannot resolve path for ") + label);
+  }
+  if (must_exist && !std::filesystem::is_regular_file(norm, ec)) {
+    throw std::invalid_argument(std::string("qwen21 generate: file does not exist for ") + label);
+  }
+  if (!allowed_roots.empty()) {
+    auto norm_lower = norm.lexically_normal().string();
+    std::transform(norm_lower.begin(), norm_lower.end(), norm_lower.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    bool ok = false;
+    for (const auto& r : allowed_roots) {
+      std::error_code rec;
+      const auto r_norm = std::filesystem::weakly_canonical(r, rec);
+      if (rec) continue;
+      auto r_lower = r_norm.lexically_normal().string();
+      std::transform(r_lower.begin(), r_lower.end(), r_lower.begin(),
+                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      while (!r_lower.empty() && (r_lower.back() == '\\' || r_lower.back() == '/')) r_lower.pop_back();
+      if (norm_lower == r_lower ||
+          (norm_lower.size() > r_lower.size() && norm_lower.compare(0, r_lower.size(), r_lower) == 0 &&
+           (norm_lower[r_lower.size()] == '\\' || norm_lower[r_lower.size()] == '/'))) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) {
+      throw std::invalid_argument(std::string("qwen21 generate: path outside allowed_roots for ") + label);
+    }
+  }
+  return norm;
+}
+
+std::string file_fingerprint(const std::filesystem::path& p) {
+  std::error_code ec;
+  const auto sz = std::filesystem::file_size(p, ec);
+  const auto mt = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+  return p.string() + "#" + std::to_string(sz) + "#" + std::to_string(mt);
+}
+
 }  // namespace
 
 struct Qwen21Server {
@@ -202,8 +274,9 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
   const std::string prompt = req.value("prompt", "");
   if (prompt.empty()) throw std::invalid_argument("qwen21 generate: prompt must be non-empty");
   const std::string neg_prompt = req.value("negative_prompt", "");
-  const std::filesystem::path out_path = req.value("out", "");
-  if (out_path.empty()) throw std::invalid_argument("qwen21 generate: out path is required");
+  const std::filesystem::path raw_out = req.value("out", "");
+  if (raw_out.empty()) throw std::invalid_argument("qwen21 generate: out path is required");
+  const std::filesystem::path out_path = validate_safe_path(raw_out, srv.cfg.allowed_roots, false, "out");
 
   const int width = req.value("width", 1024);
   const int height = req.value("height", 1024);
@@ -222,7 +295,9 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
 
   std::vector<std::filesystem::path> ref_paths;
   if (req.contains("ref_images")) {
-    for (const auto& rp : req.at("ref_images")) ref_paths.push_back(std::filesystem::path(rp.get<std::string>()));
+    for (const auto& rp : req.at("ref_images")) {
+      ref_paths.push_back(validate_safe_path(std::filesystem::path(rp.get<std::string>()), srv.cfg.allowed_roots, true, "ref_images"));
+    }
   }
   if (ref_paths.size() > 8) throw std::invalid_argument("qwen21 generate: at most 8 reference images allowed");
 
@@ -231,16 +306,18 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
   if (req.contains("loras")) {
     for (const auto& item : req.at("loras")) {
       qwen21_dit::LoraSpec sp;
-      sp.path = item.at("path").get<std::string>();
+      sp.path = validate_safe_path(std::filesystem::path(item.at("path").get<std::string>()), srv.cfg.allowed_roots, true, "loras.path");
       sp.strength = item.value("strength", 1.0f);
       lora_key += sp.path.string() + "@" + std::to_string(sp.strength) + ";";
       lora_specs.push_back(std::move(sp));
     }
   }
 
-  const std::filesystem::path dit_path =
+  const std::filesystem::path raw_dit =
       req.contains("dit_path") ? std::filesystem::path(req.at("dit_path").get<std::string>()) : srv.cfg.dit_path;
-  if (dit_path.empty()) throw std::invalid_argument("qwen21 generate: dit_path is not configured");
+  if (raw_dit.empty()) throw std::invalid_argument("qwen21 generate: dit_path is not configured");
+  const std::filesystem::path dit_path = validate_safe_path(raw_dit, srv.cfg.allowed_roots, true, "dit_path");
+  const bool target_is_bf16 = is_dit_bf16_checkpoint(dit_path);
 
   // Load reference images on CPU before locking GPU
   std::vector<engine::Picture> ref_pics;
@@ -259,7 +336,7 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
 
   // Build TE cache key
   std::string te_key = prompt + "\x1f" + neg_prompt + "\x1f" + (cfg_scale != 1.0f ? "cfg" : "nocfg");
-  for (const auto& rp : ref_paths) te_key += "\x1f" + rp.string();
+  for (const auto& rp : ref_paths) te_key += "\x1f" + file_fingerprint(rp);
 
   const bool need_te_encode = (te_key != srv.last_te_key);
   if (need_te_encode) {
@@ -284,6 +361,7 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
       v.w = p.width;
       te_views.push_back(v);
     }
+    srv.last_te_key.clear();
     const auto t0 = Clock::now();
     srv.last_cond = text_encoder::encode_qwen21(*srv.te, prompt, te_views, srv.stream, false);
     if (cfg_scale != 1.0f) {
@@ -295,8 +373,6 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
     srv.last_te_key = te_key;
 
     // Release TE if we're about to run a BF16 DiT (14.23 GB) so we stay well inside 24 GB
-    const bool target_is_bf16 = dit_path.filename().string().find("bf16") != std::string::npos ||
-                                (srv.dit.loaded() && srv.dit.block_format == linear::Format::bf16);
     if (target_is_bf16) {
       srv.te.reset();
     }
@@ -332,7 +408,7 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
     srv.dit.unload();
     srv.loaded_dit_path.clear();
     // If loading BF16 DiT while TE is resident, release TE first
-    if (dit_path.filename().string().find("bf16") != std::string::npos && srv.te) {
+    if (target_is_bf16 && srv.te) {
       srv.te.reset();
     }
     const auto t0 = Clock::now();
@@ -341,8 +417,9 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
     dit_load_ms = ms_since(t0);
   }
 
-  // Ensure LoRA stack matches request
+  // Ensure LoRA stack matches request (clear key first so exceptions never leave a stale cache key)
   if (lora_key != srv.loaded_lora_key) {
+    srv.loaded_lora_key.clear();
     const auto t0 = Clock::now();
     srv.lora.load(lora_specs, srv.stream);
     srv.loaded_lora_key = lora_key;

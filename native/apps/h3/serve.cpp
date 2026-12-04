@@ -268,6 +268,7 @@ void handle_client(Socket client_fd, ServerState& st) {
         send_json(client_fd, 200, "OK", qwen21_unload(*st.qwen21_srv, st.device));
       } else if (req.method == "POST" && req.path == "/v1/qwen21/generate") {
         try { send_json(client_fd, 200, "OK", qwen21_generate(*st.qwen21_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
         catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
         catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
       } else {
