@@ -31,7 +31,7 @@ namespace h3::text_encoder {
 
 std::size_t vision_bytes_budgeted(std::span<const Span> spans, int max_chunk_patches);
 void run_vision_pieces(Ring& ring, int v_pieces, std::span<const Span> spans, void* scratch, const VisionOut& out,
-                       int max_chunk_patches, cudaStream_t stream);
+                       int max_chunk_patches, cudaStream_t stream, const Config& cfg);
 void run_layer_budgeted(int index, const Layer& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
                         const Scratch& down_s, int attn_chunk, int mlp_chunk_rows, bool is_single_kv_slot, cudaStream_t stream);
 void run_layer_w4_budgeted(int index, const LayerW4& w, const Rows& r, const Scratch& attn_s, const Scratch& gate_s,
@@ -74,7 +74,7 @@ struct PassPlan {
 };
 
 PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, int total_patches, int prefix_rows,
-                        bool need_kv, std::size_t budget_bytes, std::size_t total_vram) {
+                        bool need_kv, std::size_t budget_bytes, std::size_t total_vram, const Config& cfg = qwen3_vl_32b()) {
   PassPlan p;
   const bool is_tight =
       (budget_bytes > 0 && budget_bytes <= k_tight_vram_bytes) || (budget_bytes == 0 && total_vram <= k_auto_tight_total_vram);
@@ -106,7 +106,7 @@ PassPlan make_pass_plan(WeightPrecision precision, int rows, int vision_rows, in
     else if (total_patches > 16384) p.max_vision_patches = 8192;
   }
 
-  const std::size_t ds_one_bytes = std::size_t(vision_rows) * row_bytes;
+  const std::size_t ds_one_bytes = std::size_t(vision_rows) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16);
   p.offload_ds12 = (ds_one_bytes > (std::size_t(64) << 20)) && (is_tight || ds_one_bytes > (std::size_t(100) << 20));
   return p;
 }
@@ -138,10 +138,10 @@ void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnV
 }
 
 void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
-                 const Embeddings& embeddings, std::span<const std::uint8_t> vision_keep) {
+                 const Embeddings& embeddings, std::span<const std::uint8_t> vision_keep, const Config& cfg) {
   const int base = s.rows;
-  const auto table = rope(t);
-  constexpr std::size_t pairs = head_dim / 2;
+  const auto table = rope(t, cfg);
+  const std::size_t pairs = std::size_t(cfg.head_dim / 2);
   int kept = 0;
   walk_tokens(
       t, vision_keep,
@@ -217,26 +217,29 @@ std::size_t index_bytes(const Stack& s) {
   return b.bytes();
 }
 
-std::size_t measure_lm_work(WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows) {
+std::size_t measure_lm_work(WeightPrecision precision, int rows, int attn_chunk, int mlp_chunk_rows,
+                            const Config& cfg = qwen3_vl_32b()) {
   const bool w4 = precision == WeightPrecision::int4;
+  const int qkv_stride = cfg.qkv_rows();
+  const int q_dim = cfg.q_heads * cfg.head_dim;
   Bump ba = Bump::measure();
-  ba.alloc<__nv_bfloat16>(std::size_t(rows) * qkv_rows);
-  ba.alloc<__nv_bfloat16>(std::size_t(rows) * q_heads * head_dim);
-  ba.alloc<__nv_bfloat16>(std::size_t(attn_chunk) * hidden);
-  ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, attn_chunk, q_heads * head_dim));
-  if (w4) ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden);
+  ba.alloc<__nv_bfloat16>(std::size_t(rows) * qkv_stride);
+  ba.alloc<__nv_bfloat16>(std::size_t(rows) * q_dim);
+  ba.alloc<__nv_bfloat16>(std::size_t(attn_chunk) * cfg.hidden);
+  ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, attn_chunk, q_dim));
+  if (w4) ba.alloc<std::int8_t>(std::size_t(qkv_stride) * cfg.hidden);
 
   Bump bg = Bump::measure();
-  bg.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);
-  if (w4) bg.alloc<std::int8_t>(std::size_t(2) * ffn * hidden);
-  bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, mlp_chunk_rows, hidden));
+  bg.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * cfg.ffn);
+  if (w4) bg.alloc<std::int8_t>(std::size_t(2) * cfg.ffn * cfg.hidden);
+  bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, mlp_chunk_rows, cfg.hidden));
 
   Bump bd = Bump::measure();
-  bd.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * ffn);
-  if (w4) bd.alloc<std::int8_t>(std::size_t(hidden) * ffn);
-  bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, mlp_chunk_rows, ffn));
+  bd.alloc<__nv_bfloat16>(std::size_t(mlp_chunk_rows) * cfg.ffn);
+  if (w4) bd.alloc<std::int8_t>(std::size_t(cfg.hidden) * cfg.ffn);
+  bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, mlp_chunk_rows, cfg.ffn));
 
-  const std::size_t out_bf16 = std::size_t(rows) * row_bytes;
+  const std::size_t out_bf16 = std::size_t(rows) * std::size_t(cfg.hidden) * sizeof(__nv_bfloat16);
   return std::max({ba.bytes(), bg.bytes(), bd.bytes(), out_bf16});
 }
 
@@ -249,22 +252,24 @@ struct Layout {
 };
 
 Layout lay_out(const Host& host, const Stack& s, int cached_rows, const PassPlan& plan) {
+  const Config& cfg = host.config;
+  const std::size_t rbytes = std::size_t(cfg.hidden) * sizeof(__nv_bfloat16);
   Layout l;
   const int vrows = int(s.vision.size());
   const auto all = [](std::size_t b) { return Slot{b, 0, 2}; };
   const auto lm = [](std::size_t b) { return Slot{b, 2, 2}; };
-  const int kv_layers = plan.is_single_kv_slot ? 1 : layers;
+  const int kv_layers = plan.is_single_kv_slot ? 1 : cfg.layers;
 
   l.slots[Layout::ring] = all(std::size_t(plan.ring_slots) * host.pieces.slot_bytes);
-  l.slots[Layout::prefix_kv] = all(std::size_t(kv_layers) * 2 * kv_heads * cached_rows * head_dim * 2);
+  l.slots[Layout::prefix_kv] = all(std::size_t(kv_layers) * 2 * cfg.kv_heads * cached_rows * cfg.head_dim * 2);
   l.slots[Layout::vision_scratch] = Slot{vision_bytes_budgeted(s.spans, plan.max_vision_patches), 0, 0};
-  l.slots[Layout::merged] = Slot{std::size_t(vrows) * row_bytes, 0, 1};
-  l.slots[Layout::ds0] = all(std::size_t(vrows) * row_bytes);
-  l.slots[Layout::ds1] = Slot{std::size_t(vrows) * row_bytes, 0, plan.offload_ds12 ? 0 : 2};
-  l.slots[Layout::ds2] = Slot{std::size_t(vrows) * row_bytes, 0, plan.offload_ds12 ? 0 : 2};
+  l.slots[Layout::merged] = Slot{std::size_t(vrows) * rbytes, 0, 1};
+  l.slots[Layout::ds0] = all(std::size_t(vrows) * rbytes);
+  l.slots[Layout::ds1] = Slot{std::size_t(vrows) * rbytes, 0, plan.offload_ds12 ? 0 : 2};
+  l.slots[Layout::ds2] = Slot{std::size_t(vrows) * rbytes, 0, plan.offload_ds12 ? 0 : 2};
   l.slots[Layout::embeds] = Slot{s.embeds.size() * sizeof(__nv_bfloat16), 1, 1};
-  l.slots[Layout::h] = Slot{std::size_t(s.rows) * hidden * sizeof(float), 1, 2};
-  l.slots[Layout::lm_work] = lm(measure_lm_work(host.precision, s.rows, plan.attn_chunk, plan.mlp_chunk_rows));
+  l.slots[Layout::h] = Slot{std::size_t(s.rows) * cfg.hidden * sizeof(float), 1, 2};
+  l.slots[Layout::lm_work] = lm(measure_lm_work(host.precision, s.rows, plan.attn_chunk, plan.mlp_chunk_rows, cfg));
   const std::size_t attn_bytes = s.capture_saliency ? std::size_t(cached_rows + s.capture_clip_rows) * sizeof(float) : 0;
   l.slots[Layout::attn_l24] = lm(attn_bytes);
   l.slots[Layout::attn_l40] = lm(attn_bytes);
@@ -319,7 +324,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
   std::jthread uploader([&] {
     try {
       CUDA_CHECK(cudaSetDevice(cuda_dev));
-      for (int layer = 0; layer < layers; ++layer) {
+      for (int layer = 0; layer < e.host.config.layers; ++layer) {
         const int s = layer & 1;
         if (layer >= 2) {
           std::unique_lock<std::mutex> lk(mu);
@@ -365,7 +370,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, cudaStream
     ~StopGuard() { { std::lock_guard<std::mutex> lk(mu); stop = true; } cv.notify_all(); }
   } guard{mu, cv, stop};
 
-  for (int layer = 0; layer < layers; ++layer) {
+  for (int layer = 0; layer < e.host.config.layers; ++layer) {
     const int s = layer & 1;
     {
       std::unique_lock<std::mutex> lk(mu);
@@ -418,43 +423,46 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
   const std::size_t lm_bytes = l.slots[Layout::lm_work].bytes;
   std::byte* const lm_base = at(Layout::lm_work);
 
+  const Config& cfg = e.host.config;
+  const int qkv_stride = cfg.qkv_rows();
+  const int q_dim = cfg.q_heads * cfg.head_dim;
   Bump ba = Bump::over(lm_base, lm_bytes);
   Scratch attn_s{};
   attn_s.h = h_ptr;
   attn_s.prefix_kv = kv_ptr;
   attn_s.capture = cap;
-  attn_s.qkv = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * qkv_rows);
-  attn_s.attn = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * q_heads * head_dim);
-  attn_s.normed = ba.alloc<__nv_bfloat16>(std::size_t(plan.attn_chunk) * hidden);
+  attn_s.qkv = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * qkv_stride);
+  attn_s.attn = ba.alloc<__nv_bfloat16>(std::size_t(s.rows) * q_dim);
+  attn_s.normed = ba.alloc<__nv_bfloat16>(std::size_t(plan.attn_chunk) * cfg.hidden);
   attn_s.out = attn_s.normed;
-  attn_s.coded = ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.attn_chunk, q_heads * head_dim));
-  attn_s.w_unpack = w4 ? ba.alloc<std::int8_t>(std::size_t(qkv_rows) * hidden) : nullptr;
+  attn_s.coded = ba.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.attn_chunk, q_dim));
+  attn_s.w_unpack = w4 ? ba.alloc<std::int8_t>(std::size_t(qkv_stride) * cfg.hidden) : nullptr;
 
   Bump bg = Bump::over(lm_base, lm_bytes);
   Scratch gate_s{};
   gate_s.h = h_ptr;
-  gate_s.gate_up = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
+  gate_s.gate_up = bg.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * cfg.ffn);
   gate_s.normed = gate_s.gate_up;
-  gate_s.w_unpack = w4 ? bg.alloc<std::int8_t>(std::size_t(2) * ffn * hidden) : nullptr;
-  gate_s.coded = bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.mlp_chunk_rows, hidden));
+  gate_s.w_unpack = w4 ? bg.alloc<std::int8_t>(std::size_t(2) * cfg.ffn * cfg.hidden) : nullptr;
+  gate_s.coded = bg.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::plain, plan.mlp_chunk_rows, cfg.hidden));
 
   Bump bd = Bump::over(lm_base, lm_bytes);
   Scratch down_s{};
   down_s.h = h_ptr;
-  down_s.gate_up = bd.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * ffn);
+  down_s.gate_up = bd.alloc<__nv_bfloat16>(std::size_t(plan.mlp_chunk_rows) * cfg.ffn);
   down_s.out = down_s.gate_up;
-  down_s.w_unpack = w4 ? bd.alloc<std::int8_t>(std::size_t(hidden) * ffn) : nullptr;
-  down_s.coded = bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, plan.mlp_chunk_rows, ffn));
+  down_s.w_unpack = w4 ? bd.alloc<std::int8_t>(std::size_t(cfg.hidden) * cfg.ffn) : nullptr;
+  down_s.coded = bd.alloc<std::byte>(linear::coded_bytes(linear::Format::int8, linear::Input::swiglu, plan.mlp_chunk_rows, cfg.ffn));
 
   const Rows rows{.rows = s.rows, .prefix_rows = s.prefix_rows, .cached_rows = cached_rows, .segments = segments,
-                  .clips = int(s.segments.size()) - 1, .rope = upload(s.rope, at(Layout::rope), stream)};
+                  .clips = int(s.segments.size()) - 1, .rope = upload(s.rope, at(Layout::rope), stream), .config = cfg};
 
   const auto exec_layer = [&](int layer, const std::byte* slot) {
     if (w4)
-      run_layer_w4_budgeted(layer, layer_w4_at(slot), rows, attn_s, gate_s, down_s, plan.attn_chunk, plan.mlp_chunk_rows,
+      run_layer_w4_budgeted(layer, layer_w4_at(slot, cfg), rows, attn_s, gate_s, down_s, plan.attn_chunk, plan.mlp_chunk_rows,
                             plan.is_single_kv_slot, stream);
     else
-      run_layer_budgeted(layer, layer_at(slot), rows, attn_s, gate_s, down_s, plan.attn_chunk, plan.mlp_chunk_rows,
+      run_layer_budgeted(layer, layer_at(slot, cfg), rows, attn_s, gate_s, down_s, plan.attn_chunk, plan.mlp_chunk_rows,
                          plan.is_single_kv_slot, stream);
     if (layer < 3 && !s.vision.empty()) {
       __nv_bfloat16* ds_ptr = vout.deepstack[layer];
@@ -463,12 +471,12 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
         CUDA_CHECK(cudaMemcpyAsync(vout.deepstack[0], src.data(), src.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
         ds_ptr = vout.deepstack[0];
       }
-      scatter(Scatter::add, h_ptr, ds_ptr, vision, int(s.vision.size()), stream);
+      scatter(Scatter::add, h_ptr, ds_ptr, vision, int(s.vision.size()), stream, cfg.hidden);
     }
   };
 
   if (pinned_ring) {
-    for (int layer = 0; layer < layers; ++layer) {
+    for (int layer = 0; layer < cfg.layers; ++layer) {
       const std::byte* slot = pinned_ring->acquire(lm_piece_offset + layer);
       exec_layer(layer, slot);
       pinned_ring->release(lm_piece_offset + layer);
@@ -486,9 +494,10 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
   auto* const kv_ptr = reinterpret_cast<__nv_bfloat16*>(at(Layout::prefix_kv));
   auto* const final_out = reinterpret_cast<__nv_bfloat16*>(at(Layout::lm_work));
-  to_bf16(h_ptr, final_out, std::size_t(s.rows) * hidden, stream);
+  const Config& cfg = e.host.config;
+  to_bf16(h_ptr, final_out, std::size_t(s.rows) * cfg.hidden, stream);
 
-  const std::size_t states_bytes = std::size_t(s.rows) * hidden * sizeof(__nv_bfloat16);
+  const std::size_t states_bytes = std::size_t(s.rows) * cfg.hidden * sizeof(__nv_bfloat16);
   const std::size_t kv_bytes = (s.prefix_rows > 0 && need_kv) ? l.slots[Layout::prefix_kv].bytes : 0;
   const std::size_t need_d2h = states_bytes + kv_bytes;
   if (!e.d2h_stage || e.d2h_stage->size() < need_d2h) {
@@ -514,7 +523,7 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
   }
 
   PassOut out;
-  out.states.resize(std::size_t(s.rows) * hidden);
+  out.states.resize(std::size_t(s.rows) * cfg.hidden);
   if (kv_bytes > 0) prefix_kv.resize(kv_bytes / sizeof(__nv_bfloat16));
   if (s.capture_saliency) {
     const std::size_t n = std::size_t(cached_rows) + s.capture_clip_rows;
@@ -576,19 +585,19 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     pinned_ring = std::make_unique<Ring>(e.host.pieces, plan.ring_slots, at(Layout::ring), stream);
     pinned_ring->prefetch();
     run_vision_pieces(*pinned_ring, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
-                      plan.max_vision_patches, stream);
+                      plan.max_vision_patches, stream, e.host.config);
   } else {
     Pieces v_only{{e.host.pieces.copies.begin(), e.host.pieces.copies.begin() + e.host.vision_piece_count},
                   e.host.pieces.slot_bytes};
     Ring v_ring(v_only, plan.ring_slots, at(Layout::ring), stream);
     v_ring.prefetch();
     run_vision_pieces(v_ring, e.host.vision_piece_count, s.spans, at(Layout::vision_scratch), vout,
-                      plan.max_vision_patches, stream);
+                      plan.max_vision_patches, stream, e.host.config);
   }
 
   std::vector<__nv_bfloat16> ds1_host, ds2_host;
   if (plan.offload_ds12 && !s.vision.empty()) {
-    const std::size_t elems = std::size_t(s.vision.size()) * hidden;
+    const std::size_t elems = std::size_t(s.vision.size()) * e.host.config.hidden;
     ds1_host.resize(elems);
     ds2_host.resize(elems);
     CUDA_CHECK(cudaMemcpyAsync(ds1_host.data(), vout.deepstack[1], elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
@@ -606,8 +615,8 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   }
 
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
-  scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), stream);
-  if (!s.vision.empty()) scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), stream);
+  scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), stream, e.host.config.hidden);
+  if (!s.vision.empty()) scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), stream, e.host.config.hidden);
 
   run_lm_layers(e, arena, l, s, cached_rows, plan, vout, segments, vision, s.capture_saliency ? &cap : nullptr,
                 ds1_host, ds2_host, pinned_ring, lm_piece_offset, stream);
@@ -619,16 +628,18 @@ std::size_t clips_per_pass(const Encoder& e, int prefix_rows, int clip_rows, std
   CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
   const std::size_t budget = effective_budget_bytes(e.vram_budget);
   const std::size_t avail = budget > 0 ? std::min(free_vram, budget) : free_vram;
+  const Config& cfg = e.host.config;
+  const std::size_t rbytes = std::size_t(cfg.hidden) * sizeof(__nv_bfloat16);
   const PassPlan p =
       make_pass_plan(e.host.precision, prefix_rows + clip_rows, prefix_rows + clip_rows, 0, prefix_rows,
-                     save_prefix || clips > 1, budget, total_vram);
-  const std::size_t kv_layers = p.is_single_kv_slot ? 1 : layers;
-  const std::size_t unpack = e.host.precision == WeightPrecision::int4 ? std::size_t(2) * ffn * hidden : 0;
+                     save_prefix || clips > 1, budget, total_vram, cfg);
+  const std::size_t kv_layers = p.is_single_kv_slot ? 1 : cfg.layers;
+  const std::size_t unpack = e.host.precision == WeightPrecision::int4 ? std::size_t(2) * cfg.ffn * cfg.hidden : 0;
   const std::size_t fixed = std::size_t(p.ring_slots) * e.host.pieces.slot_bytes +
-                            kv_layers * 2 * kv_heads * prefix_rows * head_dim * 2 +
-                            std::size_t(p.mlp_chunk_rows) * (ffn * 2 + hidden * 2 + hidden) + unpack + (std::size_t(256) << 20);
+                            kv_layers * 2 * cfg.kv_heads * prefix_rows * cfg.head_dim * 2 +
+                            std::size_t(p.mlp_chunk_rows) * (cfg.ffn * 2 + cfg.hidden * 2 + cfg.hidden) + unpack + (std::size_t(256) << 20);
   const std::size_t per_row =
-      std::size_t(hidden) * sizeof(float) + std::size_t(qkv_rows + q_heads * head_dim) * 2 + 3 * row_bytes;
+      std::size_t(cfg.hidden) * sizeof(float) + std::size_t(cfg.qkv_rows() + cfg.q_heads * cfg.head_dim) * 2 + 3 * rbytes;
   if (avail <= fixed) return 1;
   return std::clamp<std::size_t>((avail - fixed) / per_row / std::max(clip_rows, 1), 1, clips);
 }
@@ -652,6 +663,7 @@ std::unique_ptr<Encoder, Close> open(const std::filesystem::path& checkpoint, co
   return open(checkpoint, tokenizer, default_precision());
 }
 
+const Config& model_config(const Encoder& encoder) { return encoder.host.config; }
 void set_vram_budget(Encoder& encoder, std::size_t bytes) { encoder.vram_budget = bytes; }
 void release_scratch(Encoder& encoder) { encoder.arena.release(); }
 
@@ -718,21 +730,26 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     widest = std::max(widest, int(clip_tags.back().size()));
     any_capture = any_capture || c.capture_saliency;
   }
+  const Config& cfg = e.host.config;
   const TensorView& embed_view = e.file.at("model.embed_tokens.weight");
   constexpr std::string_view scale_key = "model.embed_tokens.weight_scale";
-  const Embeddings table(embed_view, embed_view.dtype == Dtype::i8 && e.file.has(scale_key) ? &e.file.at(scale_key) : nullptr);
+  constexpr std::string_view quant_key = "model.embed_tokens.comfy_quant";
+  const bool embed_convrot = e.file.has(quant_key) && is_convrot256_descriptor(e.file.at(quant_key));
+  const Embeddings table(embed_view,
+                         embed_view.dtype == Dtype::i8 && e.file.has(scale_key) ? &e.file.at(scale_key) : nullptr,
+                         cfg.hidden, embed_convrot);
   const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), save_prefix);
 
   for (std::size_t first = 0; first < clips.size(); first += step) {
     const bool computes_prefix = first == 0 && !is_cached;
     Stack s;
     if (computes_prefix) {
-      append_rows(s, head, sheets, false, table, prefix_vkeep);
+      append_rows(s, head, sheets, false, table, prefix_vkeep, cfg);
       s.prefix_rows = s.rows;
     }
     s.segments.push_back(0);
     for (std::size_t c = first; c < std::min(first + step, clips.size()); ++c) {
-      append_rows(s, tokens[c], clips[c].guide, true, table, clips[c].vision_keep);
+      append_rows(s, tokens[c], clips[c].guide, true, table, clips[c].vision_keep, cfg);
       s.segments.push_back(s.rows - s.prefix_rows);
     }
     std::vector<std::int32_t> clip_vrows;
@@ -745,12 +762,12 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     }
     const bool need_kv = save_prefix || (first + step < clips.size());
     const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, stream);
-    if (computes_prefix) out.prefix.states.assign(pass.states.begin(), pass.states.begin() + std::size_t(s.prefix_rows) * hidden);
+    if (computes_prefix) out.prefix.states.assign(pass.states.begin(), pass.states.begin() + std::size_t(s.prefix_rows) * cfg.hidden);
     for (std::size_t c = first, k = 0; c < std::min(first + step, clips.size()); ++c, ++k) {
       Prompt p; p.states = out.prefix.states; p.tags = out.prefix.tags;
-      const auto begin = pass.states.begin() + std::size_t(s.prefix_rows + s.segments[k]) * hidden;
+      const auto begin = pass.states.begin() + std::size_t(s.prefix_rows + s.segments[k]) * cfg.hidden;
       const std::size_t kept_n = clip_tags[c].size();
-      p.states.insert(p.states.end(), begin, begin + kept_n * hidden);
+      p.states.insert(p.states.end(), begin, begin + kept_n * cfg.hidden);
       p.tags.insert(p.tags.end(), clip_tags[c].begin(), clip_tags[c].end());
       if (clips[c].capture_saliency && k == 0) {
         p.attn_l24 = pass.attn_l24;
@@ -769,6 +786,61 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
 Batch encode(Encoder& e, const Picture& sheet, std::span<const Clip> clips, std::optional<Prefix> cached,
              cudaStream_t stream, bool save_prefix, std::string_view picture_label) {
   return encode(e, std::span(&sheet, 1), clips, std::move(cached), stream, save_prefix, picture_label);
+}
+
+Qwen21Encoded encode_qwen21(Encoder& e, std::string_view prompt, std::span<const Picture> refs,
+                            cudaStream_t stream, bool keep_vision) {
+  const Config& cfg = e.host.config;
+  const Qwen21Tokens qt = present_qwen21(e.tokenizer, prompt, refs);
+
+  const TensorView& embed_view = e.file.at("model.embed_tokens.weight");
+  constexpr std::string_view scale_key = "model.embed_tokens.weight_scale";
+  constexpr std::string_view quant_key = "model.embed_tokens.comfy_quant";
+  const bool embed_convrot = e.file.has(quant_key) && is_convrot256_descriptor(e.file.at(quant_key));
+  const Embeddings table(embed_view,
+                         embed_view.dtype == Dtype::i8 && e.file.has(scale_key) ? &e.file.at(scale_key) : nullptr,
+                         cfg.hidden, embed_convrot);
+
+  Stack s;
+  s.segments.push_back(0);
+  append_rows(s, qt.tokens, refs, false, table, {}, cfg);
+  s.segments.push_back(s.rows);
+
+  std::vector<__nv_bfloat16> dummy_kv;
+  const PassOut pass = run_pass(e, e.arena, s, 0, dummy_kv, false, stream);
+
+  const int total_rows = s.rows;
+  std::vector<std::uint8_t> keep(std::size_t(total_rows), 1);
+  for (int r = 0; r < qt.system_prefix_len && r < total_rows; ++r) keep[r] = 0;
+
+  std::vector<std::int32_t> full_types(std::size_t(total_rows), 0);
+  for (std::size_t i = 0; i < qt.vision_spans.size(); ++i) {
+    const auto [start, count] = qt.vision_spans[i];
+    for (int r = start; r < start + count && r < total_rows; ++r) {
+      full_types[r] = std::int32_t(i + 1);
+      if (!keep_vision) keep[r] = 0;
+    }
+  }
+
+  Qwen21Encoded out;
+  out.hidden = cfg.hidden;
+  out.token_ids = qt.tokens.ids;
+  out.image_slots = qt.image_slots;
+  out.system_prefix_len = qt.system_prefix_len;
+
+  int kept_rows = 0;
+  for (int r = 0; r < total_rows; ++r)
+    if (keep[r]) ++kept_rows;
+  out.rows = kept_rows;
+  out.states.reserve(std::size_t(kept_rows) * cfg.hidden);
+  out.token_types.reserve(std::size_t(kept_rows));
+  for (int r = 0; r < total_rows; ++r) {
+    if (!keep[r]) continue;
+    const auto begin = pass.states.begin() + std::size_t(r) * cfg.hidden;
+    out.states.insert(out.states.end(), begin, begin + cfg.hidden);
+    out.token_types.push_back(full_types[r]);
+  }
+  return out;
 }
 
 }

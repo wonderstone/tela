@@ -32,15 +32,18 @@ void project_swiglu(const __nv_bfloat16* x, int rows, const WeightT& w, const Sc
 
 void attend_common(int kv_slot_index, int real_index, const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm, const Rows& r,
                    const Scratch& s, cudaStream_t stream) {
-  const std::size_t kv_layer = std::size_t(2) * kv_heads * r.cached_rows * head_dim;
+  const Config& cfg = r.config;
+  const int qkv_stride = cfg.qkv_rows();
+  const std::size_t kv_layer = std::size_t(2) * cfg.kv_heads * r.cached_rows * cfg.head_dim;
   __nv_bfloat16* cache = s.prefix_kv + std::size_t(kv_slot_index) * kv_layer;
   const auto at_row = [&](int row) {
-    __nv_bfloat16* q = s.qkv + std::size_t(row) * qkv_rows;
-    return flash::Args{.q = q, .k = q + q_heads * head_dim, .v = q + (q_heads + kv_heads) * head_dim, .row_stride = qkv_rows,
-                       .head_stride = head_dim, .q_heads = q_heads, .kv_heads = kv_heads, .head_dim = head_dim,
-                       .norm = flash::Norm::rms_weight, .q_norm = q_norm, .k_norm = k_norm, .eps = eps,
-                       .rope = r.rope + std::size_t(row) * (head_dim / 2), .rope_pairs = head_dim / 2, .mask = flash::Mask::causal,
-                       .out = s.attn + std::size_t(row) * q_heads * head_dim};
+    __nv_bfloat16* q = s.qkv + std::size_t(row) * qkv_stride;
+    return flash::Args{.q = q, .k = q + cfg.q_heads * cfg.head_dim, .v = q + (cfg.q_heads + cfg.kv_heads) * cfg.head_dim,
+                       .row_stride = qkv_stride, .head_stride = cfg.head_dim, .q_heads = cfg.q_heads,
+                       .kv_heads = cfg.kv_heads, .head_dim = cfg.head_dim, .norm = flash::Norm::rms_weight,
+                       .q_norm = q_norm, .k_norm = k_norm, .eps = cfg.eps,
+                       .rope = r.rope + std::size_t(row) * (cfg.head_dim / 2), .rope_pairs = cfg.head_dim / 2,
+                       .mask = flash::Mask::causal, .out = s.attn + std::size_t(row) * cfg.q_heads * cfg.head_dim};
   };
   if (r.prefix_rows > 0) {
     flash::Args p = at_row(0);
@@ -48,18 +51,20 @@ void attend_common(int kv_slot_index, int real_index, const __nv_bfloat16* q_nor
     p.kv_out = cache;
     flash::attend(p, stream);
   }
-  flash::Args c = at_row(r.prefix_rows);
-  c.rows = r.rows - r.prefix_rows;
-  c.segments = r.segments;
-  c.segment_count = r.clips;
-  c.prefix = cache;
-  c.prefix_rows = r.cached_rows;
-  flash::attend(c, stream);
+  if (r.rows > r.prefix_rows) {
+    flash::Args c = at_row(r.prefix_rows);
+    c.rows = r.rows - r.prefix_rows;
+    c.segments = r.segments;
+    c.segment_count = r.clips;
+    c.prefix = cache;
+    c.prefix_rows = r.cached_rows;
+    flash::attend(c, stream);
+  }
 
   if (s.capture && (real_index == 24 || real_index == 40)) {
     if (float* dst = (real_index == 24) ? s.capture->l24 : s.capture->l40) {
-      const __nv_bfloat16* clip_qkv = s.qkv + std::size_t(r.prefix_rows) * qkv_rows;
-      reduce_prompt_attn(clip_qkv, cache, r.cached_rows, s.capture->clip_rows, s.capture->prompt_begin, dst, stream);
+      const __nv_bfloat16* clip_qkv = s.qkv + std::size_t(r.prefix_rows) * qkv_stride;
+      reduce_prompt_attn(clip_qkv, cache, r.cached_rows, s.capture->clip_rows, s.capture->prompt_begin, dst, stream, cfg);
     }
   }
 }
@@ -71,12 +76,14 @@ void run_layer_budgeted_impl(int index, const LayerT& w, const Rows& r, const Sc
   const int a_step = std::max(attn_chunk, 1);
   const int m_step = std::max(mlp_chunk_rows, 1);
 
+  const Config& cfg = r.config;
+  const int qkv_stride = cfg.qkv_rows();
   const linear::Weight iqkv = resolve_weight(w.qkv, attn_s.w_unpack, stream);
   for (int begin = 0; begin < r.rows; begin += a_step) {
     const int n = std::min(a_step, r.rows - begin);
-    rms_norm_bf16(attn_s.h + std::size_t(begin) * hidden, w.ln1, n, eps, attn_s.normed, stream);
+    rms_norm_bf16(attn_s.h + std::size_t(begin) * cfg.hidden, w.ln1, n, cfg.eps, attn_s.normed, stream, cfg.hidden);
     linear::multiply(int8, base, linear::quantize(int8, base, linear::Input::plain, attn_s.normed, n, iqkv.cols, attn_s.coded, stream),
-                     iqkv, attn_s.qkv + std::size_t(begin) * qkv_rows, stream);
+                     iqkv, attn_s.qkv + std::size_t(begin) * qkv_stride, stream);
   }
 
   attend_common(is_single_kv_slot ? 0 : index, index, w.q_norm, w.k_norm, r, attn_s, stream);
@@ -85,18 +92,18 @@ void run_layer_budgeted_impl(int index, const LayerT& w, const Rows& r, const Sc
   for (int begin = 0; begin < r.rows; begin += a_step) {
     const int n = std::min(a_step, r.rows - begin);
     linear::multiply(int8, base,
-                     linear::quantize(int8, base, linear::Input::plain, attn_s.attn + std::size_t(begin) * q_heads * head_dim,
+                     linear::quantize(int8, base, linear::Input::plain, attn_s.attn + std::size_t(begin) * cfg.q_heads * cfg.head_dim,
                                       n, io.cols, attn_s.coded, stream),
                      io, attn_s.out, stream);
-    add_residual(attn_s.h + std::size_t(begin) * hidden, attn_s.out, std::size_t(n) * hidden, stream);
+    add_residual(attn_s.h + std::size_t(begin) * cfg.hidden, attn_s.out, std::size_t(n) * cfg.hidden, stream);
   }
 
   for (int begin = 0; begin < r.rows; begin += m_step) {
     const int n = std::min(m_step, r.rows - begin);
-    rms_norm_bf16(gate_s.h + std::size_t(begin) * hidden, w.ln2, n, eps, gate_s.normed, stream);
+    rms_norm_bf16(gate_s.h + std::size_t(begin) * cfg.hidden, w.ln2, n, cfg.eps, gate_s.normed, stream, cfg.hidden);
     project_swiglu(gate_s.normed, n, w.gate_up, gate_s, gate_s.gate_up, stream);
     project(gate_s.gate_up, n, w.down, down_s, down_s.out, stream);
-    add_residual(down_s.h + std::size_t(begin) * hidden, down_s.out, std::size_t(n) * hidden, stream);
+    add_residual(down_s.h + std::size_t(begin) * cfg.hidden, down_s.out, std::size_t(n) * cfg.hidden, stream);
   }
 }
 
