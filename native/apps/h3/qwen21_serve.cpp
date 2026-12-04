@@ -419,7 +419,7 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
 
   // Ensure LoRA stack matches request (clear key first so exceptions never leave a stale cache key)
   if (lora_key != srv.loaded_lora_key) {
-    srv.loaded_lora_key.clear();
+    srv.loaded_lora_key = "\x01dirty";
     const auto t0 = Clock::now();
     srv.lora.load(lora_specs, srv.stream);
     srv.loaded_lora_key = lora_key;
