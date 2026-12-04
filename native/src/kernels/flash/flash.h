@@ -26,6 +26,9 @@ struct Args {
   const __nv_bfloat16* v = nullptr;
   long long row_stride = 0, head_stride = 0;
   int rows = 0, q_heads = 0, kv_heads = 0, head_dim = 0;
+  // Optional cross-attention KV shape (0 = same as rows/row_stride/head_stride).
+  int kv_rows = 0;
+  long long kv_row_stride = 0, kv_head_stride = 0;
   Norm norm = Norm::none;
   const __nv_bfloat16* q_norm = nullptr;
   const __nv_bfloat16* k_norm = nullptr;
