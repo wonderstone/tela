@@ -249,6 +249,26 @@ void dequant_q6_k(const std::byte* src, std::size_t numel, float* dst) {
   }
 }
 
+std::uint64_t checked_mul_u64(std::uint64_t a, std::uint64_t b, const char* what) {
+  if (a != 0 && b > (std::numeric_limits<std::uint64_t>::max() / a))
+    throw std::runtime_error(std::string("gguf: integer overflow in ") + what);
+  return a * b;
+}
+
+bool is_supported_type(std::uint32_t raw_type) {
+  switch (raw_type) {
+    case std::uint32_t(TensorType::f32):
+    case std::uint32_t(TensorType::f16):
+    case std::uint32_t(TensorType::bf16):
+    case std::uint32_t(TensorType::q8_0):
+    case std::uint32_t(TensorType::q4_k):
+    case std::uint32_t(TensorType::q6_k):
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool is_quantized_type(std::uint32_t raw_type) {
   return raw_type == std::uint32_t(TensorType::q8_0) ||
          raw_type == std::uint32_t(TensorType::q4_k) ||
@@ -266,7 +286,10 @@ std::string strip_weight_suffix(std::string_view name) {
 
 std::uint64_t TensorInfo::numel() const {
   std::uint64_t n = 1;
-  for (std::int64_t d : ggml_dims) n *= std::uint64_t(d);
+  for (std::int64_t d : ggml_dims) {
+    if (d < 0) throw std::runtime_error("gguf: negative tensor dimension");
+    n = checked_mul_u64(n, std::uint64_t(d), "tensor numel");
+  }
   return n;
 }
 
@@ -310,17 +333,26 @@ std::size_t type_size_for_type(std::uint32_t raw_type) {
 
 std::size_t tensor_nbytes(std::uint32_t raw_type, const std::vector<std::int64_t>& ggml_dims) {
   if (ggml_dims.empty()) return 0;
-  for (std::int64_t d : ggml_dims)
-    if (d == 0) return 0;
-  std::uint64_t ne0 = std::uint64_t(ggml_dims[0]);
+  bool any_zero = false;
+  for (std::int64_t d : ggml_dims) {
+    if (d < 0) throw std::runtime_error("gguf: negative tensor dimension");
+    if (d == 0) any_zero = true;
+  }
+  if (any_zero) return 0;
+  const std::uint64_t ne0 = std::uint64_t(ggml_dims[0]);
   const std::size_t blck = block_size_for_type(raw_type);
   const std::size_t tsz = type_size_for_type(raw_type);
   if (ne0 % blck != 0)
     throw std::runtime_error("gguf: inner dimension " + std::to_string(ne0) +
                              " is not divisible by block size " + std::to_string(blck));
   std::uint64_t rows = 1;
-  for (std::size_t i = 1; i < ggml_dims.size(); ++i) rows *= std::uint64_t(ggml_dims[i]);
-  return std::size_t((ne0 / blck) * tsz * rows);
+  for (std::size_t i = 1; i < ggml_dims.size(); ++i)
+    rows = checked_mul_u64(rows, std::uint64_t(ggml_dims[i]), "tensor rows");
+  const std::uint64_t row_bytes = checked_mul_u64(ne0 / blck, std::uint64_t(tsz), "tensor row bytes");
+  const std::uint64_t total = checked_mul_u64(row_bytes, rows, "tensor nbytes");
+  if (total > std::uint64_t(std::numeric_limits<std::size_t>::max()))
+    throw std::runtime_error("gguf: tensor byte size exceeds size_t");
+  return std::size_t(total);
 }
 
 void dequantize_to_f32(std::uint32_t raw_type, const std::byte* src, std::size_t numel, float* dst) {
@@ -410,13 +442,9 @@ GgufFile::GgufFile(const std::filesystem::path& path) : file_(path) {
   if (data_offset_ > file_.size()) throw std::runtime_error("gguf: header exceeds file size");
 
   for (TensorInfo& t : tensors_) {
-    // Allow unknown types during header-only inspection (e.g. architecture checks on 1.x GGUF files).
-    std::size_t nbytes = 0;
-    try {
-      nbytes = tensor_nbytes(t.raw_type, t.ggml_dims);
-    } catch (...) {
-      nbytes = 0;
-    }
+    // Validate numel overflow for all tensors; validate exact byte bounds for supported types.
+    (void)t.numel();
+    const std::size_t nbytes = is_supported_type(t.raw_type) ? tensor_nbytes(t.raw_type, t.ggml_dims) : 0;
     if (t.offset > file_.size() - data_offset_ || nbytes > (file_.size() - data_offset_ - t.offset))
       throw std::runtime_error("gguf: tensor '" + t.name + "' out of file bounds");
     t.bytes = nbytes;
@@ -473,9 +501,15 @@ const TensorInfo& GgufFile::tensor(std::string_view name) const {
 
 std::vector<float> GgufFile::read_f32(std::string_view name) const {
   const TensorInfo& t = tensor(name);
-  const std::size_t n = std::size_t(t.numel());
+  const std::uint64_t n64 = t.numel();
+  if (n64 > std::uint64_t(std::numeric_limits<std::size_t>::max()))
+    throw std::runtime_error("gguf: tensor numel exceeds size_t");
+  const std::size_t expected_bytes = tensor_nbytes(t.raw_type, t.ggml_dims);
+  if (t.bytes < expected_bytes)
+    throw std::runtime_error("gguf: tensor '" + t.name + "' byte size smaller than required");
+  const std::size_t n = std::size_t(n64);
   std::vector<float> out(n);
-  dequantize_to_f32(t.raw_type, t.data, n, out.data());
+  if (n > 0) dequantize_to_f32(t.raw_type, t.data, n, out.data());
   return out;
 }
 
@@ -569,9 +603,15 @@ UnpackCacheResult unpack_to_convrot_safetensors(const std::filesystem::path& ggu
   result.cache_hit = false;
 
   for (const TensorInfo& t : src.tensors()) {
-    const std::size_t n = std::size_t(t.numel());
+    const std::uint64_t n64 = t.numel();
+    if (n64 > std::uint64_t(std::numeric_limits<std::size_t>::max()))
+      throw std::runtime_error("gguf: tensor numel exceeds size_t");
+    const std::size_t expected_bytes = tensor_nbytes(t.raw_type, t.ggml_dims);
+    if (t.bytes < expected_bytes)
+      throw std::runtime_error("gguf: tensor '" + t.name + "' byte size smaller than required");
+    const std::size_t n = std::size_t(n64);
     std::vector<float> f32(n);
-    dequantize_to_f32(t.raw_type, t.data, n, f32.data());
+    if (n > 0) dequantize_to_f32(t.raw_type, t.data, n, f32.data());
 
     const bool do_convrot_i8 =
         is_quantized_type(t.raw_type) && t.shape.size() == 2 && (t.shape[1] % 256 == 0);

@@ -238,7 +238,22 @@ int main() {
       std::printf("core_gguf: verified real 1.x GGUF header rejection (%zu tensors)\n", real_1x.tensors().size());
     }
 
+    // 5. Security/bounds tests: overflow dimensions and unaligned quantized inner dim must fail closed
+    {
+      const auto p_ovf = tmp_dir / "bad_overflow.gguf";
+      write_synth_gguf(p_ovf, "qwen_image_2.1",
+                       {{"bad.weight", {1ULL << 32, 1ULL << 32}, std::uint32_t(TensorType::f32), {}}});
+      check::require(!check::error_of([&] { (void)GgufFile(p_ovf); }).empty(),
+                     "overflow tensor dimensions were not rejected");
+
+      const auto p_unaligned = tmp_dir / "bad_q8_unaligned.gguf";
+      write_synth_gguf(p_unaligned, "qwen_image_2.1",
+                       {{"bad.q8", {16ULL, 2ULL}, std::uint32_t(TensorType::q8_0), {}}});
+      check::require(!check::error_of([&] { (void)GgufFile(p_unaligned); }).empty(),
+                     "unaligned Q8_0 inner dim was not rejected");
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
-    std::printf("core_gguf: H256, Q8_0/Q4_K/Q6_K, arch gate, and ConvRot safetensors cache all passed\n");
+    std::printf("core_gguf: H256, Q8_0/Q4_K/Q6_K, arch gate, bounds checks, and ConvRot safetensors cache all passed\n");
   });
 }
