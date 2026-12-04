@@ -224,6 +224,7 @@ __global__ void wan_softmax_rows_kernel(float* __restrict__ x, int rows, int col
   }
   __syncthreads();
   mx = smem[0];
+  __syncthreads();
 
   float sm = 0.f;
   for (int c = threadIdx.x; c < cols; c += blockDim.x) {

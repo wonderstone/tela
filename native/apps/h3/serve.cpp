@@ -275,6 +275,7 @@ void handle_client(Socket client_fd, ServerState& st) {
       } else {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown longcat endpoint"}});
       }
+      return;
     } else if (st.qwen21_srv) {
       if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/qwen21/health")) {
         send_json(client_fd, 200, "OK", qwen21_health(*st.qwen21_srv, st.device, st.gpu_name));

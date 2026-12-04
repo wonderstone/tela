@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "models/longcat/longcat_dit.h"
@@ -89,21 +90,30 @@ std::vector<std::uint8_t> resize_rgb_bilinear(const std::uint8_t* src, int sw, i
 
 void write_mp4_ffmpeg(const std::vector<std::uint8_t>& rgb, int frames, int w, int h, int fps,
                       const fs::path& audio_wav, const fs::path& out_mp4) {
+  if (frames <= 0 || w <= 0 || h <= 0 || (w % 2) != 0 || (h % 2) != 0)
+    throw std::runtime_error("invalid video dimensions for h264 encoding");
   if (out_mp4.has_parent_path()) fs::create_directories(out_mp4.parent_path());
-  const fs::path raw_path = out_mp4.string() + ".raw.rgb24";
-  {
-    std::ofstream f(raw_path, std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("cannot write raw rgb: " + raw_path.string());
-    f.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(std::size_t(frames) * w * h * 3));
+
+  std::vector<std::string> args = {
+      "ffmpeg", "-v", "error", "-y",
+      "-f", "rawvideo", "-pix_fmt", "rgb24",
+      "-s", std::to_string(w) + "x" + std::to_string(h),
+      "-r", std::to_string(fps),
+      "-i", "-",
+  };
+  if (!audio_wav.empty()) {
+    args.insert(args.end(), {
+        "-i", audio_wav.string(),
+        "-map", "0:v", "-map", "1:a",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+        "-c:a", "aac", "-shortest",
+    });
+  } else {
+    args.insert(args.end(), {"-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"});
   }
-  std::string cmd = "ffmpeg -y -f rawvideo -pix_fmt rgb24 -s " + std::to_string(w) + "x" + std::to_string(h) +
-                    " -r " + std::to_string(fps) + " -i \"" + raw_path.string() + "\"";
-  if (!audio_wav.empty()) cmd += " -i \"" + audio_wav.string() + "\" -c:v libx264 -pix_fmt yuv420p -crf 18 -c:a aac -shortest";
-  else cmd += " -c:v libx264 -pix_fmt yuv420p -crf 18";
-  cmd += " \"" + out_mp4.string() + "\"";
-  const int rc = std::system(cmd.c_str());
-  std::error_code ec;
-  fs::remove(raw_path, ec);
+  args.insert(args.end(), {"-movflags", "+faststart", out_mp4.string()});
+
+  const int rc = os::run_subprocess_stdin(args, rgb.data(), std::size_t(frames) * w * h * 3);
   if (rc != 0) throw std::runtime_error("ffmpeg failed with exit code " + std::to_string(rc));
 }
 
@@ -287,14 +297,26 @@ nlohmann::json longcat_generate(LongCatServer& srv, const std::string& body_json
 
       // 2. Init noise
       if (seg == 0 && cond_sf.has("init_noise")) {
+        const auto& ntv = cond_sf.at("init_noise");
+        if (ntv.shape.size() != 4 || ntv.shape[0] != 16 || ntv.shape[1] < T_lat ||
+            ntv.shape[2] != H_lat || ntv.shape[3] != W_lat) {
+          throw std::invalid_argument("init_noise shape mismatch; expected [16, >=T_lat, H_lat, W_lat]");
+        }
+        const std::size_t T_init = static_cast<std::size_t>(ntv.shape[1]);
         const auto nh = read_as<float>(cond_sf, "init_noise");
-        CUDA_CHECK(cudaMemcpyAsync(latents_dev, nh.data(), lat_elems * sizeof(float), cudaMemcpyHostToDevice, srv.stream));
+        const std::size_t hw_b = std::size_t(H_lat) * W_lat * sizeof(float);
+        CUDA_CHECK(cudaMemcpy2DAsync(latents_dev, std::size_t(T_lat) * hw_b,
+                                     nh.data(), T_init * hw_b,
+                                     std::size_t(T_lat) * hw_b, 16,
+                                     cudaMemcpyHostToDevice, srv.stream));
+        CUDA_CHECK(cudaStreamSynchronize(srv.stream));
       } else {
         std::mt19937_64 rng(seed + static_cast<std::uint64_t>(seg));
         std::normal_distribution<float> dist(0.f, 1.f);
         std::vector<float> nh(lat_elems);
         for (float& v : nh) v = dist(rng);
         CUDA_CHECK(cudaMemcpyAsync(latents_dev, nh.data(), lat_elems * sizeof(float), cudaMemcpyHostToDevice, srv.stream));
+        CUDA_CHECK(cudaStreamSynchronize(srv.stream));
       }
 
       // 3. Encode cond frames: seg 0 uses ref_image (1 frame -> 1 cond latent), seg > 0 uses last 13 decoded frames (4 cond latents)

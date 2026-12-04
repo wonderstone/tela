@@ -438,10 +438,13 @@ void LongCatDiT::encode_caption(const __nv_bfloat16* raw_text, const std::int32_
                                 __nv_bfloat16* out_text, cudaStream_t stream) {
   const int rows = cfg.model_max_length;
   const int dim = cfg.hidden_size;
-  scratch_arena.reset();
   const std::size_t cbytes = linear::int8::coded_bytes(linear::Input::plain, rows, dim);
+  const std::size_t mid_bytes = std::size_t(rows) * dim * 2;
+  const std::size_t need = align256(cbytes) + align256(mid_bytes);
+  scratch_arena.reserve(need);
+  scratch_arena.reset();
   void* coded = scratch_arena.alloc(cbytes, 256);
-  auto* mid = static_cast<__nv_bfloat16*>(scratch_arena.alloc(std::size_t(rows) * dim * 2, 256));
+  auto* mid = static_cast<__nv_bfloat16*>(scratch_arena.alloc(mid_bytes, 256));
 
   run_int8_linear(y_proj0, raw_text, rows, mid, coded, nullptr, 0.f, nullptr, 0.f, nullptr, blas_ws, blas_ws_bytes, stream);
   gelu_tanh_bf16(mid, mid, std::size_t(rows) * dim, stream);
@@ -453,13 +456,17 @@ void LongCatDiT::encode_caption(const __nv_bfloat16* raw_text, const std::int32_
 
 void LongCatDiT::encode_audio(const __nv_bfloat16* audio_embs, int T_vid, int T_lat,
                               __nv_bfloat16* out_audio, cudaStream_t stream) {
-  scratch_arena.reset();
-  auto* f0_in = static_cast<__nv_bfloat16*>(scratch_arena.alloc(32000 * 2, 256));
-  auto* vf_in = static_cast<__nv_bfloat16*>(scratch_arena.alloc(std::size_t(std::max(1, T_lat - 1)) * 51200 * 2, 256));
-  auto* h512 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(std::size_t(T_lat) * 512 * 2, 256));
-  auto* h512_2 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(std::size_t(T_lat) * 512 * 2, 256));
-
+  const std::size_t f0_bytes = 32000 * 2;
+  const std::size_t vf_bytes = std::size_t(std::max(1, T_lat - 1)) * 51200 * 2;
+  const std::size_t h512_bytes = std::size_t(T_lat) * 512 * 2;
   const std::size_t cbytes = linear::int8::coded_bytes(linear::Input::plain, T_lat, 512);
+  const std::size_t need = align256(f0_bytes) + align256(vf_bytes) + align256(h512_bytes) * 2 + align256(cbytes);
+  scratch_arena.reserve(need);
+  scratch_arena.reset();
+  auto* f0_in = static_cast<__nv_bfloat16*>(scratch_arena.alloc(f0_bytes, 256));
+  auto* vf_in = static_cast<__nv_bfloat16*>(scratch_arena.alloc(vf_bytes, 256));
+  auto* h512 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(h512_bytes, 256));
+  auto* h512_2 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(h512_bytes, 256));
   void* coded = scratch_arena.alloc(cbytes, 256);
 
   slice_audio_windows_bf16(audio_embs, f0_in, vf_in, T_vid, T_lat, stream);
@@ -525,9 +532,17 @@ void LongCatDiT::forward_step(const float* latents_f32, float timestep, const __
   const std::size_t amod_bytes = align256(std::size_t(std::max(1, T_noise)) * 3 * D * 4);
   const std::size_t shared_big_bytes = std::max(qkv_bytes, ffn_bytes);
 
+  const std::size_t mod_bf16_bytes = align256(std::size_t(T) * 6 * D * 2);
+  const std::size_t t_freq_bytes = align256(std::size_t(T) * 256 * 2);
+  const std::size_t t_emb_bytes = align256(std::size_t(T) * 512 * 2);
+  const std::size_t patches_bytes = align256(std::size_t(N_tot) * 64 * 2);
+  const std::size_t text_kv_bytes = align256(std::size_t(cfg.model_max_length) * 2 * D * 2);
+  const std::size_t aud_kv_bytes = align256(std::size_t(std::max(1, T_noise)) * cfg.audio_context_tokens * 2 * D * 2);
+
   const std::size_t need_arena = x_bytes * 3 + shared_big_bytes + coded_bytes + lora_scratch_bytes +
-                                 mod_bytes + amod_bytes + 64 * 1024 * 1024;
-  if (scratch_arena.capacity() < need_arena) scratch_arena.reserve(need_arena);
+                                 mod_bytes + amod_bytes + mod_bf16_bytes + t_freq_bytes +
+                                 t_emb_bytes * 2 + patches_bytes + text_kv_bytes + aud_kv_bytes;
+  scratch_arena.reserve(need_arena);
   scratch_arena.reset();
 
   auto* x = static_cast<__nv_bfloat16*>(scratch_arena.alloc(x_bytes, 256));
@@ -538,13 +553,13 @@ void LongCatDiT::forward_step(const float* latents_f32, float timestep, const __
   auto* lora_scratch = static_cast<__nv_bfloat16*>(scratch_arena.alloc(lora_scratch_bytes, 256));
   auto* mod_f32 = static_cast<float*>(scratch_arena.alloc(mod_bytes, 256));
   auto* amod_f32 = static_cast<float*>(scratch_arena.alloc(amod_bytes, 256));
-  auto* mod_bf16 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(align256(std::size_t(T) * 6 * D * 2), 256));
-  auto* t_freq_bf16 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(align256(std::size_t(T) * 256 * 2), 256));
-  auto* t_emb_bf16 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(align256(std::size_t(T) * 512 * 2), 256));
-  auto* t_emb_silu = static_cast<__nv_bfloat16*>(scratch_arena.alloc(align256(std::size_t(T) * 512 * 2), 256));
-  auto* patches_64 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(align256(std::size_t(N_tot) * 64 * 2), 256));
-  auto* text_kv = static_cast<__nv_bfloat16*>(scratch_arena.alloc(align256(std::size_t(cfg.model_max_length) * 2 * D * 2), 256));
-  auto* aud_kv = static_cast<__nv_bfloat16*>(scratch_arena.alloc(align256(std::size_t(std::max(1, T_noise)) * cfg.audio_context_tokens * 2 * D * 2), 256));
+  auto* mod_bf16 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(mod_bf16_bytes, 256));
+  auto* t_freq_bf16 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(t_freq_bytes, 256));
+  auto* t_emb_bf16 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(t_emb_bytes, 256));
+  auto* t_emb_silu = static_cast<__nv_bfloat16*>(scratch_arena.alloc(t_emb_bytes, 256));
+  auto* patches_64 = static_cast<__nv_bfloat16*>(scratch_arena.alloc(patches_bytes, 256));
+  auto* text_kv = static_cast<__nv_bfloat16*>(scratch_arena.alloc(text_kv_bytes, 256));
+  auto* aud_kv = static_cast<__nv_bfloat16*>(scratch_arena.alloc(aud_kv_bytes, 256));
 
   Timer tm(prof != nullptr && req.profile);
   const auto step_t0 = std::chrono::steady_clock::now();
@@ -566,8 +581,8 @@ void LongCatDiT::forward_step(const float* latents_f32, float timestep, const __
   CUDA_CHECK(cudaMemcpyAsync(t_freq_bf16, host_tfreq.data(), host_tfreq.size() * 2, cudaMemcpyHostToDevice, stream));
   run_bf16_linear(t_mlp0, t_freq_bf16, T, t_emb_bf16, blas_ws, blas_ws_bytes, stream);
   silu_bf16(t_emb_bf16, t_emb_bf16, std::size_t(T) * 512, stream);
-  run_bf16_linear(t_mlp2, t_emb_bf16, T, t_emb_bf16, blas_ws, blas_ws_bytes, stream);
-  silu_bf16(t_emb_bf16, t_emb_silu, std::size_t(T) * 512, stream);
+  run_bf16_linear(t_mlp2, t_emb_bf16, T, t_emb_silu, blas_ws, blas_ws_bytes, stream);
+  silu_bf16(t_emb_silu, t_emb_silu, std::size_t(T) * 512, stream);
   if (prof) prof->other_ms += tm.stop(stream);
 
   auto find_lora = [](const LoRAWeightSet* ws, const std::string& key) -> const LoRABranch* {

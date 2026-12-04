@@ -76,7 +76,9 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {
   }
   if (threadIdx.x == 0) smem[0] = val;
   __syncthreads();
-  return smem[0];
+  const float res = smem[0];
+  __syncthreads();
+  return res;
 }
 
 __global__ void layernorm_bf16_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,

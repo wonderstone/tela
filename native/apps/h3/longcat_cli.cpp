@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/log.h"
+#include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "models/longcat/longcat_dit.h"
@@ -57,27 +58,30 @@ std::vector<std::uint8_t> resize_rgb_bilinear(const std::uint8_t* src, int sw, i
 
 void write_mp4_via_ffmpeg(const std::vector<std::uint8_t>& rgb, int frames, int w, int h, int fps,
                           const fs::path& audio_wav, const fs::path& out_mp4) {
+  if (frames <= 0 || w <= 0 || h <= 0 || (w % 2) != 0 || (h % 2) != 0)
+    throw std::runtime_error("invalid video dimensions for h264 encoding");
   if (out_mp4.has_parent_path()) fs::create_directories(out_mp4.parent_path());
-  const fs::path raw_path = out_mp4.string() + ".raw.rgb24";
-  {
-    std::ofstream f(raw_path, std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("cannot write raw rgb file: " + raw_path.string());
-    const std::size_t bytes = std::size_t(frames) * w * h * 3;
-    f.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(bytes));
-    if (!f) throw std::runtime_error("failed writing raw rgb frames");
-  }
 
-  std::string cmd = "ffmpeg -y -f rawvideo -pix_fmt rgb24 -s " + std::to_string(w) + "x" + std::to_string(h) +
-                    " -r " + std::to_string(fps) + " -i \"" + raw_path.string() + "\"";
+  std::vector<std::string> args = {
+      "ffmpeg", "-v", "error", "-y",
+      "-f", "rawvideo", "-pix_fmt", "rgb24",
+      "-s", std::to_string(w) + "x" + std::to_string(h),
+      "-r", std::to_string(fps),
+      "-i", "-",
+  };
   if (!audio_wav.empty()) {
-    cmd += " -i \"" + audio_wav.string() + "\" -c:v libx264 -pix_fmt yuv420p -crf 18 -c:a aac -shortest";
+    args.insert(args.end(), {
+        "-i", audio_wav.string(),
+        "-map", "0:v", "-map", "1:a",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+        "-c:a", "aac", "-shortest",
+    });
   } else {
-    cmd += " -c:v libx264 -pix_fmt yuv420p -crf 18";
+    args.insert(args.end(), {"-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"});
   }
-  cmd += " \"" + out_mp4.string() + "\"";
-  const int rc = std::system(cmd.c_str());
-  std::error_code ec;
-  fs::remove(raw_path, ec);
+  args.insert(args.end(), {"-movflags", "+faststart", out_mp4.string()});
+
+  const int rc = os::run_subprocess_stdin(args, rgb.data(), std::size_t(frames) * w * h * 3);
   if (rc != 0) throw std::runtime_error("ffmpeg failed with exit code " + std::to_string(rc));
 }
 

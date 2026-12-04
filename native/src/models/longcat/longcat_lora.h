@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -29,7 +30,12 @@ struct BumpArena {
   std::size_t capacity() const { return arena.capacity(); }
   void* alloc(std::size_t bytes, std::size_t align = 256) {
     off = (off + align - 1) & ~(align - 1);
-    if (off + bytes > arena.capacity()) arena.resize(off + bytes);
+    if (off + bytes > arena.capacity()) {
+      if (off > 0) {
+        throw std::runtime_error("BumpArena overflow while allocations are live; reserve sufficient capacity first");
+      }
+      arena.resize(bytes);
+    }
     void* p = arena.at(off);
     off += bytes;
     return p;
