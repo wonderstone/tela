@@ -414,6 +414,8 @@ inline RenderJob parse_render_json(std::string_view json_body) {
   }
   r.fwd_str("stage2_shift", "\"video/audio\"", job.options);
   r.fwd_num("stage2_cfg", job.options);
+  r.fwd_num("stage2_spark_warmup", job.options);
+  r.fwd_num("stage2_cooldown_s", job.options);
   r.fwd_str("stage2_knots", "a comma-separated sigma list", job.options);
   if (const auto* v = r.field("seed")) {
     if (v->is_number_unsigned()) job.seed = v->get<std::uint64_t>();

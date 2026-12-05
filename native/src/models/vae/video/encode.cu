@@ -67,7 +67,7 @@ EncodePlan make_encode_plan(int count, int height, int width, int batch_limit = 
   p.ty = split_tiles(height, k_tile_overlap, k_tile_size, k_vae_ratio);
   p.tx = split_tiles(width, k_tile_overlap, k_tile_size, k_vae_ratio);
   p.ny = int(p.ty.start.size()), p.nx = int(p.tx.start.size()), p.th = p.ty.length[0], p.tw = p.tx.length[0];
-  const int default_b = p.single ? std::min(k_sheet_batch, p.ny * p.nx) : std::min(2, p.ny * p.nx);
+  const int default_b = p.single ? std::min(k_sheet_batch, p.ny * p.nx) : std::min(8, p.ny * p.nx);
   p.batch_max = batch_limit > 0 ? std::min(batch_limit, default_b) : default_b;
   return p;
 }
@@ -321,9 +321,9 @@ struct Encoder::Impl {
     const EncodePlan full = make_encode_plan(count, height, width);
     if (limit == 0 || measure_plan(full) <= limit) return full;
     const int cands_sheet[] = {full.batch_max, 8, 4, 2, 1};
-    const int cands_guide[] = {full.batch_max, 1};
+    const int cands_guide[] = {full.batch_max, 4, 2, 1};
     const int* begin = full.single ? cands_sheet : cands_guide;
-    const int* end = full.single ? (cands_sheet + 5) : (cands_guide + 2);
+    const int* end = full.single ? (cands_sheet + 5) : (cands_guide + 4);
     for (const int* it = begin; it != end; ++it) {
       if (*it > full.batch_max) continue;
       const EncodePlan p = make_encode_plan(count, height, width, *it);

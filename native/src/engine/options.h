@@ -35,6 +35,8 @@ struct Stage2Options {
   std::optional<float> shift_video;
   std::optional<float> shift_audio;
   std::optional<float> cfg_scale;
+  std::optional<float> spark_warmup;
+  double cooldown_s = 0.0;
   std::vector<float> knots;
   bool has_explicit_knots = false;
   ExtendSigmas extend_sigmas;

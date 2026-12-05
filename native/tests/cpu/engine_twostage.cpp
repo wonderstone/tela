@@ -142,6 +142,7 @@ int main() {
           "scheduler=beta57", "denoise=0.75", "extend_steps=2", "extend_start=0.7", "extend_end=0.1", "extend_spacing=sine",
           "stage2_steps=4", "stage2_denoise=0.20", "stage2_sampler=euler", "stage2_scheduler=beta",
           "stage2_size=1920x1088", "stage2_seed=99", "stage2_shift=12/3", "stage2_cfg=1.0",
+          "stage2_spark_warmup=0", "stage2_cooldown_s=30",
       };
       const engine::Options opts = engine::parse(pairs);
       require(opts.pack.scheduler == engine::Scheduler::beta57 && std::abs(opts.pack.denoise - 0.75f) < 1e-6f &&
@@ -150,22 +151,34 @@ int main() {
       require(opts.stage2.steps == 4 && std::abs(opts.stage2.denoise - 0.20f) < 1e-6f &&
                   opts.stage2.sampler == model::Sampler::euler && opts.stage2.scheduler == engine::Scheduler::beta &&
                   opts.stage2.width == 1920 && opts.stage2.height == 1088 && opts.stage2.seed == 99u &&
-                  opts.stage2.shift_video == 12.f && opts.stage2.shift_audio == 3.f && opts.stage2.cfg_scale == 1.0f,
+                  opts.stage2.shift_video == 12.f && opts.stage2.shift_audio == 3.f && opts.stage2.cfg_scale == 1.0f &&
+                  opts.stage2.spark_warmup.has_value() && std::abs(*opts.stage2.spark_warmup) < 1e-6f &&
+                  std::abs(opts.stage2.cooldown_s - 30.0) < 1e-6,
               "Stage-2 options parsed");
+
+      expect_err([] { const std::vector<std::string_view> bad = {"stage2_spark_warmup=1.5"}; (void)engine::parse(bad); },
+                 "[0, 1]", "stage2_spark_warmup>1 rejected");
+      expect_err([] { const std::vector<std::string_view> bad = {"stage2_cooldown_s=-1"}; (void)engine::parse(bad); },
+                 "[0, 600]", "stage2_cooldown_s<0 rejected");
 
       const std::vector<std::string_view> reset_pairs = {"reset=on"};
       const engine::Options reset = engine::parse(reset_pairs, opts);
-      require(reset.stage2.steps == 0 && reset.pack.scheduler == engine::Scheduler::native_flow, "reset clears Stage-2");
+      require(reset.stage2.steps == 0 && !reset.stage2.spark_warmup.has_value() && reset.stage2.cooldown_s == 0.0 &&
+                  reset.pack.scheduler == engine::Scheduler::native_flow,
+              "reset clears Stage-2");
 
       const cli::RenderJob job = cli::parse_render_json(
-          R"({"prompt":"hi","out":"/o.mp4","scheduler":"native_flow","denoise":1.0,"stage2_steps":4,"stage2_denoise":0.2,"stage2_sampler":"euler","stage2_scheduler":"beta","stage2_size":"1920x1088","stage2_seed":-1})");
-      bool has_s2_steps = false, has_s2_size = false, has_s2_seed = false;
+          R"({"prompt":"hi","out":"/o.mp4","scheduler":"native_flow","denoise":1.0,"stage2_steps":4,"stage2_denoise":0.2,"stage2_sampler":"euler","stage2_scheduler":"beta","stage2_size":"1920x1088","stage2_seed":-1,"stage2_spark_warmup":0,"stage2_cooldown_s":45})");
+      bool has_s2_steps = false, has_s2_size = false, has_s2_seed = false, has_s2_warmup = false, has_s2_cd = false;
       for (const std::string& o : job.options) {
         if (o == "stage2_steps=4") has_s2_steps = true;
         if (o == "stage2_size=1920x1088") has_s2_size = true;
         if (o.starts_with("stage2_seed=")) has_s2_seed = true;
+        if (o == "stage2_spark_warmup=0") has_s2_warmup = true;
+        if (o == "stage2_cooldown_s=45") has_s2_cd = true;
       }
-      require(has_s2_steps && has_s2_size && has_s2_seed, "serve JSON forwards Stage-2 fields cleanly");
+      require(has_s2_steps && has_s2_size && has_s2_seed && has_s2_warmup && has_s2_cd,
+              "serve JSON forwards Stage-2 fields cleanly");
     }
   });
 }

@@ -247,6 +247,14 @@ bool apply_stage2_option(Options& options, std::string_view key, std::string_vie
     const float cfg = number<float>(key, value, value);
     if (cfg < 0.f) fail(key, value, "must be 0 or more");
     s2.cfg_scale = cfg;
+  } else if (sub == "spark_warmup") {
+    const float w = number<float>(key, value, value);
+    if (!std::isfinite(w) || w < 0.f || w > 1.f) fail(key, value, "must be in [0, 1]");
+    s2.spark_warmup = w;
+  } else if (sub == "cooldown_s" || sub == "cooldown") {
+    const double sec = number<double>(key, value, value);
+    if (!std::isfinite(sec) || sec < 0.0 || sec > 600.0) fail(key, value, "must be in [0, 600]");
+    s2.cooldown_s = sec;
   } else if (sub == "knots") {
     s2.knots = parse_knots(key, value);
     s2.steps = int(s2.knots.size()) - 1;

@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace h3::engine::detail {
@@ -873,7 +874,17 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   const double s1_refiner_ms = e.result.refiner_ms;
   const double s1_dit_ms = s1_refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
   std::vector<double> s1_step_ms = std::move(e.result.step_ms);
+  std::vector<float> s1_audio_latent = std::move(e.result.audio);
   e.result = {};
+
+  double cooldown_ms = 0.0;
+  if (st2.cooldown_s > 0.0) {
+    CUDA_CHECK(cudaStreamSynchronize(e.stream));
+    log("stage2_cooldown", std::format("sleeping {:.1f}s before Stage-2 encode/DiT", st2.cooldown_s));
+    const auto cd_t0 = Clock::now();
+    std::this_thread::sleep_for(std::chrono::duration<double>(st2.cooldown_s));
+    cooldown_ms = since_ms(cd_t0);
+  }
 
   std::vector<float> s1_audio = std::move(e.decoded.audio);
   const int s1_audio_rate = e.decoded.audio_rate;
@@ -892,7 +903,16 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
 
   Codecs& codecs = ensure_codecs(e);
   const AudioMode s2_audio_mode = (s1.geometry.audio_t <= 0) ? AudioMode::none : s1.eff_pack.audio_mode;
-  const bool need_audio_enc = (s2_audio_mode == AudioMode::generate && s1.geometry.audio_t > 0 && !s1_audio.empty());
+  const std::size_t expected_audio_floats =
+      std::size_t(model::audio_in) * model::audio_streams * std::size_t(std::max(0, s1.geometry.audio_t));
+  const bool reuse_s1_audio_latent = (s2_audio_mode == AudioMode::generate && s1.geometry.audio_t > 0 &&
+                                      s1_audio_latent.size() == expected_audio_floats);
+  if (reuse_s1_audio_latent && s1.request.audio_scale != 1.f && s1.request.audio_scale != 0.f) {
+    const float inv = 1.f / s1.request.audio_scale;
+    for (float& v : s1_audio_latent) v *= inv;
+  }
+  const bool need_audio_enc =
+      (!reuse_s1_audio_latent && s2_audio_mode == AudioMode::generate && s1.geometry.audio_t > 0 && !s1_audio.empty());
 
   const auto enc2_t0 = Clock::now();
   ensure_vram(e, codecs.stage2_encode_scratch_bytes(frame_count, h2, w2, need_audio_enc ? s1.geometry.audio_t : 0),
@@ -918,6 +938,7 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   if (st2.shift_audio) s2.eff_pack.shift_audio = *st2.shift_audio;
   s2.eff_pack.knots = st2.knots;
   s2.eff_attn = s1.eff_attn;
+  if (st2.spark_warmup) s2.eff_attn.warmup = *st2.spark_warmup;
   s2.geometry = s1.geometry;
   s2.geometry.width = w2, s2.geometry.height = h2;
   s2.decode_audio = s1_audio.empty();
@@ -944,8 +965,10 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
     throw std::runtime_error("stage2: windowed MultiDiffusion is not supported for Stage-2 refinement; raise --vram-budget");
 
   const auto pk2_t0 = Clock::now();
+  const std::span<const float> s2_clean_audio =
+      reuse_s1_audio_latent ? std::span<const float>(s1_audio_latent) : std::span<const float>(snd2.target);
   s2.request = pack_with_geometry(*s2_cond_ptr, s2.geometry, s2.eff, s2.eff_pack,
-                                  {.clean_video = vid2.latent, .clean_audio = snd2.target});
+                                  {.clean_video = vid2.latent, .clean_audio = s2_clean_audio});
   s2.request.dwd_adapter = e.options.dwd_adapter;
   h3_outputs s2_out{};
   s2_out.pack_ms = since_ms(pk2_t0);
@@ -972,9 +995,11 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   log("stage1", std::format("{}x{} steps={} encode_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f} dit_ms={:.1f}",
                             s1.geometry.width, s1.geometry.height, s1_steps, out.encode_ms, out.sample_ms,
                             out.decode_ms, s1_dit_ms));
-  log("stage2", std::format("{}x{} steps={} denoise={:.2f} upscale_ms={:.1f} encode_ms={:.1f} pack_ms={:.1f} "
+  log("stage2", std::format("{}x{} steps={} denoise={:.2f} spark_warmup={:.2f} audio_reuse={} cooldown_ms={:.1f} "
+                            "upscale_ms={:.1f} encode_ms={:.1f} pack_ms={:.1f} "
                             "restore_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f} dit_ms={:.1f}",
-                            w2, h2, s2_steps, s2.eff_pack.denoise, upscale_ms, s2_encode_ms, s2_out.pack_ms,
+                            w2, h2, s2_steps, s2.eff_pack.denoise, s2.eff_attn.warmup, reuse_s1_audio_latent ? 1 : 0,
+                            cooldown_ms, upscale_ms, s2_encode_ms, s2_out.pack_ms,
                             s2_out.restore_ms, s2_out.sample_ms, s2_out.decode_ms, s2_dit_ms));
 
   s1_step_ms.insert(s1_step_ms.end(), e.result.step_ms.begin(), e.result.step_ms.end());
