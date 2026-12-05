@@ -1,4 +1,5 @@
 #include "core/check.h"
+#include "core/hadamard.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -29,7 +30,7 @@ namespace h3::model {
 
 namespace detail {
 
-bool is_convrot256(const TensorView& descriptor) {
+bool is_convrot(const TensorView& descriptor, int expected_groupsize) {
   if (descriptor.dtype != Dtype::u8 || descriptor.shape.size() != 1 || descriptor.bytes == 0) return false;
   const auto* data = reinterpret_cast<const char*>(descriptor.data);
   const auto j = nlohmann::json::parse(data, data + descriptor.bytes, nullptr, false);
@@ -37,8 +38,10 @@ bool is_convrot256(const TensorView& descriptor) {
       !j.contains("convrot") || j.at("convrot") != true || !j.contains("convrot_groupsize")) return false;
   const auto& group = j.at("convrot_groupsize");
   // Physical per-row F32 scale shape is checked alongside the weight.
-  return group.is_number_integer() && group == 256 && (!j.contains("per_row") || j.at("per_row") == true);
+  return group.is_number_integer() && group == expected_groupsize && (!j.contains("per_row") || j.at("per_row") == true);
 }
+
+bool is_convrot256(const TensorView& descriptor) { return is_convrot(descriptor, 256); }
 
 
 class PinnedUploader {
@@ -307,8 +310,233 @@ void load_refiner_pinned(Model& model, const Load& l, const std::vector<lora::Li
 
 }
 
+struct AdalnBasis {
+  int embed_dim = 0;
+  std::vector<float> curve_table;    // [curve_rows * curve_dim]
+  std::vector<float> proj_v_raw;     // [embed_dim * curve_dim]
+  std::vector<float> proj_v_rot64;   // H64 * proj_v_raw
+};
+
+namespace {
+
+template <class Fn>
+void parallel_rows(int rows, Fn&& body) {
+  const int threads = std::max(1, std::min<int>(rows, int(std::thread::hardware_concurrency())));
+  if (threads <= 1) {
+    for (int r = 0; r < rows; ++r) body(r);
+    return;
+  }
+  std::vector<std::thread> pool;
+  pool.reserve(std::size_t(threads));
+  for (int t = 0; t < threads; ++t) {
+    pool.emplace_back([&, t] {
+      const int begin = int(std::int64_t(rows) * t / threads);
+      const int end = int(std::int64_t(rows) * (t + 1) / threads);
+      for (int r = begin; r < end; ++r) body(r);
+    });
+  }
+  for (std::thread& th : pool) th.join();
+}
+
+void orthonormalize_cols(std::vector<double>& m, int rows, int cols) {
+  for (int c = 0; c < cols; ++c) {
+    for (int p = 0; p < c; ++p) {
+      double dot = 0.0;
+      for (int r = 0; r < rows; ++r) dot += m[std::size_t(r) * cols + p] * m[std::size_t(r) * cols + c];
+      for (int r = 0; r < rows; ++r) m[std::size_t(r) * cols + c] -= dot * m[std::size_t(r) * cols + p];
+    }
+    double norm2 = 0.0;
+    for (int r = 0; r < rows; ++r) {
+      const double v = m[std::size_t(r) * cols + c];
+      norm2 += v * v;
+    }
+    const double inv = norm2 > 1e-24 ? (1.0 / std::sqrt(norm2)) : 0.0;
+    for (int r = 0; r < rows; ++r) m[std::size_t(r) * cols + c] *= inv;
+  }
+}
+
+void jacobi_sym(std::vector<double>& a, int n, std::vector<double>& vecs) {
+  vecs.assign(std::size_t(n) * n, 0.0);
+  for (int i = 0; i < n; ++i) vecs[std::size_t(i) * n + i] = 1.0;
+  for (int sweep = 0; sweep < 40; ++sweep) {
+    double off = 0.0;
+    for (int p = 0; p < n; ++p)
+      for (int q = p + 1; q < n; ++q) off += std::abs(a[std::size_t(p) * n + q]);
+    if (off <= 1e-13) break;
+    for (int p = 0; p < n; ++p) {
+      for (int q = p + 1; q < n; ++q) {
+        const double apq = a[std::size_t(p) * n + q];
+        if (std::abs(apq) <= 1e-15) continue;
+        const double app = a[std::size_t(p) * n + p], aqq = a[std::size_t(q) * n + q];
+        const double tau = (aqq - app) / (2.0 * apq);
+        const double t = tau >= 0.0 ? 1.0 / (tau + std::sqrt(1.0 + tau * tau))
+                                    : -1.0 / (-tau + std::sqrt(1.0 + tau * tau));
+        const double c = 1.0 / std::sqrt(1.0 + t * t), s = t * c;
+        a[std::size_t(p) * n + p] = app - t * apq;
+        a[std::size_t(q) * n + q] = aqq + t * apq;
+        a[std::size_t(p) * n + q] = a[std::size_t(q) * n + p] = 0.0;
+        for (int r = 0; r < n; ++r) {
+          if (r == p || r == q) continue;
+          const double arp = a[std::size_t(r) * n + p], arq = a[std::size_t(r) * n + q];
+          a[std::size_t(r) * n + p] = a[std::size_t(p) * n + r] = c * arp - s * arq;
+          a[std::size_t(r) * n + q] = a[std::size_t(q) * n + r] = s * arp + c * arq;
+        }
+        for (int r = 0; r < n; ++r) {
+          const double vp = vecs[std::size_t(r) * n + p], vq = vecs[std::size_t(r) * n + q];
+          vecs[std::size_t(r) * n + p] = c * vp - s * vq;
+          vecs[std::size_t(r) * n + q] = s * vp + c * vq;
+        }
+      }
+    }
+  }
+}
+
+AdalnBasis build_adaln_basis(const Load& l) {
+  constexpr int freq_dim = 256, half_freq = freq_dim / 2, subspace_k = 16;
+  const ResolvedTensor r_wi = resolve_tensor(l, "time_embedder.proj_in.weight");
+  const ResolvedTensor r_bi = resolve_tensor(l, "time_embedder.proj_in.bias");
+  const ResolvedTensor r_wo = resolve_tensor(l, "time_embedder.proj_out.weight");
+  const ResolvedTensor r_bo = resolve_tensor(l, "time_embedder.proj_out.bias");
+
+  const TensorView& v_wi = expect_float(*r_wi.file, *r_wi.path, r_wi.name, {hidden, freq_dim});
+  expect_float(*r_bi.file, *r_bi.path, r_bi.name, {hidden});
+  const std::int64_t embed_dim_i64 = r_wo.file->at(r_wo.name).shape.size() == 2 ? r_wo.file->at(r_wo.name).shape[0] : 0;
+  if (embed_dim_i64 <= 0 || embed_dim_i64 < curve_dim || embed_dim_i64 % 64 != 0)
+    throw std::runtime_error(r_wo.path->string() + ": invalid time_embedder.proj_out rows " + std::to_string(embed_dim_i64));
+  const int embed_dim = int(embed_dim_i64);
+  expect_float(*r_wo.file, *r_wo.path, r_wo.name, {embed_dim, hidden});
+  expect_float(*r_bo.file, *r_bo.path, r_bo.name, {embed_dim});
+  (void)v_wi;
+
+  std::vector<float> wi(std::size_t(hidden) * freq_dim), bi(hidden), wo(std::size_t(embed_dim) * hidden), bo(embed_dim);
+  read_into(*r_wi.file, r_wi.name, wi.data(), wi.size());
+  read_into(*r_bi.file, r_bi.name, bi.data(), bi.size());
+  read_into(*r_wo.file, r_wo.name, wo.data(), wo.size());
+  read_into(*r_bo.file, r_bo.name, bo.data(), bo.size());
+
+  std::array<double, half_freq> freqs{};
+  const double neg_log_max = -std::log(10000.0);
+  for (int j = 0; j < half_freq; ++j) freqs[j] = std::exp(neg_log_max * double(j) / double(half_freq));
+
+  auto silu = [](double x) -> double { return x / (1.0 + std::exp(-x)); };
+  std::vector<double> e_silu(std::size_t(curve_rows) * embed_dim);
+  parallel_rows(curve_rows, [&](int row) {
+    const double t = double(row) / double(curve_rows - 1);
+    std::array<float, freq_dim> emb{};
+    for (int j = 0; j < half_freq; ++j) {
+      const double a = t * freqs[j];
+      emb[j] = float(std::cos(a));
+      emb[j + half_freq] = float(std::sin(a));
+    }
+    std::array<float, hidden> mid{};
+    for (int h = 0; h < hidden; ++h) {
+      const float* wrow = &wi[std::size_t(h) * freq_dim];
+      double sum = bi[h];
+      for (int j = 0; j < freq_dim; ++j) sum += double(wrow[j]) * emb[j];
+      mid[h] = float(silu(sum));
+    }
+    double* dst = &e_silu[std::size_t(row) * embed_dim];
+    for (int o = 0; o < embed_dim; ++o) {
+      const float* wrow = &wo[std::size_t(o) * hidden];
+      double sum = bo[o];
+      for (int h = 0; h < hidden; ++h) sum += double(wrow[h]) * mid[h];
+      dst[o] = silu(sum);
+    }
+  });
+
+  std::vector<double> q(std::size_t(embed_dim) * subspace_k, 0.0);
+  for (int c = 0; c < subspace_k; ++c) {
+    const int src_row = (c * (curve_rows - 1)) / (subspace_k - 1);
+    for (int o = 0; o < embed_dim; ++o) q[std::size_t(o) * subspace_k + c] = e_silu[std::size_t(src_row) * embed_dim + o];
+  }
+  orthonormalize_cols(q, embed_dim, subspace_k);
+
+  std::vector<double> y(std::size_t(curve_rows) * subspace_k);
+  for (int it = 0; it < 6; ++it) {
+    parallel_rows(curve_rows, [&](int row) {
+      const double* er = &e_silu[std::size_t(row) * embed_dim];
+      double* yr = &y[std::size_t(row) * subspace_k];
+      for (int c = 0; c < subspace_k; ++c) yr[c] = 0.0;
+      for (int o = 0; o < embed_dim; ++o) {
+        const double ev = er[o];
+        const double* qr = &q[std::size_t(o) * subspace_k];
+        for (int c = 0; c < subspace_k; ++c) yr[c] += ev * qr[c];
+      }
+    });
+    q.assign(q.size(), 0.0);
+    for (int row = 0; row < curve_rows; ++row) {
+      const double* er = &e_silu[std::size_t(row) * embed_dim];
+      const double* yr = &y[std::size_t(row) * subspace_k];
+      for (int o = 0; o < embed_dim; ++o) {
+        const double ev = er[o];
+        double* qr = &q[std::size_t(o) * subspace_k];
+        for (int c = 0; c < subspace_k; ++c) qr[c] += ev * yr[c];
+      }
+    }
+    orthonormalize_cols(q, embed_dim, subspace_k);
+  }
+
+  parallel_rows(curve_rows, [&](int row) {
+    const double* er = &e_silu[std::size_t(row) * embed_dim];
+    double* yr = &y[std::size_t(row) * subspace_k];
+    for (int c = 0; c < subspace_k; ++c) yr[c] = 0.0;
+    for (int o = 0; o < embed_dim; ++o) {
+      const double ev = er[o];
+      const double* qr = &q[std::size_t(o) * subspace_k];
+      for (int c = 0; c < subspace_k; ++c) yr[c] += ev * qr[c];
+    }
+  });
+  std::vector<double> gram(std::size_t(subspace_k) * subspace_k, 0.0);
+  for (int row = 0; row < curve_rows; ++row) {
+    const double* yr = &y[std::size_t(row) * subspace_k];
+    for (int i = 0; i < subspace_k; ++i)
+      for (int j = 0; j < subspace_k; ++j) gram[std::size_t(i) * subspace_k + j] += yr[i] * yr[j];
+  }
+  std::vector<double> eigvecs;
+  jacobi_sym(gram, subspace_k, eigvecs);
+  std::array<int, subspace_k> order{};
+  for (int i = 0; i < subspace_k; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(),
+            [&](int a, int b) { return gram[std::size_t(a) * subspace_k + a] > gram[std::size_t(b) * subspace_k + b]; });
+
+  AdalnBasis basis;
+  basis.embed_dim = embed_dim;
+  basis.curve_table.resize(std::size_t(curve_rows) * curve_dim);
+  basis.proj_v_raw.resize(std::size_t(embed_dim) * curve_dim);
+  for (int o = 0; o < embed_dim; ++o) {
+    for (int d = 0; d < curve_dim; ++d) {
+      const int col = order[d];
+      double sum = 0.0;
+      for (int k = 0; k < subspace_k; ++k) sum += q[std::size_t(o) * subspace_k + k] * eigvecs[std::size_t(k) * subspace_k + col];
+      basis.proj_v_raw[std::size_t(o) * curve_dim + d] = float(sum);
+    }
+  }
+  for (int row = 0; row < curve_rows; ++row) {
+    const double* er = &e_silu[std::size_t(row) * embed_dim];
+    float* tr = &basis.curve_table[std::size_t(row) * curve_dim];
+    for (int d = 0; d < curve_dim; ++d) tr[d] = 0.f;
+    for (int o = 0; o < embed_dim; ++o) {
+      const float ev = float(er[o]);
+      const float* vr = &basis.proj_v_raw[std::size_t(o) * curve_dim];
+      for (int d = 0; d < curve_dim; ++d) tr[d] += ev * vr[d];
+    }
+  }
+  basis.proj_v_rot64.resize(std::size_t(embed_dim) * curve_dim);
+  std::vector<float> col_buf(static_cast<std::size_t>(embed_dim));
+  for (int d = 0; d < curve_dim; ++d) {
+    for (int o = 0; o < embed_dim; ++o) col_buf[o] = basis.proj_v_raw[std::size_t(o) * curve_dim + d];
+    convrot_h64(col_buf.data(), col_buf.size());
+    for (int o = 0; o < embed_dim; ++o) basis.proj_v_rot64[std::size_t(o) * curve_dim + d] = col_buf[o];
+  }
+  log("adaln_curve", std::format("synthesized curve_rows={} curve_dim={} from time_embedder (embed_dim={})",
+                                 curve_rows, curve_dim, embed_dim));
+  return basis;
+}
+
+}  // namespace
+
 std::string_view detect_root(const Safetensors& file) {
-  if (file.has("adaln_t_table")) return "";
+  if (file.has("adaln_t_table") || file.has("time_embedder.proj_in.weight")) return "";
   return detail::root;
 }
 
@@ -382,13 +610,6 @@ const float* upload_adaln_bias(const Load& l, const std::string& name, std::int6
   return static_cast<const float*>(to);
 }
 
-linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
-  const std::size_t scales = linear::weight_bytes(format, rows, 0);
-  const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
-  auto* bytes = static_cast<std::byte*>(memory);
-  return {.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr, .rows = rows, .cols = cols};
-}
-
 Format check_linear(const Load& l, const lora::Linear& linear) {
   const std::string rel = strip_diffusion_prefix(linear.key);
   const ResolvedTensor res = resolve_tensor(l, rel + ".weight",  false);
@@ -405,6 +626,13 @@ Format check_linear(const Load& l, const lora::Linear& linear) {
   if (!is_convrot256(quant))
     throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant requires ConvRot-256 int8_tensorwise");
   return Format::int8;
+}
+
+linear::Weight wrap_weight(void* memory, Format format, int rows, int cols) {
+  const std::size_t scales = linear::weight_bytes(format, rows, 0);
+  const std::size_t codes = linear::weight_bytes(format, rows, cols) - scales;
+  auto* bytes = static_cast<std::byte*>(memory);
+  return {.codes = bytes, .scale = scales ? reinterpret_cast<float*>(bytes + codes) : nullptr, .rows = rows, .cols = cols};
 }
 
 void check_counts(const Load& l) {
@@ -428,6 +656,7 @@ void load_folded_fp32(const Load& l, const lora::Linear& linear) {
 }
 
 int reserve_adaln_fold(Load& l, Arena& scratch) {
+  if (l.adaln_basis != nullptr) return 0;
   std::size_t value_bytes = 0, factor_bytes = 0;
   int patched = 0;
   for (const lora::Linear& projection : adaln_linears()) {
@@ -447,6 +676,63 @@ int reserve_adaln_fold(Load& l, Arena& scratch) {
 }
 
 const __nv_bfloat16* load_adaln(const Load& l, const lora::Linear& projection) {
+  if (l.adaln_basis != nullptr) {
+    if (!l.warned_adaln_lora_skip && lora::factor_bytes(l.stack, lora::Apply::fold, projection.key) > 0) {
+      l.warned_adaln_lora_skip = true;
+      log("lora_skip", "skipping curve_dim=8 adaln_proj LoRAs on unpruned time_embedder checkpoint (matching ComfyUI)");
+    }
+    const AdalnBasis& basis = *l.adaln_basis;
+    const std::string rel = strip_diffusion_prefix(projection.key) + ".weight";
+    const ResolvedTensor res = resolve_tensor(l, rel);
+    const std::string stem = res.name.substr(0, res.name.size() - std::string_view(".weight").size());
+    const TensorView& view = res.file->at(res.name);
+    const std::int64_t rows = projection.rows, cols = basis.embed_dim;
+    std::vector<__nv_bfloat16> projected(std::size_t(rows) * curve_dim);
+    if (view.dtype == Dtype::i8) {
+      expect(*res.file, *res.path, res.name, Dtype::i8, {rows, cols});
+      expect(*res.file, *res.path, stem + ".weight_scale", Dtype::f32, {rows, 1});
+      const TensorView& quant = res.file->at(stem + ".comfy_quant");
+      if (!is_convrot(quant, 64))
+        throw std::runtime_error(res.path->string() + ": " + stem + ".comfy_quant requires ConvRot-64 int8_tensorwise");
+      const auto* q = reinterpret_cast<const std::int8_t*>(view.data);
+      std::vector<float> scales(static_cast<std::size_t>(rows));
+      read_into(*res.file, stem + ".weight_scale", scales.data(), scales.size());
+      const float* v = basis.proj_v_rot64.data();
+      parallel_rows(int(rows), [&](int r) {
+        const std::int8_t* wr = q + std::size_t(r) * cols;
+        const float s = scales[r];
+        float acc[curve_dim]{};
+        for (std::int64_t c = 0; c < cols; ++c) {
+          const float w = float(wr[c]);
+          const float* vc = v + std::size_t(c) * curve_dim;
+          for (int d = 0; d < curve_dim; ++d) acc[d] += w * vc[d];
+        }
+        __nv_bfloat16* dst = &projected[std::size_t(r) * curve_dim];
+        for (int d = 0; d < curve_dim; ++d) dst[d] = __float2bfloat16_rn(acc[d] * s);
+      });
+    } else {
+      expect_float(*res.file, *res.path, res.name, {rows, cols});
+      std::vector<float> full(std::size_t(rows) * cols);
+      read_into(*res.file, res.name, full.data(), full.size());
+      const float* v = basis.proj_v_raw.data();
+      parallel_rows(int(rows), [&](int r) {
+        const float* wr = full.data() + std::size_t(r) * cols;
+        float acc[curve_dim]{};
+        for (std::int64_t c = 0; c < cols; ++c) {
+          const float w = wr[c];
+          const float* vc = v + std::size_t(c) * curve_dim;
+          for (int d = 0; d < curve_dim; ++d) acc[d] += w * vc[d];
+        }
+        __nv_bfloat16* dst = &projected[std::size_t(r) * curve_dim];
+        for (int d = 0; d < curve_dim; ++d) dst[d] = __float2bfloat16_rn(acc[d]);
+      });
+    }
+    const std::size_t out_bytes = projected.size() * sizeof(__nv_bfloat16);
+    void* to = l.alloc(out_bytes);
+    CUDA_CHECK(cudaMemcpyAsync(to, projected.data(), out_bytes, cudaMemcpyHostToDevice, l.stream));
+    gpu::sync_setup(l.stream);
+    return static_cast<const __nv_bfloat16*>(to);
+  }
   auto* weights = upload<__nv_bfloat16>(l, strip_diffusion_prefix(projection.key) + ".weight",
                                        {projection.rows, projection.cols});
   if (lora::factor_bytes(l.stack, lora::Apply::fold, projection.key) == 0) return weights;
@@ -646,7 +932,14 @@ void validate_w4a4_checkpoint(const std::filesystem::path& checkpoint, const Saf
 
 void load_non_block_weights(const Safetensors& file, const detail::Load& l, Weights& w) {
   using bf16 = __nv_bfloat16;
-  w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+  if (l.adaln_basis != nullptr) {
+    const std::size_t bytes = l.adaln_basis->curve_table.size() * sizeof(float);
+    void* to = l.alloc(bytes);
+    detail::upload(l, to, l.adaln_basis->curve_table.data(), bytes);
+    w.curve_table = static_cast<const float*>(to);
+  } else {
+    w.curve_table = detail::upload<float>(l, "adaln_t_table", {curve_rows, curve_dim});
+  }
   w.inv_freq = detail::upload<float>(l, "rope.inv_freq", {rope_freqs});
   w.has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
   {
@@ -824,6 +1117,11 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
       .overlay = overlay_owner ? &*overlay_owner : nullptr,
       .overlay_root = overlay_owner ? detail::detect_overlay_root(*overlay_owner) : std::string_view(""),
   };
+  std::optional<detail::AdalnBasis> adaln_basis_owner;
+  if (!detail::has_tensor(l, "adaln_t_table") && detail::has_tensor(l, "time_embedder.proj_in.weight")) {
+    adaln_basis_owner = detail::build_adaln_basis(l);
+    l.adaln_basis = &*adaln_basis_owner;
+  }
   detail::check_counts(l);
   model.heap.reset();
   model.refiner_pinned.reset();

@@ -40,6 +40,13 @@ int clip_frames(int count) { return (count - 5) / 17 * 17 + 5; }
 
 }
 
+std::pair<int, int> fit_megapixels(int width, int height, double megapixels, int multiple) {
+  if (width <= 0 || height <= 0 || !std::isfinite(megapixels) || megapixels <= 0.0 || multiple <= 0)
+    throw std::runtime_error("geometry: fit_megapixels needs positive dimensions, megapixels, and multiple");
+  const auto [w, h] = fit_mp(width, height, megapixels, multiple);
+  return {std::max(multiple, w), std::max(multiple, h)};
+}
+
 std::pair<int, int> size_short_edge(int width, int height, int low, int high) {
   if (width <= 0 || height <= 0 || low <= 0 || high < low)
     throw std::runtime_error("geometry: size_short_edge needs positive dimensions and low <= high");

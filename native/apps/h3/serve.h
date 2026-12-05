@@ -335,6 +335,13 @@ struct JsonReader {
   void fwd_str(const char* key, const char* desc, std::vector<std::string>& opts) const {
     if (const auto s = opt_str(key, desc); s && !s->empty()) opts.push_back(std::string(key) + "=" + *s);
   }
+  void fwd_num(const char* key, std::vector<std::string>& opts) const {
+    if (const auto* v = field(key)) {
+      if (!v->is_number() || !std::isfinite(v->get<double>()))
+        throw std::runtime_error(std::string("'") + key + "' must be a finite number");
+      opts.push_back(std::string(key) + "=" + v->dump());
+    }
+  }
 };
 
 inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
@@ -383,6 +390,33 @@ inline RenderJob parse_render_json(std::string_view json_body) {
     job.sampler = low, job.options.push_back("sampler=" + job.sampler);
   }
   if (auto v = r.opt_int("steps", 1, INT_MAX)) job.options.push_back("steps=" + std::to_string(*v));
+  r.fwd_str("scheduler", "\"native_flow\", \"beta\", or \"beta57\"", job.options);
+  r.fwd_num("denoise", job.options);
+  if (auto v = r.opt_int("extend_steps", 1, INT_MAX)) job.options.push_back("extend_steps=" + std::to_string(*v));
+  r.fwd_num("extend_start", job.options);
+  r.fwd_num("extend_end", job.options);
+  r.fwd_str("extend_spacing", "\"linear\", \"cosine\", or \"sine\"", job.options);
+  if (auto v = r.opt_int("stage2_steps", 0, INT_MAX)) job.options.push_back("stage2_steps=" + std::to_string(*v));
+  r.fwd_num("stage2_denoise", job.options);
+  r.fwd_str("stage2_sampler", "\"lcm\", \"euler\", or \"piflow\"", job.options);
+  r.fwd_str("stage2_scheduler", "\"native_flow\", \"beta\", or \"beta57\"", job.options);
+  r.fwd_str("stage2_size", "a string (e.g. \"2.0mp\" or \"1920x1088\")", job.options);
+  if (auto v = r.opt_int("stage2_width", 0, INT_MAX)) job.options.push_back("stage2_width=" + std::to_string(*v));
+  if (auto v = r.opt_int("stage2_height", 0, INT_MAX)) job.options.push_back("stage2_height=" + std::to_string(*v));
+  r.fwd_num("stage2_megapixels", job.options);
+  if (const auto* v = r.field("stage2_seed")) {
+    if (v->is_number_unsigned()) job.options.push_back("stage2_seed=" + std::to_string(v->get<std::uint64_t>()));
+    else if (v->is_number_integer() && v->get<std::int64_t>() == -1)
+      job.options.push_back("stage2_seed=" + std::to_string(random_seed()));
+    else if (v->is_number_integer() && v->get<std::int64_t>() >= 0)
+      job.options.push_back("stage2_seed=" + std::to_string(static_cast<std::uint64_t>(v->get<std::int64_t>())));
+    else throw std::runtime_error("'stage2_seed' must be >= 0 or -1 (random)");
+  }
+  r.fwd_str("stage2_shift", "\"video/audio\"", job.options);
+  r.fwd_num("stage2_cfg", job.options);
+  r.fwd_num("stage2_spark_warmup", job.options);
+  r.fwd_num("stage2_cooldown_s", job.options);
+  r.fwd_str("stage2_knots", "a comma-separated sigma list", job.options);
   if (const auto* v = r.field("seed")) {
     if (v->is_number_unsigned()) job.seed = v->get<std::uint64_t>();
     else if (v->is_number_integer() && v->get<std::int64_t>() == -1) job.seed = random_seed();
