@@ -37,11 +37,29 @@ std::string to_lower_ascii(std::string s) {
   return s;
 }
 
+std::filesystem::path utf8_to_path(const std::string& raw) {
+  return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(raw.data()), raw.size()));
+}
+
 std::filesystem::path validate_allowed_path(const std::string& raw,
                                             const std::vector<std::filesystem::path>& allowed_roots,
-                                            const char* label, bool must_exist) {
-  if (raw.empty()) throw std::invalid_argument(std::string("qwen3tts: empty ") + label + " path");
-  const std::filesystem::path p(raw);
+                                            const char* label, bool must_exist,
+                                            bool require_wav_ext = false) {
+  if (raw.empty() || raw.find('\0') != std::string::npos) {
+    throw std::invalid_argument(std::string("qwen3tts: empty or NUL in ") + label + " path");
+  }
+  if (raw.size() >= 2 && ((raw[0] == '\\' && raw[1] == '\\') || (raw[0] == '/' && raw[1] == '/'))) {
+    throw std::invalid_argument(std::string("qwen3tts: UNC path rejected for ") + label);
+  }
+  if (raw.size() > 2 && raw.find(':', 2) != std::string::npos) {
+    throw std::invalid_argument(std::string("qwen3tts: ADS/colon path rejected for ") + label);
+  }
+  const std::filesystem::path p = utf8_to_path(raw);
+  for (const auto& part : p) {
+    if (part == "..") {
+      throw std::invalid_argument(std::string("qwen3tts: parent traversal '..' rejected for ") + label);
+    }
+  }
   std::error_code ec;
   if (must_exist && !std::filesystem::exists(p, ec)) {
     throw std::invalid_argument(std::string("qwen3tts: missing ") + label + " path: " + raw);
@@ -49,6 +67,9 @@ std::filesystem::path validate_allowed_path(const std::string& raw,
   const std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
   if (ec) throw std::invalid_argument(std::string("qwen3tts: invalid ") + label + " path: " + raw);
   const std::filesystem::path norm = canon.lexically_normal();
+  if (require_wav_ext && to_lower_ascii(norm.extension().string()) != ".wav") {
+    throw std::invalid_argument(std::string("qwen3tts: ") + label + " must have .wav extension");
+  }
 
   if (!allowed_roots.empty()) {
     std::string norm_l = to_lower_ascii(norm.string());
@@ -191,7 +212,7 @@ h3::qwen3_tts::GenerateRequest parse_request(const nlohmann::json& j, const Qwen
   }
 
   if (j.contains("out") && j["out"].is_string() && !j["out"].get<std::string>().empty()) {
-    out_path = validate_allowed_path(j["out"].get<std::string>(), cfg.allowed_roots, "out", false);
+    out_path = validate_allowed_path(j["out"].get<std::string>(), cfg.allowed_roots, "out", false, /*require_wav_ext=*/true);
   }
   return req;
 }
@@ -216,8 +237,10 @@ std::unique_ptr<Qwen3TtsServer, Qwen3TtsServerDeleter> create_qwen3tts_server(
   srv->cfg = cfg;
   srv->device = device;
   if (!cfg.model_dir.empty()) {
-    std::filesystem::path empty_dir;
-    ensure_model_loaded(srv->tts, cfg, cfg.model_dir, srv->loaded_dir, cfg.vocoder_tf32);
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(cfg.model_dir, ec);
+    srv->cfg.model_dir = ec ? cfg.model_dir.lexically_normal() : canon.lexically_normal();
+    ensure_model_loaded(srv->tts, srv->cfg, srv->cfg.model_dir, srv->loaded_dir, cfg.vocoder_tf32);
   }
   return srv;
 }
@@ -378,6 +401,9 @@ void qwen3tts_stream(Qwen3TtsServer& srv, const std::string& body_json, int devi
   const std::string format = j.value("format", std::string("wav_stream"));
   const int first_chunk_frames = j.value("first_chunk_frames", 12);
   const int step_chunk_frames = j.value("step_chunk_frames", 24);
+  if (first_chunk_frames < 1 || first_chunk_frames > 128 || step_chunk_frames < 1 || step_chunk_frames > 128) {
+    throw std::invalid_argument("qwen3tts: streaming chunk frames must be within [1, 128]");
+  }
   const bool tf32 = j.value("tf32", srv.cfg.vocoder_tf32);
 
   std::filesystem::path target_dir = srv.cfg.model_dir;
@@ -398,15 +424,16 @@ void qwen3tts_stream(Qwen3TtsServer& srv, const std::string& body_json, int devi
   const int sr = srv.tts.config().vocoder.output_sample_rate;
   if (!is_ndjson && !is_raw_pcm) {
     const auto hdr = streaming_wav_header(sr);
-    emit_data(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+    if (!emit_data(reinterpret_cast<const char*>(hdr.data()), hdr.size())) return;
   }
 
   std::vector<std::int16_t> pcm;
   double ttfa_ms = -1.0;
   int chunk_idx = 0;
+  bool client_aborted = false;
   const auto res = srv.tts.synthesize_streaming(
       req,
-      [&](const float* samples, int count, bool is_final) {
+      [&](const float* samples, int count, bool is_final) -> bool {
         if (count > 0) {
           if (ttfa_ms < 0.0) ttfa_ms = ms_since(wall_t0);
           float_to_pcm16(samples, count, pcm);
@@ -422,13 +449,22 @@ void qwen3tts_stream(Qwen3TtsServer& srv, const std::string& body_json, int devi
                                             pcm.size() * sizeof(std::int16_t))},
             };
             const std::string line = ev.dump() + "\n";
-            emit_data(line.data(), line.size());
+            if (!emit_data(line.data(), line.size())) {
+              client_aborted = true;
+              return false;
+            }
           } else {
-            emit_data(reinterpret_cast<const char*>(pcm.data()), pcm.size() * sizeof(std::int16_t));
+            if (!emit_data(reinterpret_cast<const char*>(pcm.data()), pcm.size() * sizeof(std::int16_t))) {
+              client_aborted = true;
+              return false;
+            }
           }
         }
+        return true;
       },
       first_chunk_frames, step_chunk_frames);
+
+  if (client_aborted) return;
 
   srv.renders.fetch_add(1, std::memory_order_relaxed);
   if (!out_path.empty()) {
@@ -452,7 +488,7 @@ void qwen3tts_stream(Qwen3TtsServer& srv, const std::string& body_json, int devi
         {"wall_ms", ms_since(wall_t0)},
     };
     const std::string line = done.dump() + "\n";
-    emit_data(line.data(), line.size());
+    (void)emit_data(line.data(), line.size());
   }
 }
 

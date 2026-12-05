@@ -109,10 +109,11 @@ int run_qwen3_tts(const std::vector<std::string>& args) {
     double ttfa_ms = -1.0;
     if (stream_audio) {
       const auto ts0 = std::chrono::steady_clock::now();
-      res = engine.synthesize_streaming(req, [&](const float* /*s*/, int count, bool /*is_final*/) {
+      res = engine.synthesize_streaming(req, [&](const float* /*s*/, int count, bool /*is_final*/) -> bool {
         if (count > 0 && ttfa_ms < 0.0) {
           ttfa_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
         }
+        return true;
       });
     } else {
       res = engine.synthesize(req);

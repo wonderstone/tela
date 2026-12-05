@@ -82,9 +82,10 @@ class Qwen3TTS {
                             std::vector<float>* out_first_cp_logits = nullptr);
 
   // Stream incremental 24 kHz mono FP32 chunks while Talker generates frames.
+  // Callback returns true to continue decoding, or false to abort early (e.g. client disconnect).
   GenerateResult synthesize_streaming(
       const GenerateRequest& req,
-      const std::function<void(const float* samples, int count, bool is_final)>& on_chunk,
+      const std::function<bool(const float* samples, int count, bool is_final)>& on_chunk,
       int first_chunk_frames = 12,
       int step_chunk_frames = 24);
 

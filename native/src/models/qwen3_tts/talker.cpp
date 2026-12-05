@@ -361,7 +361,7 @@ TalkerResult TalkerRunner::generate(const Weights& weights, const __nv_bfloat16*
                                     const __nv_bfloat16* trailing_hidden_dev, int trailing_len,
                                     const __nv_bfloat16* tts_pad_dev, const SamplingOptions& opts,
                                     cudaStream_t stream,
-                                    const std::function<void(int frame_idx, const std::int32_t* frame_codes)>& on_frame,
+                                    const std::function<bool(int frame_idx, const std::int32_t* frame_codes)>& on_frame,
                                     std::vector<float>* out_first_logits,
                                     std::vector<float>* out_first_cp_logits) {
   if (!initialized_) throw std::runtime_error("qwen3_tts: TalkerRunner not initialized");
@@ -485,7 +485,7 @@ TalkerResult TalkerRunner::generate(const Weights& weights, const __nv_bfloat16*
 
     res.codes.insert(res.codes.end(), frame_and_next.begin(), frame_and_next.begin() + tc.num_code_groups);
     res.frames += 1;
-    if (on_frame) on_frame(frame_idx, frame_and_next.data());
+    if (on_frame && !on_frame(frame_idx, frame_and_next.data())) break;
     next_c0 = frame_and_next[tc.num_code_groups];
   }
 

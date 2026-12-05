@@ -111,10 +111,11 @@ int main() {
     std::vector<float> streamed_pcm;
     int chunk_cnt = 0;
     bool saw_final = false;
-    const auto sres = engine.synthesize_streaming(req, [&](const float* s, int n, bool is_final) {
+    const auto sres = engine.synthesize_streaming(req, [&](const float* s, int n, bool is_final) -> bool {
       if (n > 0) streamed_pcm.insert(streamed_pcm.end(), s, s + n);
       ++chunk_cnt;
       if (is_final) saw_final = true;
+      return true;
     });
     check::require(saw_final && chunk_cnt >= 1, "streaming callback did not complete");
     const std::size_t n_scmp = std::min(streamed_pcm.size(), res.wav.size());
@@ -122,5 +123,41 @@ int main() {
     std::printf("  streaming: chunks=%d samples=%zu vs=%zu cos=%.6f\n",
                 chunk_cnt, streamed_pcm.size(), res.wav.size(), s_cos);
     check::require(sres.frames == res.frames && s_cos > 0.995, "streaming diverged from offline");
+
+    // Verify early abort on streaming disconnect (callback returns false on chunk 0)
+    int abort_chunks = 0;
+    const auto ares = engine.synthesize_streaming(
+        req,
+        [&](const float*, int n, bool) -> bool {
+          if (n > 0) ++abort_chunks;
+          return false;
+        },
+        /*first_chunk_frames=*/4, /*step_chunk_frames=*/4);
+    check::require(abort_chunks == 1 && ares.frames < res.frames, "streaming early abort did not stop decode");
+    std::printf("  streaming_abort: chunks=%d frames=%d (< %d)\n", abort_chunks, ares.frames, res.frames);
+
+    // Verify >1024-token prompt fails closed cleanly
+    h3::qwen3_tts::GenerateRequest huge_req = req;
+    huge_req.text.clear();
+    for (int i = 0; i < 600; ++i) huge_req.text += "今天天气真好。";
+    bool rejected_huge = false;
+    try {
+      (void)engine.synthesize(huge_req);
+    } catch (const std::invalid_argument&) {
+      rejected_huge = true;
+    }
+    check::require(rejected_huge, "oversized prompt (>1024 tokens) was not rejected");
+
+    h3::qwen3_tts::GenerateRequest huge_inst = req;
+    huge_inst.instruct.clear();
+    for (int i = 0; i < 600; ++i) huge_inst.instruct += "用温柔的语气说";
+    bool rejected_inst = false;
+    try {
+      (void)engine.synthesize(huge_inst);
+    } catch (const std::invalid_argument&) {
+      rejected_inst = true;
+    }
+    check::require(rejected_inst, "oversized instruct (>1024 tokens) was not rejected");
+    std::printf("  prefill_bounds: >1024 text & instruct rejected cleanly\n");
   });
 }

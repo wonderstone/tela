@@ -153,6 +153,9 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
       !(cfg.size == ModelSize::b0_6 && cfg.type == ModelType::custom_voice)) {
     const std::string inst_str = "<|im_start|>user\n" + req.instruct + "<|im_end|>\n";
     const auto inst_ids = tokenizer_->encode(inst_str);
+    if (pre_pos + static_cast<int>(inst_ids.size()) + 16 > 1024) {
+      throw std::invalid_argument("qwen3_tts: instruct length exceeds 1024 prefill slots");
+    }
     talker_.project_text_tokens(weights_, inst_ids, prefill_dev_ + std::size_t(pre_pos) * H, stream_);
     pre_pos += static_cast<int>(inst_ids.size());
   }
@@ -233,6 +236,9 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
     all_text_ids.insert(all_text_ids.end(), body_ids.begin(), body_ids.end());
     const int n_txt = static_cast<int>(all_text_ids.size());
     const int text_lens = n_txt + 1;  // + tts_eos
+    if (text_lens > 1024) {
+      throw std::invalid_argument("qwen3_tts: ICL text length exceeds 1024 slots");
+    }
     if (n_txt > 0) {
       talker_.project_text_tokens(weights_, all_text_ids, tmp_proj_dev_, stream_);
     }
@@ -298,6 +304,9 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
       }
     }
   } else if (req.non_streaming_mode) {
+    if (pre_pos + static_cast<int>(body_ids.size()) + 2 > 1024) {
+      throw std::invalid_argument("qwen3_tts: prefill text length exceeds 1024 slots");
+    }
     if (!body_ids.empty()) {
       talker_.project_text_tokens(weights_, body_ids, prefill_dev_ + std::size_t(pre_pos) * H, stream_);
     }
@@ -318,6 +327,9 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
                                cudaMemcpyDeviceToDevice, stream_));
     out_trailing_len = 1;
   } else {
+    if (static_cast<int>(body_ids.size()) + 1 > 1024 || pre_pos + 1 > 1024) {
+      throw std::invalid_argument("qwen3_tts: streaming text length exceeds 1024 slots");
+    }
     if (!body_ids.empty()) {
       talker_.project_text_tokens(weights_, body_ids, tmp_proj_dev_, stream_);
       CUDA_CHECK(cudaMemcpyAsync(tmp_proj_dev_ + std::size_t(body_ids.size()) * H, tts_eos,
@@ -384,10 +396,15 @@ GenerateResult Qwen3TTS::synthesize(const GenerateRequest& req,
 
 GenerateResult Qwen3TTS::synthesize_streaming(
     const GenerateRequest& req,
-    const std::function<void(const float* samples, int count, bool is_final)>& on_chunk,
+    const std::function<bool(const float* samples, int count, bool is_final)>& on_chunk,
     int first_chunk_frames,
     int step_chunk_frames) {
   if (!loaded_) throw std::runtime_error("qwen3_tts: model not loaded");
+  const int max_win = std::max(16, opts_.vocoder_max_window);
+  if (first_chunk_frames < 1 || first_chunk_frames > max_win ||
+      step_chunk_frames < 1 || step_chunk_frames > max_win) {
+    throw std::invalid_argument("qwen3_tts: streaming chunk frames must be within [1, " + std::to_string(max_win) + "]");
+  }
   const auto t0 = std::chrono::steady_clock::now();
 
   int prefill_len = 0;
@@ -412,12 +429,13 @@ GenerateResult Qwen3TTS::synthesize_streaming(
   int next_trigger = std::max(2, first_chunk_frames);
   double voc_ms_total = 0.0;
 
-  auto flush_range = [&](int total_now, int holdback_frames, bool is_final) {
+  bool aborted = false;
+  auto flush_range = [&](int total_now, int holdback_frames, bool is_final) -> bool {
     const int emit_to = total_now - holdback_frames;
-    if (emit_to <= emitted_frames && !is_final) return;
+    if (emit_to <= emitted_frames && !is_final) return true;
     if (emit_to <= emitted_frames && is_final) {
-      if (on_chunk) on_chunk(nullptr, 0, true);
-      return;
+      if (on_chunk && !on_chunk(nullptr, 0, true)) aborted = true;
+      return !aborted;
     }
 
     const auto c0 = std::chrono::steady_clock::now();
@@ -435,28 +453,32 @@ GenerateResult Qwen3TTS::synthesize_streaming(
     take = std::min(take, std::max(0, static_cast<int>(win_wav.size()) - skip));
     if (take > 0) {
       full_wav.insert(full_wav.end(), win_wav.begin() + skip, win_wav.begin() + skip + take);
-      if (on_chunk) on_chunk(win_wav.data() + skip, take, is_final);
-    } else if (is_final && on_chunk) {
-      on_chunk(nullptr, 0, true);
+      if (on_chunk && !on_chunk(win_wav.data() + skip, take, is_final)) aborted = true;
+    } else if (is_final && on_chunk && !on_chunk(nullptr, 0, true)) {
+      aborted = true;
     }
     emitted_frames = emit_to;
+    return !aborted;
   };
 
   TalkerResult tr = talker_.generate(
       weights_, prefill_dev_, prefill_len, trailing_dev_, trailing_len, tts_pad, s, stream_,
-      [&](int frame_idx, const std::int32_t* frame_codes) {
+      [&](int frame_idx, const std::int32_t* frame_codes) -> bool {
         stream_codes.insert(stream_codes.end(), frame_codes, frame_codes + n_groups);
         const int total_now = frame_idx + 1;
         if (total_now >= next_trigger) {
-          flush_range(total_now, /*holdback_frames=*/1, /*is_final=*/false);
+          if (!flush_range(total_now, /*holdback_frames=*/1, /*is_final=*/false)) return false;
           next_trigger = total_now + std::max(4, step_chunk_frames);
         }
+        return !aborted;
       });
 
-  if (tr.frames > emitted_frames) {
-    flush_range(tr.frames, /*holdback_frames=*/0, /*is_final=*/true);
-  } else if (on_chunk) {
-    on_chunk(nullptr, 0, true);
+  if (!aborted) {
+    if (tr.frames > emitted_frames) {
+      flush_range(tr.frames, /*holdback_frames=*/0, /*is_final=*/true);
+    } else if (on_chunk) {
+      on_chunk(nullptr, 0, true);
+    }
   }
 
   GenerateResult out;

@@ -53,7 +53,7 @@ class TalkerRunner {
   TalkerResult generate(const Weights& weights, const __nv_bfloat16* prefill_embeds_dev, int prefill_len,
                         const __nv_bfloat16* trailing_hidden_dev, int trailing_len, const __nv_bfloat16* tts_pad_dev,
                         const SamplingOptions& opts, cudaStream_t stream,
-                        const std::function<void(int frame_idx, const std::int32_t* frame_codes)>& on_frame = nullptr,
+                        const std::function<bool(int frame_idx, const std::int32_t* frame_codes)>& on_frame = nullptr,
                         std::vector<float>* out_first_logits = nullptr,
                         std::vector<float>* out_first_cp_logits = nullptr);
 
