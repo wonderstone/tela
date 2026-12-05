@@ -4,6 +4,7 @@
 #include "engine/media.h"
 #include "h3/engine.h"
 #include "longcat_cli.h"
+#include "qwen3_tts_cli.h"
 #include "preview.h"
 #include "serve.h"
 
@@ -21,6 +22,14 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
+#endif
 
 namespace fs = std::filesystem;
 using namespace h3;
@@ -219,6 +228,20 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "longcat-allow-root") {
       cfg.longcat.enabled = true;
       cfg.longcat.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "qwen3-tts") {
+      cfg.qwen3tts.enabled = true;
+    } else if (key == "qwen3-tts-model") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.model_dir = cur.need(key, eq);
+    } else if (key == "qwen3-tts-allow-root") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "qwen3-tts-max-seq") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.max_seq = parse_flag_int<int>(key, cur.need(key, eq));
+    } else if (key == "qwen3-tts-tf32") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.vocoder_tf32 = true;
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   return cfg;
@@ -441,18 +464,42 @@ int run_quantize(const QuantizeCli& q) {
 
 int main(int argc, char** argv) {
   cli::install_cli_signal_handlers();
+#ifdef _WIN32
+  std::vector<std::string> utf8_args;
+  {
+    int wargc = 0;
+    if (wchar_t** wargv = ::CommandLineToArgvW(::GetCommandLineW(), &wargc)) {
+      utf8_args.reserve(static_cast<std::size_t>(wargc));
+      for (int k = 0; k < wargc; ++k) {
+        const int need = ::WideCharToMultiByte(CP_UTF8, 0, wargv[k], -1, nullptr, 0, nullptr, nullptr);
+        std::string s(need > 1 ? static_cast<std::size_t>(need - 1) : 0, '\0');
+        if (need > 1) ::WideCharToMultiByte(CP_UTF8, 0, wargv[k], -1, s.data(), need, nullptr, nullptr);
+        utf8_args.push_back(std::move(s));
+      }
+      ::LocalFree(wargv);
+    }
+  }
+  const int eff_argc = utf8_args.empty() ? argc : static_cast<int>(utf8_args.size());
+  auto arg_at = [&](int idx) -> std::string { return utf8_args.empty() ? std::string(argv[idx]) : utf8_args[idx]; };
+#else
+  const int eff_argc = argc;
+  auto arg_at = [&](int idx) -> std::string { return std::string(argv[idx]); };
+#endif
   try {
-    if (argc < 2) usage("the command is `render`, `serve`, `doctor`, or `quantize`");
-    const std::string cmd(argv[1]);
+    if (eff_argc < 2) usage("the command is `render`, `serve`, `doctor`, or `quantize`");
+    const std::string cmd = arg_at(1);
     if (cmd == "--version" || cmd == "-V" || cmd == "version") { std::printf("sfumato tela %s (abi v%u)\n", H3_VERSION, h3_abi_version()); return 0; }
     if (cmd == "--help" || cmd == "-h" || cmd == "help") { std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str()); return 0; }
-    const std::vector<std::string> rest(argv + 2, argv + argc);
+    std::vector<std::string> rest;
+    rest.reserve(static_cast<std::size_t>(eff_argc - 2));
+    for (int k = 2; k < eff_argc; ++k) rest.push_back(arg_at(k));
     if (cmd == "render") { const Cli cli = parse_render(rest); cli.request.empty() ? render_clips(cli) : render_request(cli); return 0; }
     if (cmd == "serve") return cli::run_serve(parse_serve(rest));
     if (cmd == "doctor") return cli::run_doctor(rest);
     if (cmd == "quantize") return run_quantize(parse_quantize(rest));
     if (cmd == "longcat") return cli::run_longcat(rest);
-    usage("the command is `render`, `serve`, `doctor`, `quantize`, or `longcat`");
+    if (cmd == "qwen3-tts") return cli::run_qwen3_tts(rest);
+    usage("the command is `render`, `serve`, `doctor`, `quantize`, `longcat`, or `qwen3-tts`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

@@ -4,6 +4,7 @@
 #include "engine/media.h"
 #include "longcat_serve.h"
 #include "qwen21_serve.h"
+#include "qwen3_tts_serve.h"
 #include "h3/engine.h"
 
 #include <nlohmann/json.hpp>
@@ -35,6 +36,7 @@ struct ServeConfig {
   std::vector<std::string> engine_options;
   Qwen21ServeConfig qwen21;
   LongCatServeConfig longcat;
+  Qwen3TtsServeConfig qwen3tts;
 };
 
 struct HttpRequest {
