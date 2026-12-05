@@ -7,6 +7,7 @@
 #include "plan/plan.h"
 
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,6 +22,23 @@ inline constexpr std::string_view minimax_image_vae_file = "minimax_h3_image_vae
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 enum class WindowBlend : std::uint8_t { auto_, average, pin };
+
+struct Stage2Options {
+  int steps = 0;
+  float denoise = 0.20f;
+  model::Sampler sampler = model::Sampler::euler;
+  Scheduler scheduler = Scheduler::beta;
+  int width = 0;
+  int height = 0;
+  double megapixels = 0.0;
+  std::optional<std::uint64_t> seed;
+  std::optional<float> shift_video;
+  std::optional<float> shift_audio;
+  std::optional<float> cfg_scale;
+  std::vector<float> knots;
+  bool has_explicit_knots = false;
+  ExtendSigmas extend_sigmas;
+};
 
 struct Options {
   std::filesystem::path checkpoint;
@@ -61,6 +79,7 @@ struct Options {
   gpu::Overrides overrides;
   plan::Settings attention;
   PackSettings pack;
+  Stage2Options stage2;
   CodecOpsdSettings codec_opsd;
 };
 

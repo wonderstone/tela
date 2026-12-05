@@ -58,9 +58,40 @@ struct Encoded {
 
 enum class AudioMode : std::uint8_t { forced, generate, none };
 
+enum class Scheduler : std::uint8_t { native_flow, beta, beta57 };
+
+inline constexpr std::pair<std::string_view, Scheduler> scheduler_names[] = {
+    {"native_flow", Scheduler::native_flow},
+    {"beta", Scheduler::beta},
+    {"beta57", Scheduler::beta57},
+};
+
+enum class ExtendSpacing : std::uint8_t { linear, cosine, sine };
+
+inline constexpr std::pair<std::string_view, ExtendSpacing> extend_spacing_names[] = {
+    {"linear", ExtendSpacing::linear},
+    {"cosine", ExtendSpacing::cosine},
+    {"sine", ExtendSpacing::sine},
+};
+
+struct ExtendSigmas {
+  int steps = 1;
+  float start_at_sigma = -1.f;
+  float end_at_sigma = 0.f;
+  ExtendSpacing spacing = ExtendSpacing::cosine;
+};
+
+struct LatentInit {
+  std::span<const float> clean_video;
+  std::span<const float> clean_audio;
+};
+
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
+  Scheduler scheduler = Scheduler::native_flow;
   std::vector<float> knots;
+  float denoise = 1.0f;
+  ExtendSigmas extend_sigmas;
   float shift_video = model::shift_video, shift_audio = model::shift_audio;
   double megapixels = 0.92;
   double guide_megapixels = 0.23;
@@ -89,6 +120,8 @@ struct Geometry {
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
 
 Geometry geometry(const h3_inputs& inputs, const PackSettings& settings);
+
+std::pair<int, int> fit_megapixels(int width, int height, double megapixels, int multiple = 32);
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 
@@ -141,8 +174,13 @@ class Codecs {
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound) const;
+  std::size_t stage2_encode_scratch_bytes(int frames, int height, int width, int audio_t) const;
   std::size_t guide_scratch_bytes(const Geometry& geometry) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
+  Guide encode_video_frames(std::span<const std::uint8_t> rgb, int frames, int height, int width, Arena& arena,
+                            cudaStream_t stream);
+  Sound encode_pcm_audio(std::span<const float> stereo_pcm, int sample_rate, int audio_t, Arena& arena,
+                         cudaStream_t stream);
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
                  AudioMode audio_mode = AudioMode::forced) const;
@@ -153,6 +191,14 @@ class Codecs {
 };
 
 model::Request pack(const Encoded& encoded, const h3_inputs& inputs, const PackSettings& settings);
+
+model::Request pack_with_geometry(const Encoded& encoded, const Geometry& geometry, const h3_inputs& inputs,
+                                  const PackSettings& settings, const LatentInit& init = {});
+
+std::vector<float> extend_intermediate_sigmas(std::span<const float> sigmas, const ExtendSigmas& spec);
+
+std::vector<float> build_sigmas(model::Sampler sampler, Scheduler scheduler, int steps, float shift_video,
+                                float denoise = 1.0f, const ExtendSigmas& extend = {});
 
 std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t = 0.f,
                                  float final_step_size_scale = 0.6f, float min_raw_t = 0.f);

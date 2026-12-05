@@ -38,6 +38,8 @@ struct Load {
   void* factors = nullptr;
   float* adaln_values = nullptr;
   void* adaln_factors = nullptr;
+  const struct AdalnBasis* adaln_basis = nullptr;
+  mutable bool warned_adaln_lora_skip = false;
 
   std::byte* block_stage = nullptr;
   std::size_t block_base_offset = 0;

@@ -63,6 +63,7 @@ struct ParseState {
   bool has_loras = false;
   bool has_ref_lora = false;
   bool has_knots = false;
+  bool has_stage2_knots = false;
 };
 
 void clear_default_ref_lora(Options& options, const ParseState& state) {
@@ -128,6 +129,132 @@ void apply_sampler(Options& options, std::string_view key, std::string_view valu
     }
   }
   fail(key, value, "must be one of lcm euler piflow");
+}
+
+float parse_denoise(std::string_view key, std::string_view value) {
+  const float d = number<float>(key, value, value);
+  if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
+  return d;
+}
+
+void parse_shift_pair(std::string_view key, std::string_view value, float& sv, float& sa, bool is_pinned,
+                      std::vector<float>& knots) {
+  const std::vector<std::string_view> parts = split(value, '/');
+  if (parts.size() != 2) fail(key, value, "wanted video/audio");
+  const float next_sv = positive(key, value, parts[0]), next_sa = positive(key, value, parts[1]);
+  if ((next_sv != sv || next_sa != sa) && !is_pinned) knots.clear();
+  sv = next_sv, sa = next_sa;
+}
+
+void parse_stage2_size(std::string_view key, std::string_view value, Stage2Options& s2) {
+  const std::string low = ascii_lower(trim(value));
+  if (low == "off" || low == "auto" || low == "default") {
+    s2.width = s2.height = 0;
+    s2.megapixels = 0.0;
+    return;
+  }
+  if (low.ends_with("mp")) {
+    s2.megapixels = positive<double>(key, value, low.substr(0, low.size() - 2));
+    s2.width = s2.height = 0;
+    return;
+  }
+  const std::size_t x = low.find('x');
+  if (x != std::string::npos && low.find('x', x + 1) == std::string::npos) {
+    const int w = number<int>(key, value, low.substr(0, x));
+    const int h = number<int>(key, value, low.substr(x + 1));
+    if (w <= 0 || h <= 0 || w % 32 != 0 || h % 32 != 0)
+      fail(key, value, "dimensions must be positive multiples of 32");
+    s2.width = w, s2.height = h, s2.megapixels = 0.0;
+    return;
+  }
+  fail(key, value, "must be <float>mp or <int>x<int>");
+}
+
+bool apply_extend_option(ExtendSigmas& ext, std::string_view subkey, std::string_view full_key,
+                         std::string_view value, bool is_pinned, std::vector<float>& knots) {
+  auto clear_auto = [&] {
+    if (!is_pinned) knots.clear();
+  };
+  if (subkey == "extend_steps" || subkey == "extend-steps") {
+    const int n = number<int>(full_key, value, value);
+    if (n < 1) fail(full_key, value, "must be 1 or more");
+    if (n != ext.steps) clear_auto();
+    ext.steps = n;
+  } else if (subkey == "extend_start" || subkey == "extend-start") {
+    const float v = number<float>(full_key, value, value);
+    if (v != -1.f && v < 0.f) fail(full_key, value, "must be -1 or >= 0");
+    if (v != ext.start_at_sigma) clear_auto();
+    ext.start_at_sigma = v;
+  } else if (subkey == "extend_end" || subkey == "extend-end") {
+    const float v = number<float>(full_key, value, value);
+    if (v < 0.f) fail(full_key, value, "must be >= 0");
+    if (v != ext.end_at_sigma) clear_auto();
+    ext.end_at_sigma = v;
+  } else if (subkey == "extend_spacing" || subkey == "extend-spacing") {
+    const ExtendSpacing sp = named(full_key, value, extend_spacing_names, ascii_lower(value));
+    if (sp != ext.spacing) clear_auto();
+    ext.spacing = sp;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool apply_stage2_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
+  Stage2Options& s2 = options.stage2;
+  std::string norm_k(key);
+  std::replace(norm_k.begin(), norm_k.end(), '-', '_');
+  if (!std::string_view(norm_k).starts_with("stage2_")) return false;
+  const std::string_view sub = std::string_view(norm_k).substr(7);
+
+  if (sub == "steps") {
+    const int n = number<int>(key, value, value);
+    if (n < 0) fail(key, value, "must be 0 or more");
+    s2.steps = n;
+    s2.knots.clear(), state.has_stage2_knots = false, s2.has_explicit_knots = (n > 0);
+  } else if (sub == "denoise") {
+    const float d = parse_denoise(key, value);
+    if (d != s2.denoise && !state.has_stage2_knots) s2.knots.clear();
+    s2.denoise = d;
+  } else if (sub == "sampler") {
+    const model::Sampler sp = named(key, value, model::sampler_names, ascii_lower(value));
+    if (sp != s2.sampler && !state.has_stage2_knots) s2.knots.clear();
+    s2.sampler = sp;
+  } else if (sub == "scheduler") {
+    const Scheduler sc = named(key, value, scheduler_names, ascii_lower(value));
+    if (sc != s2.scheduler && !state.has_stage2_knots) s2.knots.clear();
+    s2.scheduler = sc;
+  } else if (sub == "size") {
+    parse_stage2_size(key, value, s2);
+  } else if (sub == "width" || sub == "height") {
+    const int v = number<int>(key, value, value);
+    if (v != 0 && (v < 32 || v % 32 != 0)) fail(key, value, "must be 0 or a positive multiple of 32");
+    (sub == "width" ? s2.width : s2.height) = v;
+    if (v > 0) s2.megapixels = 0.0;
+  } else if (sub == "megapixels") {
+    s2.megapixels = positive<double>(key, value, value);
+    s2.width = s2.height = 0;
+  } else if (sub == "seed") {
+    const std::string low = ascii_lower(value);
+    if (low == "auto" || low == "-1" || low == "random") s2.seed.reset();
+    else s2.seed = number<std::uint64_t>(key, value, value);
+  } else if (sub == "shift") {
+    float sv = s2.shift_video.value_or(options.pack.shift_video);
+    float sa = s2.shift_audio.value_or(options.pack.shift_audio);
+    parse_shift_pair(key, value, sv, sa, state.has_stage2_knots, s2.knots);
+    s2.shift_video = sv, s2.shift_audio = sa;
+  } else if (sub == "cfg" || sub == "cfg_scale") {
+    const float cfg = number<float>(key, value, value);
+    if (cfg < 0.f) fail(key, value, "must be 0 or more");
+    s2.cfg_scale = cfg;
+  } else if (sub == "knots") {
+    s2.knots = parse_knots(key, value);
+    s2.steps = int(s2.knots.size()) - 1;
+    state.has_stage2_knots = true, s2.has_explicit_knots = true;
+  } else if (!apply_extend_option(s2.extend_sigmas, sub, key, value, state.has_stage2_knots, s2.knots)) {
+    return false;
+  }
+  return true;
 }
 
 void apply_pair(Options& options, std::string_view pair, ParseState& state);
@@ -342,7 +469,17 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
   else if (key == "dense" || key == "sparse") {
     (key == "dense" ? options.overrides.dense : options.overrides.sparse) = named(key, value, attn::path_names);
   } else if (key == "sampler") apply_sampler(options, key, value, state);
-  else if (key == "steps") {
+  else if (key == "scheduler") {
+    const Scheduler sc = named(key, value, scheduler_names, ascii_lower(value));
+    if (sc != options.pack.scheduler && !state.has_knots) options.pack.knots.clear();
+    options.pack.scheduler = sc;
+  } else if (key == "denoise") {
+    const float d = parse_denoise(key, value);
+    if (d != options.pack.denoise && !state.has_knots) options.pack.knots.clear();
+    options.pack.denoise = d;
+  } else if (apply_extend_option(options.pack.extend_sigmas, key, key, value, state.has_knots, options.pack.knots)) {
+  } else if (apply_stage2_option(options, key, value, state)) {
+  } else if (key == "steps") {
     options.steps = number<int>(key, value, value);
     if (options.steps < 1) fail(key, value, "must be 1 or more");
     options.pack.knots.clear(), state.has_knots = false, options.has_explicit_knots = true;
@@ -350,12 +487,8 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
     options.pack.knots = parse_knots(key, value);
     options.steps = 0, state.has_knots = true, options.has_explicit_knots = true;
   } else if (key == "shift") {
-    const std::vector<std::string_view> parts = split(value, '/');
-    if (parts.size() != 2) fail(key, value, "wanted video/audio");
-    const float sv = positive(key, value, parts[0]), sa = positive(key, value, parts[1]);
-    if ((sv != options.pack.shift_video || sa != options.pack.shift_audio) && !state.has_knots)
-      options.pack.knots.clear();
-    options.pack.shift_video = sv, options.pack.shift_audio = sa;
+    parse_shift_pair(key, value, options.pack.shift_video, options.pack.shift_audio, state.has_knots,
+                     options.pack.knots);
   } else if (key == "megapixels") { options.pack.megapixels = positive<double>(key, value, value); options.has_explicit_megapixels = true; }
   else if (key == "guide_megapixels" || key == "guide-megapixels") options.pack.guide_megapixels = positive<double>(key, value, value);
   else if (key == "sheet_megapixels" || key == "sheet-megapixels") options.pack.sheet_megapixels = positive<double>(key, value, value);

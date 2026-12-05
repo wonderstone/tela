@@ -131,20 +131,16 @@ Options resolved(Options options) {
   }
   for (lora::File& file : options.loras) file.path = resolve(file.path, options.models, "loras");
   if (!options.codec_opsd.lora.empty()) options.codec_opsd.lora = resolve(options.codec_opsd.lora, options.models, "loras");
+  if ((options.stage2.width == 0) != (options.stage2.height == 0))
+    throw std::runtime_error("stage2_width and stage2_height must both be set");
   if (options.pack.knots.empty()) {
-    if (options.pack.sampler == model::Sampler::piflow) {
-      options.pack.knots = piflow_sigmas(options.steps > 0 ? options.steps : 4, options.pack.shift_video);
-    } else if (options.steps > 0) {
-      options.pack.knots.reserve(std::size_t(options.steps) + 1);
-      const float s = options.pack.shift_video;
-      for (int i = 0; i < options.steps; ++i) {
-        const float t = 1.f - float(i) / float(options.steps);
-        options.pack.knots.push_back((s * t) / (1.f + (s - 1.f) * t));
-      }
-      options.pack.knots.push_back(0.f);
-    } else {
-      options.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
-    }
+    options.pack.knots = build_sigmas(options.pack.sampler, options.pack.scheduler, options.steps,
+                                      options.pack.shift_video, options.pack.denoise, options.pack.extend_sigmas);
+  }
+  if (options.stage2.steps > 0 && options.stage2.knots.empty()) {
+    const float s2_sv = options.stage2.shift_video.value_or(options.pack.shift_video);
+    options.stage2.knots = build_sigmas(options.stage2.sampler, options.stage2.scheduler, options.stage2.steps,
+                                        s2_sv, options.stage2.denoise, options.stage2.extend_sigmas);
   }
   return options;
 }
@@ -505,21 +501,6 @@ struct ProgressRelay {
   }
 };
 
-struct RenderState {
-  h3_inputs eff{};
-  PackSettings eff_pack;
-  plan::Settings eff_attn;
-  model::Request request;
-  Geometry geometry;
-  WindowPlan wplan;
-  WindowPackContext wpacked;
-  std::vector<model::ContextWindow> ctx_windows;
-  ProgressRelay relay;
-  std::string name = "render";
-  double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0;
-  std::size_t dit_peak_bytes = 0;
-};
-
 struct ConditioningResult {
   const Encoded* cached_encoded = nullptr;
   std::optional<Encoded> cfg_encoded;
@@ -529,6 +510,23 @@ struct ConditioningResult {
   bool is_pcrg = false;
 
   const Encoded& source() const { return cfg_encoded ? *cfg_encoded : *cached_encoded; }
+};
+
+struct RenderState {
+  h3_inputs eff{};
+  PackSettings eff_pack;
+  plan::Settings eff_attn;
+  model::Request request;
+  Geometry geometry;
+  WindowPlan wplan;
+  WindowPackContext wpacked;
+  std::vector<model::ContextWindow> ctx_windows;
+  ConditioningResult cond;
+  ProgressRelay relay;
+  std::string name = "render";
+  double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0;
+  std::size_t dit_peak_bytes = 0;
+  bool decode_audio = true;
 };
 
 ConditioningResult encode_conditioning(h3_engine& e, RenderState& s, Codecs& codecs, h3_outputs& out) {
@@ -681,8 +679,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
 
   ScopeGuard finish_codecs{[&] { e.active_gazes = nullptr; e.active_prompt_frames = 0; codecs.finish_encode(); }};
-  const ConditioningResult cond = encode_conditioning(e, s, codecs, out);
-  pack_dit_request(e, s, codecs, cond, eff_budget_bytes, out);
+  s.cond = encode_conditioning(e, s, codecs, out);
+  pack_dit_request(e, s, codecs, s.cond, eff_budget_bytes, out);
 }
 
 void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out) {
@@ -718,11 +716,12 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
   ScopeGuard detach_progress{[&] { e.model.progress = nullptr; }};
 
   if (!s.wplan.is_windowed()) {
+    const AudioMode dec_audio_mode = s.decode_audio ? s.eff_pack.audio_mode : AudioMode::none;
     const std::size_t stage_bytes =
         (in.request || !s.request.dwd_adapter.empty())
             ? 0
             : ensure_codecs(e).decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
-                                                    s.request.audio_t, s.eff_pack.audio_mode);
+                                                    s.request.audio_t, dec_audio_mode);
     model::prepare(e.model, s.request, s.eff_attn, stage_bytes, e.stream);
     CUDA_CHECK(cudaStreamSynchronize(e.stream));
     out.restore_ms = since_ms(mark);
@@ -746,10 +745,11 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
 
 void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   Codecs& codecs = ensure_codecs(e);
+  const AudioMode dec_audio_mode = s.decode_audio ? s.eff_pack.audio_mode : AudioMode::none;
   const std::size_t decode_scratch =
       e.result.dwd_frames.empty()
-          ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t, s.eff_pack.audio_mode)
-          : ((s.eff_pack.audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
+          ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t, dec_audio_mode)
+          : ((dec_audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
   if (decode_scratch > e.model.arena.capacity())
     ensure_vram(e, decode_scratch, std::size_t(256) << 20, "decode_vram");
   if (s.relay.fn) {
@@ -759,7 +759,7 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   const auto mark = Clock::now();
   {
     perf::Range nvtx_vae("vae_decode");
-    e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, s.eff_pack.audio_mode);
+    e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, dec_audio_mode);
   }
   out.decode_ms = since_ms(mark);
   if (s.relay.fn) {
@@ -860,6 +860,137 @@ void set(h3_engine& e, const char* const* pairs, int count) {
   }
 }
 
+void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& out) {
+  if (in.request) throw std::runtime_error("stage2: cannot be combined with --request replay");
+  if (s1.geometry.frames <= 1 || e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)
+    throw std::runtime_error("stage2: requires Ref2VA/video render with frames >= 5");
+  if (e.decoded.frames.empty() || e.decoded.frame_count != s1.geometry.frames)
+    throw std::runtime_error("stage2: unexpected Stage-1 decoded frame count");
+
+  const Stage2Options& st2 = e.options.stage2;
+  const int frame_count = e.decoded.frame_count;
+  const int s1_steps = int(e.result.step_ms.size());
+  const double s1_refiner_ms = e.result.refiner_ms;
+  const double s1_dit_ms = s1_refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
+  std::vector<double> s1_step_ms = std::move(e.result.step_ms);
+  e.result = {};
+
+  std::vector<float> s1_audio = std::move(e.decoded.audio);
+  const int s1_audio_rate = e.decoded.audio_rate;
+
+  int w2 = st2.width, h2 = st2.height;
+  if (w2 == 0 || h2 == 0) {
+    const double mp2 = st2.megapixels > 0.0 ? st2.megapixels : 2.0;
+    std::tie(w2, h2) = fit_megapixels(s1.geometry.width, s1.geometry.height, mp2, 32);
+  }
+
+  const auto up_t0 = Clock::now();
+  std::vector<std::uint8_t> upscaled_rgb =
+      vae::resize_frames_lanczos(e.decoded.frames.data(), frame_count, e.decoded.width, e.decoded.height, w2, h2);
+  const double upscale_ms = since_ms(up_t0);
+  e.decoded.frames = {};
+
+  Codecs& codecs = ensure_codecs(e);
+  const AudioMode s2_audio_mode = (s1.geometry.audio_t <= 0) ? AudioMode::none : s1.eff_pack.audio_mode;
+  const bool need_audio_enc = (s2_audio_mode == AudioMode::generate && s1.geometry.audio_t > 0 && !s1_audio.empty());
+
+  const auto enc2_t0 = Clock::now();
+  ensure_vram(e, codecs.stage2_encode_scratch_bytes(frame_count, h2, w2, need_audio_enc ? s1.geometry.audio_t : 0),
+              std::size_t(512) << 20, "stage2_encode_vram");
+  const Guide vid2 = codecs.encode_video_frames(upscaled_rgb, frame_count, h2, w2, e.model.arena, e.stream);
+  upscaled_rgb = {};
+  Sound snd2;
+  if (need_audio_enc) snd2 = codecs.encode_pcm_audio(s1_audio, s1_audio_rate, s1.geometry.audio_t, e.model.arena, e.stream);
+  const double s2_encode_ms = since_ms(enc2_t0);
+
+  RenderState s2;
+  s2.eff = s1.eff;
+  s2.eff.width = w2, s2.eff.height = h2;
+  s2.eff.seed = st2.seed.value_or(s1.eff.seed ^ 0x9E3779B97F4A7C15ULL);
+  if (st2.cfg_scale) s2.eff.cfg_scale = *st2.cfg_scale;
+
+  s2.eff_pack = s1.eff_pack;
+  s2.eff_pack.sampler = st2.sampler;
+  s2.eff_pack.scheduler = st2.scheduler;
+  s2.eff_pack.denoise = st2.denoise;
+  s2.eff_pack.extend_sigmas = st2.extend_sigmas;
+  if (st2.shift_video) s2.eff_pack.shift_video = *st2.shift_video;
+  if (st2.shift_audio) s2.eff_pack.shift_audio = *st2.shift_audio;
+  s2.eff_pack.knots = st2.knots;
+  s2.eff_attn = s1.eff_attn;
+  s2.geometry = s1.geometry;
+  s2.geometry.width = w2, s2.geometry.height = h2;
+  s2.decode_audio = s1_audio.empty();
+  s2.relay = s1.relay;
+
+  const Encoded* s2_cond_ptr = &s1.cond.source();
+  std::optional<Encoded> s2_cfg_owner;
+  if (s2.eff.cfg_scale > 1.0f && s2_cond_ptr->prompt_neg.states.empty()) {
+    h3_inputs neg_in = s2.eff;
+    neg_in.prompt = s2.eff.prompt_neg ? s2.eff.prompt_neg : "";
+    ensure_vram(e, codecs.encode_scratch_bytes(s1.geometry, true, false, false, false), std::size_t(512) << 20);
+    s2_cfg_owner = *s2_cond_ptr;
+    s2_cfg_owner->prompt_neg = codecs.encode_prompt(
+        neg_in, s1.geometry, e.model.arena, e.stream, e.options.is_cache,
+        (s1.cond.gazes && e.options.codec_opsd.is_vlm_drop) ? &*s1.cond.gazes : nullptr, false, picture_label_of(e));
+    s2_cond_ptr = &*s2_cfg_owner;
+  }
+
+  const std::size_t eff_budget_bytes = effective_budget_bytes(e);
+  const WindowPlan s2_wplan =
+      plan_windows(s2.geometry.video_t, s2.geometry.audio_t, s1.cond.has_guide ? s2.geometry.reference_t : 0,
+                   e.options.window_frames, e.options.window_overlap, eff_budget_bytes, h2 / 16, w2 / 16);
+  if (s2_wplan.is_windowed())
+    throw std::runtime_error("stage2: windowed MultiDiffusion is not supported for Stage-2 refinement; raise --vram-budget");
+
+  const auto pk2_t0 = Clock::now();
+  s2.request = pack_with_geometry(*s2_cond_ptr, s2.geometry, s2.eff, s2.eff_pack,
+                                  {.clean_video = vid2.latent, .clean_audio = snd2.target});
+  s2.request.dwd_adapter = e.options.dwd_adapter;
+  h3_outputs s2_out{};
+  s2_out.pack_ms = since_ms(pk2_t0);
+
+  if (s2.relay.fn) {
+    s2.relay.base.frames = s2.geometry.frames, s2.relay.base.width = w2, s2.relay.base.height = h2;
+    s2.relay.base.video_t = s2.geometry.video_t, s2.relay.base.video_h = h2 / 16, s2.relay.base.video_w = w2 / 16;
+  }
+
+  run_dit(e, s2, in, s2_out);
+  decode_outputs(e, s2, s2_out);
+
+  if (!s1_audio.empty()) {
+    e.decoded.audio = std::move(s1_audio);
+    e.decoded.audio_rate = s1_audio_rate;
+    out.audio = e.decoded.audio.data();
+    out.audio_samples = int(e.decoded.audio.size() / 2);
+    out.audio_rate = e.decoded.audio_rate;
+  }
+
+  const int s2_steps = int(e.result.step_ms.size());
+  const double s2_dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
+
+  log("stage1", std::format("{}x{} steps={} encode_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f} dit_ms={:.1f}",
+                            s1.geometry.width, s1.geometry.height, s1_steps, out.encode_ms, out.sample_ms,
+                            out.decode_ms, s1_dit_ms));
+  log("stage2", std::format("{}x{} steps={} denoise={:.2f} upscale_ms={:.1f} encode_ms={:.1f} pack_ms={:.1f} "
+                            "restore_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f} dit_ms={:.1f}",
+                            w2, h2, s2_steps, s2.eff_pack.denoise, upscale_ms, s2_encode_ms, s2_out.pack_ms,
+                            s2_out.restore_ms, s2_out.sample_ms, s2_out.decode_ms, s2_dit_ms));
+
+  s1_step_ms.insert(s1_step_ms.end(), e.result.step_ms.begin(), e.result.step_ms.end());
+  e.result.step_ms = std::move(s1_step_ms);
+  e.result.refiner_ms += s1_refiner_ms;
+  s1.request.video_t = s2.request.video_t, s1.request.video_h = s2.request.video_h, s1.request.video_w = s2.request.video_w;
+  s1.dit_peak_bytes = std::max(s1.dit_peak_bytes, s2.dit_peak_bytes);
+  out.encode_ms += upscale_ms + s2_encode_ms;
+  out.pack_ms += s2_out.pack_ms;
+  out.restore_ms += s2_out.restore_ms;
+  out.sample_ms += s2_out.sample_ms;
+  out.decode_ms += s2_out.decode_ms;
+  out.frames = s2_out.frames;
+  out.frame_count = s2_out.frame_count, out.width = s2_out.width, out.height = s2_out.height;
+}
+
 void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (!e.is_ready) throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
   check_inputs(in);
@@ -889,6 +1020,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   encode_and_pack(e, s, out);
   run_dit(e, s, in, out);
   if (!in.request) decode_outputs(e, s, out);
+  if (e.options.stage2.steps > 0) run_stage2(e, s, in, out);
 
   out.peak_bytes = std::max(s.dit_peak_bytes, e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity());
   if (e.model.profile.residency == gpu::Residency::park) park_heaps(e);

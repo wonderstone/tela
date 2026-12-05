@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <span>
 #include <stdexcept>
@@ -331,7 +332,7 @@ std::vector<std::vector<float>> build_sheet_rows(std::span<const Sheet> sheets, 
 }
 
 void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, AudioMode eff_audio,
-                        const h3_inputs& inputs, const PackSettings& settings, bool allow_cfg) {
+                        const h3_inputs& inputs, const PackSettings& settings, const LatentInit& init, bool allow_cfg) {
   const std::uint64_t seed = inputs.seed;
   r.text = e.prompt.states;
   r.visual_aug = settings.visual_aug, r.audio_aug = settings.audio_aug;
@@ -342,10 +343,24 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.audio_scale = settings.shift_video / settings.shift_audio;
 
   r.noise_video = normal(video_floats, seed, noise_video_stream);
-  r.clean_video.assign(video_floats, 0.f);
+  if (!init.clean_video.empty()) {
+    if (init.clean_video.size() != video_floats)
+      fail("pack: init clean_video has " + std::to_string(init.clean_video.size()) + " floats, expected " +
+           std::to_string(video_floats));
+    r.clean_video.assign(init.clean_video.begin(), init.clean_video.end());
+  } else {
+    r.clean_video.assign(video_floats, 0.f);
+  }
   if (audio_floats > 0) {
     r.noise_audio = normal(audio_floats, seed, noise_audio_stream);
-    if (eff_audio == AudioMode::forced) {
+    if (!init.clean_audio.empty() && eff_audio != AudioMode::forced) {
+      if (init.clean_audio.size() != audio_floats)
+        fail("pack: init clean_audio has " + std::to_string(init.clean_audio.size()) + " floats, expected " +
+             std::to_string(audio_floats));
+      r.clean_audio.assign(init.clean_audio.begin(), init.clean_audio.end());
+      for (float& value : r.clean_audio) value *= r.audio_scale;
+      r.mask_audio.clear();
+    } else if (eff_audio == AudioMode::forced) {
       r.clean_audio = e.sound.target;
       for (float& value : r.clean_audio) value *= r.audio_scale;
       r.mask_audio.assign(audio_floats, 0.f);
@@ -371,7 +386,11 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
 }
 
 model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSettings& settings) {
-  const Geometry g = geometry(inputs, settings);
+  return pack_with_geometry(e, geometry(inputs, settings), inputs, settings);
+}
+
+model::Request pack_with_geometry(const Encoded& e, const Geometry& g, const h3_inputs& inputs,
+                                  const PackSettings& settings, const LatentInit& init) {
   check_pieces(e, g, settings.audio_mode);
   check_knots(settings.knots, "pack");
 
@@ -418,7 +437,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
     r.cond_audio = audio_rows(e.sound.reference, e.sound.reference_t);
     augment(r.cond_audio, settings.audio_aug, seed, cond_audio_stream);
   }
-  init_request_noise(r, e, g, eff_audio, inputs, settings,  true);
+  init_request_noise(r, e, g, eff_audio, inputs, settings, init, true);
   return r;
 }
 
@@ -689,7 +708,7 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
     ctx.windows.push_back(std::move(pw));
   }
 
-  init_request_noise(ctx.base_request, e, g, eff_audio, inputs, settings, !plan.is_windowed());
+  init_request_noise(ctx.base_request, e, g, eff_audio, inputs, settings, LatentInit{}, !plan.is_windowed());
   return ctx;
 }
 
@@ -724,6 +743,147 @@ layout::Layout pack_uncond_layout(const layout::Layout& cond_layout, const Promp
     row_cursor += n;
   }
   return layout::regroup(segments, positions, prompt_neg.tags);
+}
+
+std::vector<float> extend_intermediate_sigmas(std::span<const float> sigmas, const ExtendSigmas& spec) {
+  if (spec.steps < 1) fail("extend_intermediate_sigmas: steps must be at least 1");
+  if (spec.steps == 1 || sigmas.size() < 2) return {sigmas.begin(), sigmas.end()};
+  const double start_limit = spec.start_at_sigma < 0.f ? std::numeric_limits<double>::infinity()
+                                                       : double(spec.start_at_sigma);
+  const double end_limit = double(spec.end_at_sigma);
+  std::vector<double> spacing;
+  spacing.reserve(std::size_t(spec.steps - 1));
+  for (int k = 1; k < spec.steps; ++k) {
+    const double x = double(k) / double(spec.steps);
+    double w = x;
+    if (spec.spacing == ExtendSpacing::cosine) w = std::sin(x * std::numbers::pi / 2.0);
+    else if (spec.spacing == ExtendSpacing::sine) w = 1.0 - std::cos(x * std::numbers::pi / 2.0);
+    spacing.push_back(w);
+  }
+  std::vector<float> out;
+  out.reserve(sigmas.size() * std::size_t(spec.steps));
+  for (std::size_t i = 0; i + 1 < sigmas.size(); ++i) {
+    const float cur = sigmas[i], nxt = sigmas[i + 1];
+    out.push_back(cur);
+    if (double(cur) >= end_limit && double(cur) <= start_limit) {
+      for (double w : spacing) out.push_back(static_cast<float>(w * (double(nxt) - double(cur)) + double(cur)));
+    }
+  }
+  out.push_back(sigmas.back());
+  return out;
+}
+
+namespace {
+
+double betacf(double a, double b, double x) {
+  constexpr int max_iter = 200;
+  constexpr double eps = 3e-14, fpmin = 1e-30;
+  const double qab = a + b, qap = a + 1.0, qam = a - 1.0;
+  double c = 1.0, d = 1.0 - qab * x / qap;
+  if (std::abs(d) < fpmin) d = fpmin;
+  d = 1.0 / d;
+  double h = d;
+  for (int m = 1; m <= max_iter; ++m) {
+    const double m2 = 2.0 * m;
+    double aa = m * (b - m) * x / ((qam + m2) * (a + m2));
+    d = 1.0 + aa * d;
+    if (std::abs(d) < fpmin) d = fpmin;
+    c = 1.0 + aa / c;
+    if (std::abs(c) < fpmin) c = fpmin;
+    d = 1.0 / d;
+    h *= d * c;
+    aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
+    d = 1.0 + aa * d;
+    if (std::abs(d) < fpmin) d = fpmin;
+    c = 1.0 + aa / c;
+    if (std::abs(c) < fpmin) c = fpmin;
+    d = 1.0 / d;
+    const double del = d * c;
+    h *= del;
+    if (std::abs(del - 1.0) <= eps) break;
+  }
+  return h;
+}
+
+double betainc(double a, double b, double x) {
+  if (x <= 0.0) return 0.0;
+  if (x >= 1.0) return 1.0;
+  const double bt = std::exp(std::lgamma(a + b) - std::lgamma(a) - std::lgamma(b) +
+                             a * std::log(x) + b * std::log(1.0 - x));
+  if (x < (a + 1.0) / (a + b + 2.0)) return bt * betacf(a, b, x) / a;
+  return 1.0 - bt * betacf(b, a, 1.0 - x) / b;
+}
+
+double beta_ppf(double p, double a, double b) {
+  if (p <= 0.0) return 0.0;
+  if (p >= 1.0) return 1.0;
+  double lo = 0.0, hi = 1.0;
+  for (int it = 0; it < 64; ++it) {
+    const double mid = 0.5 * (lo + hi);
+    if (betainc(a, b, mid) < p) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
+}
+
+std::vector<float> beta_sigmas(int steps, float shift_video, double alpha, double beta) {
+  constexpr int total_timesteps = 999;  // len(ModelSamplingAV.sigmas) - 1 == 1000 - 1
+  const auto sigma_at = [&](int idx) -> float {
+    const double t = double(idx + 1) / 1000.0;
+    const double s = double(shift_video);
+    return static_cast<float>((s * t) / (1.0 + (s - 1.0) * t));
+  };
+  std::vector<float> sigs;
+  sigs.reserve(std::size_t(steps) + 1);
+  int last_t = -1;
+  for (int i = 0; i < steps; ++i) {
+    const double u = 1.0 - double(i) / double(steps);
+    const int t = std::clamp(static_cast<int>(std::nearbyint(beta_ppf(u, alpha, beta) * total_timesteps)), 0,
+                             total_timesteps);
+    if (t != last_t) sigs.push_back(sigma_at(t));
+    last_t = t;
+  }
+  sigs.push_back(0.f);
+  return sigs;
+}
+
+}  // namespace
+
+std::vector<float> build_sigmas(model::Sampler sampler, Scheduler scheduler, int steps, float shift_video,
+                                float denoise, const ExtendSigmas& extend) {
+  if (!std::isfinite(denoise) || denoise <= 0.f || denoise > 1.f)
+    fail("build_sigmas: denoise must be in (0, 1]");
+  if (!(shift_video > 0.f)) fail("build_sigmas: shift_video must be positive");
+  std::vector<float> sigmas;
+  if (scheduler == Scheduler::native_flow && sampler == model::Sampler::piflow) {
+    if (denoise < 1.f) fail("build_sigmas: piflow sampler does not support partial --denoise");
+    sigmas = piflow_sigmas(steps > 0 ? steps : 4, shift_video);
+  } else if (steps <= 0 && scheduler == Scheduler::native_flow && denoise >= 1.f) {
+    sigmas = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+  } else {
+    const int want_steps = steps > 0 ? steps : 6;
+    const int total_steps =
+        denoise < 1.f ? std::max(want_steps, static_cast<int>(std::floor(double(want_steps) / double(denoise) + 1e-6)))
+                      : want_steps;
+    if (scheduler == Scheduler::native_flow) {
+      sigmas.reserve(std::size_t(total_steps) + 1);
+      const float s = shift_video;
+      for (int i = 0; i < total_steps; ++i) {
+        const float t = 1.f - float(i) / float(total_steps);
+        sigmas.push_back((s * t) / (1.f + (s - 1.f) * t));
+      }
+      sigmas.push_back(0.f);
+    } else if (scheduler == Scheduler::beta) {
+      sigmas = beta_sigmas(total_steps, shift_video, 0.6, 0.6);
+    } else {
+      sigmas = beta_sigmas(total_steps, shift_video, 0.5, 0.7);
+    }
+    if (denoise < 1.f && sigmas.size() > std::size_t(want_steps) + 1) {
+      const std::size_t drop = sigmas.size() - (std::size_t(want_steps) + 1);
+      sigmas.erase(sigmas.begin(), sigmas.begin() + std::ptrdiff_t(drop));
+    }
+  }
+  return extend_intermediate_sigmas(sigmas, extend);
 }
 
 std::vector<float> piflow_sigmas(int steps, float shift_video, float max_raw_t,
