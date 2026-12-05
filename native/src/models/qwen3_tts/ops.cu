@@ -895,6 +895,333 @@ __global__ void clamp_f32_kernel(float* __restrict__ x, float lo, float hi, std:
   if (i < n) x[i] = fminf(hi, fmaxf(lo, x[i]));
 }
 
+__global__ void conv1d_pad_im2col_f32_kernel(const float* __restrict__ x_ct, int in_c, int t_in,
+                                             int t_out_start, int t_out_count,
+                                             int kernel_size, int stride, int dilation, int left_pad,
+                                             int mode, float* __restrict__ col_out) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = std::size_t(in_c) * kernel_size * t_out_count;
+  if (idx >= total) return;
+  const int to_rel = static_cast<int>(idx % t_out_count);
+  const int ck = static_cast<int>(idx / t_out_count);
+  const int c = ck / kernel_size;
+  const int k = ck % kernel_size;
+  const int to = t_out_start + to_rel;
+  const int src_t = to * stride + k * dilation - left_pad;
+  float v = 0.0f;
+  const float* row = x_ct + std::size_t(c) * t_in;
+  if (src_t >= 0 && src_t < t_in) {
+    v = row[src_t];
+  } else if (mode == 2 && t_in > 0) {
+    const int cl = (src_t < 0) ? 0 : (t_in - 1);
+    v = row[cl];
+  } else if (mode == 1 && t_in > 0) {
+    int s = src_t;
+    if (t_in == 1) {
+      s = 0;
+    } else {
+      while (s < 0 || s >= t_in) {
+        if (s < 0) s = -s;
+        if (s >= t_in) s = 2 * (t_in - 1) - s;
+      }
+    }
+    v = row[s];
+  }
+  col_out[idx] = v;
+}
+
+__global__ void relu_inplace_f32_kernel(float* __restrict__ x, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n && x[i] < 0.0f) x[i] = 0.0f;
+}
+
+__global__ void elu_inplace_f32_kernel(float* __restrict__ x, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const float v = x[i];
+    if (v < 0.0f) x[i] = expm1f(v);
+  }
+}
+
+__global__ void tanh_inplace_f32_kernel(float* __restrict__ x, std::size_t n) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = tanhf(x[i]);
+}
+
+__global__ void __launch_bounds__(256)
+    reduce_mean_ct_f32_kernel(const float* __restrict__ x_ct, int t_len, float* __restrict__ out_c) {
+  __shared__ float smem[8];
+  const int c = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* row = x_ct + std::size_t(c) * t_len;
+  float s = 0.0f;
+  for (int t = tid; t < t_len; t += blockDim.x) s += row[t];
+  for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+  if ((tid & 31) == 0) smem[tid >> 5] = s;
+  __syncthreads();
+  if (tid < 32) {
+    float v = (tid < 8) ? smem[tid] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if (tid == 0) out_c[c] = v / float(t_len);
+  }
+}
+
+__global__ void sigmoid_scale_ct_f32_kernel(float* __restrict__ x_ct, const float* __restrict__ gate_c,
+                                            int channels, int t_len) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = std::size_t(channels) * t_len;
+  if (idx >= total) return;
+  const int c = static_cast<int>(idx / t_len);
+  const float sig = 1.0f / (1.0f + expf(-gate_c[c]));
+  x_ct[idx] *= sig;
+}
+
+__global__ void __launch_bounds__(256)
+    asp_cat_stats_f32_kernel(const float* __restrict__ x_ct, int channels, int t_len, float* __restrict__ out_3ct) {
+  __shared__ float smem[16];
+  const int c = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* src = x_ct + std::size_t(c) * t_len;
+
+  float s1 = 0.0f;
+  float s2 = 0.0f;
+  for (int t = tid; t < t_len; t += blockDim.x) {
+    const float v = src[t];
+    s1 += v;
+    s2 = fmaf(v, v, s2);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+    s2 += __shfl_xor_sync(0xffffffffu, s2, off);
+  }
+  if ((tid & 31) == 0) {
+    smem[tid >> 5] = s1;
+    smem[8 + (tid >> 5)] = s2;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float a = (tid < 8) ? smem[tid] : 0.0f;
+    float b = (tid < 8) ? smem[8 + tid] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) {
+      a += __shfl_xor_sync(0xffffffffu, a, off);
+      b += __shfl_xor_sync(0xffffffffu, b, off);
+    }
+    if (tid == 0) {
+      const float mean = a / float(t_len);
+      const float var = fmaxf(b / float(t_len) - mean * mean, 1e-12f);
+      smem[0] = mean;
+      smem[1] = sqrtf(var);
+    }
+  }
+  __syncthreads();
+
+  const float mean = smem[0];
+  const float sd = smem[1];
+  float* d0 = out_3ct + std::size_t(c) * t_len;
+  float* d1 = out_3ct + std::size_t(channels + c) * t_len;
+  float* d2 = out_3ct + std::size_t(2 * channels + c) * t_len;
+  for (int t = tid; t < t_len; t += blockDim.x) {
+    d0[t] = src[t];
+    d1[t] = mean;
+    d2[t] = sd;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    asp_weighted_pool_f32_kernel(const float* __restrict__ att_ct, const float* __restrict__ x_ct,
+                                 int channels, int t_len, float* __restrict__ out_2c) {
+  __shared__ float smem[16];
+  const int c = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* a_row = att_ct + std::size_t(c) * t_len;
+  const float* x_row = x_ct + std::size_t(c) * t_len;
+
+  float local_max = -1e35f;
+  for (int t = tid; t < t_len; t += blockDim.x) local_max = fmaxf(local_max, a_row[t]);
+  for (int off = 16; off > 0; off >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  if ((tid & 31) == 0) smem[tid >> 5] = local_max;
+  __syncthreads();
+  if (tid < 32) {
+    float v = (tid < 8) ? smem[tid] : -1e35f;
+    for (int off = 4; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    if (tid == 0) smem[0] = v;
+  }
+  __syncthreads();
+  const float m_val = smem[0];
+
+  float w_sum = 0.0f;
+  float wx_sum = 0.0f;
+  float wx2_sum = 0.0f;
+  for (int t = tid; t < t_len; t += blockDim.x) {
+    const float w = expf(a_row[t] - m_val);
+    const float xv = x_row[t];
+    w_sum += w;
+    wx_sum = fmaf(w, xv, wx_sum);
+    wx2_sum = fmaf(w * xv, xv, wx2_sum);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    w_sum += __shfl_xor_sync(0xffffffffu, w_sum, off);
+    wx_sum += __shfl_xor_sync(0xffffffffu, wx_sum, off);
+    wx2_sum += __shfl_xor_sync(0xffffffffu, wx2_sum, off);
+  }
+  if ((tid & 31) == 0) {
+    smem[tid >> 5] = w_sum;
+    smem[8 + (tid >> 5)] = wx_sum;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float sw = (tid < 8) ? smem[tid] : 0.0f;
+    float swx = (tid < 8) ? smem[8 + tid] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) {
+      sw += __shfl_xor_sync(0xffffffffu, sw, off);
+      swx += __shfl_xor_sync(0xffffffffu, swx, off);
+    }
+    if (tid == 0) {
+      smem[0] = sw;
+      smem[1] = swx / fmaxf(sw, 1e-12f);
+    }
+  }
+  __syncthreads();
+  const float total_w = smem[0];
+  const float mean = smem[1];
+
+  float var_num = 0.0f;
+  for (int t = tid; t < t_len; t += blockDim.x) {
+    const float w = expf(a_row[t] - m_val) / total_w;
+    const float d = x_row[t] - mean;
+    var_num = fmaf(w, d * d, var_num);
+  }
+  for (int off = 16; off > 0; off >>= 1) var_num += __shfl_xor_sync(0xffffffffu, var_num, off);
+  if ((tid & 31) == 0) smem[tid >> 5] = var_num;
+  __syncthreads();
+  if (tid < 32) {
+    float sv = (tid < 8) ? smem[tid] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, off);
+    if (tid == 0) {
+      out_2c[c] = mean;
+      out_2c[channels + c] = sqrtf(fmaxf(sv, 1e-12f));
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    f32_layer_norm_kernel(const float* __restrict__ x, const float* __restrict__ weight,
+                          const float* __restrict__ bias, float* __restrict__ out, int dim, float eps) {
+  __shared__ float smem[16];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* src = x + std::size_t(row) * dim;
+  float* dst = out + std::size_t(row) * dim;
+  float s1 = 0.0f;
+  float s2 = 0.0f;
+  for (int c = tid; c < dim; c += blockDim.x) {
+    const float v = src[c];
+    s1 += v;
+    s2 = fmaf(v, v, s2);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    s1 += __shfl_xor_sync(0xffffffffu, s1, off);
+    s2 += __shfl_xor_sync(0xffffffffu, s2, off);
+  }
+  if ((tid & 31) == 0) {
+    smem[tid >> 5] = s1;
+    smem[8 + (tid >> 5)] = s2;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float a = (tid < 8) ? smem[tid] : 0.0f;
+    float b = (tid < 8) ? smem[8 + tid] : 0.0f;
+    for (int off = 4; off > 0; off >>= 1) {
+      a += __shfl_xor_sync(0xffffffffu, a, off);
+      b += __shfl_xor_sync(0xffffffffu, b, off);
+    }
+    if (tid == 0) {
+      const float mean = a / float(dim);
+      const float var = fmaxf(0.0f, b / float(dim) - mean * mean);
+      smem[0] = mean;
+      smem[1] = rsqrtf(var + eps);
+    }
+  }
+  __syncthreads();
+  const float mean = smem[0];
+  const float inv = smem[1];
+  for (int c = tid; c < dim; c += blockDim.x) {
+    const float b_val = bias ? bias[c] : 0.0f;
+    dst[c] = (src[c] - mean) * inv * weight[c] + b_val;
+  }
+}
+
+__global__ void __launch_bounds__(256)
+    rvq_argmin_sub_f32_kernel(const float* __restrict__ neg2_dots_tk, const float* __restrict__ cb_norm2_k,
+                              const float* __restrict__ cb_kc, float* __restrict__ resid_tc,
+                              int cb_size, int dim, std::int32_t* __restrict__ out_codes_tg,
+                              int num_groups, int group_idx) {
+  __shared__ float s_min[8];
+  __shared__ int s_idx[8];
+  __shared__ int s_best;
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float* dots = neg2_dots_tk + std::size_t(t) * cb_size;
+
+  float best_v = 1e38f;
+  int best_i = 0;
+  for (int k = tid; k < cb_size; k += blockDim.x) {
+    const float d2 = cb_norm2_k[k] + dots[k];
+    if (d2 < best_v) {
+      best_v = d2;
+      best_i = k;
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+    const int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+    if (ov < best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  if ((tid & 31) == 0) {
+    s_min[tid >> 5] = best_v;
+    s_idx[tid >> 5] = best_i;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float bv = 1e38f;
+    int bi = 0;
+    for (int w = 0; w < 8; ++w) {
+      if (s_min[w] < bv || (s_min[w] == bv && s_idx[w] < bi)) {
+        bv = s_min[w];
+        bi = s_idx[w];
+      }
+    }
+    s_best = bi;
+    out_codes_tg[std::size_t(t) * num_groups + group_idx] = bi;
+  }
+  __syncthreads();
+  const int code = s_best;
+  const float* cb_vec = cb_kc + std::size_t(code) * dim;
+  float* r_row = resid_tc + std::size_t(t) * dim;
+  for (int d = tid; d < dim; d += blockDim.x) {
+    r_row[d] -= cb_vec[d];
+  }
+}
+
+__global__ void lookup_codec_rows_sum_kernel(const __nv_bfloat16* __restrict__ talker_codec_emb,
+                                             const __nv_bfloat16* const* __restrict__ cp_codec_embs,
+                                             const std::int32_t* __restrict__ d_codes_tg,
+                                             int num_code_groups, int hidden_dim,
+                                             __nv_bfloat16* __restrict__ out_embeds) {
+  const int r = blockIdx.x;
+  const int base = blockIdx.y * blockDim.x + threadIdx.x;
+  if (base >= hidden_dim) return;
+  const std::int32_t* row_codes = d_codes_tg + std::size_t(r) * num_code_groups;
+  float sum = __bfloat162float(talker_codec_emb[std::size_t(row_codes[0]) * hidden_dim + base]);
+  for (int g = 1; g < num_code_groups; ++g) {
+    sum += __bfloat162float(cp_codec_embs[g - 1][std::size_t(row_codes[g]) * hidden_dim + base]);
+  }
+  out_embeds[std::size_t(r) * hidden_dim + base] = __float2bfloat16_rn(sum);
+}
+
 }  // namespace
 
 void bf16_gemv(const __nv_bfloat16* w, const __nv_bfloat16* x, const __nv_bfloat16* bias,
@@ -1188,6 +1515,87 @@ void f32_sliding_window_rope_attn(const float* qkv, const float2* rope_table, co
 void clamp_f32(float* x, float lo, float hi, std::size_t n, cudaStream_t stream) {
   if (n == 0) return;
   clamp_f32_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(x, lo, hi, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void conv1d_pad_im2col_f32(const float* x_ct, int in_c, int t_in, int t_out_start, int t_out_count,
+                           int kernel_size, int stride, int dilation, int left_pad, ConvPadMode mode,
+                           float* col_out, cudaStream_t stream) {
+  if (t_out_count <= 0) return;
+  const std::size_t total = std::size_t(in_c) * kernel_size * t_out_count;
+  conv1d_pad_im2col_f32_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(
+      x_ct, in_c, t_in, t_out_start, t_out_count, kernel_size, stride, dilation, left_pad,
+      static_cast<int>(mode), col_out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void relu_inplace_f32(float* x, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  relu_inplace_f32_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(x, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void elu_inplace_f32(float* x, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  elu_inplace_f32_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(x, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void tanh_inplace_f32(float* x, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  tanh_inplace_f32_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(x, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void reduce_mean_ct_f32(const float* x_ct, int channels, int t_len, float* out_c, cudaStream_t stream) {
+  if (channels <= 0 || t_len <= 0) return;
+  reduce_mean_ct_f32_kernel<<<channels, 256, 0, stream>>>(x_ct, t_len, out_c);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void sigmoid_scale_ct_f32(float* x_ct, const float* gate_c, int channels, int t_len, cudaStream_t stream) {
+  if (channels <= 0 || t_len <= 0) return;
+  const std::size_t total = std::size_t(channels) * t_len;
+  sigmoid_scale_ct_f32_kernel<<<blocks_for(total, 256), 256, 0, stream>>>(x_ct, gate_c, channels, t_len);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void asp_cat_stats_f32(const float* x_ct, int channels, int t_len, float* out_3ct, cudaStream_t stream) {
+  if (channels <= 0 || t_len <= 0) return;
+  asp_cat_stats_f32_kernel<<<channels, 256, 0, stream>>>(x_ct, channels, t_len, out_3ct);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void asp_weighted_pool_f32(const float* att_ct, const float* x_ct, int channels, int t_len, float* out_2c,
+                           cudaStream_t stream) {
+  if (channels <= 0 || t_len <= 0) return;
+  asp_weighted_pool_f32_kernel<<<channels, 256, 0, stream>>>(att_ct, x_ct, channels, t_len, out_2c);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f32_layer_norm(const float* x, const float* weight, const float* bias, float* out,
+                    int rows, int dim, float eps, cudaStream_t stream) {
+  if (rows <= 0) return;
+  f32_layer_norm_kernel<<<rows, 256, 0, stream>>>(x, weight, bias, out, dim, eps);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rvq_argmin_sub_f32(const float* neg2_dots_tk, const float* cb_norm2_k, const float* cb_kc,
+                        float* resid_tc, int frames, int cb_size, int dim,
+                        std::int32_t* out_codes_tg, int num_groups, int group_idx, cudaStream_t stream) {
+  if (frames <= 0) return;
+  rvq_argmin_sub_f32_kernel<<<frames, 256, 0, stream>>>(
+      neg2_dots_tk, cb_norm2_k, cb_kc, resid_tc, cb_size, dim, out_codes_tg, num_groups, group_idx);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void lookup_codec_rows_sum(const __nv_bfloat16* talker_codec_emb, const __nv_bfloat16* const* cp_codec_embs,
+                           const std::int32_t* d_codes_tg, int rows, int num_code_groups, int hidden_dim,
+                           __nv_bfloat16* out_embeds, cudaStream_t stream) {
+  if (rows <= 0) return;
+  dim3 grid(rows, blocks_for(hidden_dim, 256));
+  lookup_codec_rows_sum_kernel<<<grid, 256, 0, stream>>>(
+      talker_codec_emb, cp_codec_embs, d_codes_tg, num_code_groups, hidden_dim, out_embeds);
   CUDA_CHECK(cudaGetLastError());
 }
 

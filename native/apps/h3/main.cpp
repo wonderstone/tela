@@ -228,6 +228,20 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "longcat-allow-root") {
       cfg.longcat.enabled = true;
       cfg.longcat.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "qwen3-tts") {
+      cfg.qwen3tts.enabled = true;
+    } else if (key == "qwen3-tts-model") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.model_dir = cur.need(key, eq);
+    } else if (key == "qwen3-tts-allow-root") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "qwen3-tts-max-seq") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.max_seq = parse_flag_int<int>(key, cur.need(key, eq));
+    } else if (key == "qwen3-tts-tf32") {
+      cfg.qwen3tts.enabled = true;
+      cfg.qwen3tts.vocoder_tf32 = true;
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   return cfg;

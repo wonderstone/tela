@@ -24,10 +24,16 @@ void Qwen3TTS::load(const std::filesystem::path& model_dir, const LoadOptions& o
 
   CUDA_CHECK(cudaStreamCreate(&stream_));
   tokenizer_ = std::make_unique<h3::text_encoder::Tokenizer>(model_dir, /*add_h3_extras=*/false);
-  weights_.load(model_dir, stream_);
+  weights_.load(model_dir, stream_, opts_.load_encoders);
   talker_.init(weights_, opts_.max_seq, stream_);
   vocoder_.init(weights_, opts_.vocoder_max_window, stream_);
   vocoder_.set_use_tf32(opts_.vocoder_tf32);
+  if (weights_.has_speaker_encoder) {
+    speaker_enc_.init(weights_.cfg.speaker_encoder.enc_dim);
+  }
+  if (weights_.has_speech_encoder) {
+    speech_enc_.init(720000);
+  }
   init_buffers();
   loaded_ = true;
 }
@@ -41,6 +47,7 @@ void Qwen3TTS::init_buffers() {
   b.alloc<__nv_bfloat16>(std::size_t(3) * H);
   b.alloc<__nv_bfloat16>(std::size_t(max_slots) * H);
   b.alloc<__nv_bfloat16>(H);
+  b.alloc<std::int32_t>(std::size_t(max_slots) * weights_.cfg.talker.num_code_groups);
   prompt_arena_.resize(b.bytes());
 
   Bump p = Bump::over(prompt_arena_.at(0), prompt_arena_.capacity());
@@ -49,11 +56,15 @@ void Qwen3TTS::init_buffers() {
   tts_special_dev_ = p.alloc<__nv_bfloat16>(std::size_t(3) * H);
   tmp_proj_dev_ = p.alloc<__nv_bfloat16>(std::size_t(max_slots) * H);
   ext_spk_dev_ = p.alloc<__nv_bfloat16>(H);
+  ref_codes_dev_ = p.alloc<std::int32_t>(std::size_t(max_slots) * weights_.cfg.talker.num_code_groups);
 }
 
 void Qwen3TTS::unload() {
   loaded_ = false;
+  clone_cache_.clear();
   prompt_arena_.release();
+  speech_enc_.release();
+  speaker_enc_.release();
   vocoder_.release();
   talker_.release();
   weights_.unload();
@@ -64,10 +75,70 @@ void Qwen3TTS::unload() {
   }
 }
 
+const ClonePromptCacheEntry* Qwen3TTS::resolve_clone_features(
+    const GenerateRequest& req, ClonePromptCacheEntry& scratch) {
+  if (weights_.cfg.type != ModelType::base) return nullptr;
+  const bool want_icl = !req.x_vector_only_mode && !req.ref_text.empty();
+
+  // Case 1: Caller passed precomputed features directly.
+  if (req.speaker_embedding != nullptr) {
+    const int H = weights_.cfg.talker.hidden_size;
+    scratch.spk_emb.assign(req.speaker_embedding, req.speaker_embedding + H);
+    if (want_icl && req.ref_codes != nullptr && req.ref_frames > 0) {
+      const int n = req.ref_frames * weights_.cfg.talker.num_code_groups;
+      scratch.ref_codes.assign(req.ref_codes, req.ref_codes + n);
+      scratch.ref_frames = req.ref_frames;
+    }
+    return &scratch;
+  }
+
+  // Case 2: Reference WAV on disk (cache by path + size + mtime + icl mode).
+  if (!req.ref_audio_path.empty()) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(req.ref_audio_path, ec);
+    const auto mt = std::filesystem::last_write_time(req.ref_audio_path, ec).time_since_epoch().count();
+    const std::string key = req.ref_audio_path.string() + "|" + std::to_string(sz) + "|" +
+                            std::to_string(mt) + "|" + (want_icl ? "1" : "0");
+    if (const auto it = clone_cache_.find(key); it != clone_cache_.end()) {
+      return &it->second;
+    }
+    const auto wav = read_wav_resampled_f32(req.ref_audio_path, weights_.cfg.speaker_encoder.sample_rate);
+    ClonePromptCacheEntry entry;
+    entry.spk_emb = speaker_enc_.encode_wav(weights_, wav.data(), static_cast<int>(wav.size()), stream_);
+    if (want_icl) {
+      entry.ref_codes = speech_enc_.encode_wav(weights_, wav.data(), static_cast<int>(wav.size()),
+                                               entry.ref_frames, stream_);
+    }
+    if (clone_cache_.size() >= 16) clone_cache_.clear();
+    auto [ins_it, _] = clone_cache_.emplace(key, std::move(entry));
+    return &ins_it->second;
+  }
+
+  // Case 3: In-memory 24 kHz mono PCM reference.
+  if (req.ref_wav_24k != nullptr && req.ref_wav_samples > 0) {
+    scratch.spk_emb = speaker_enc_.encode_wav(weights_, req.ref_wav_24k, req.ref_wav_samples, stream_);
+    if (want_icl) {
+      scratch.ref_codes = speech_enc_.encode_wav(weights_, req.ref_wav_24k, req.ref_wav_samples,
+                                                 scratch.ref_frames, stream_);
+    }
+    return &scratch;
+  }
+
+  return nullptr;
+}
+
 void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len, int& out_trailing_len) {
   const auto& cfg = weights_.cfg;
   const auto& tc = cfg.talker;
   const int H = tc.hidden_size;
+
+  ClonePromptCacheEntry clone_scratch;
+  const ClonePromptCacheEntry* clone_feat = resolve_clone_features(req, clone_scratch);
+  const bool icl_mode = (clone_feat != nullptr && !req.x_vector_only_mode &&
+                         !req.ref_text.empty() && clone_feat->ref_frames > 0);
+  if (cfg.type == ModelType::base && !req.x_vector_only_mode && !req.ref_audio_path.empty() && req.ref_text.empty()) {
+    throw std::invalid_argument("qwen3_tts: Base ICL VoiceClone requires ref_text unless x_vector_only_mode=true");
+  }
 
   const std::string assistant_str = "<|im_start|>assistant\n" + req.text + "<|im_end|>\n<|im_start|>assistant\n";
   const auto input_ids = tokenizer_->encode(assistant_str);
@@ -77,8 +148,9 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
 
   int pre_pos = 0;
 
-  // 1. Optional instruct prompt (<|im_start|>user\n{instruct}<|im_end|>\n); ignored by 0.6B CustomVoice.
-  if (!req.instruct.empty() && !(cfg.size == ModelSize::b0_6 && cfg.type == ModelType::custom_voice)) {
+  // 1. Optional instruct prompt (<|im_start|>user\n{instruct}<|im_end|>\n); ignored by 0.6B CustomVoice & Base.
+  if (!req.instruct.empty() && cfg.type != ModelType::base &&
+      !(cfg.size == ModelSize::b0_6 && cfg.type == ModelType::custom_voice)) {
     const std::string inst_str = "<|im_start|>user\n" + req.instruct + "<|im_end|>\n";
     const auto inst_ids = tokenizer_->encode(inst_str);
     talker_.project_text_tokens(weights_, inst_ids, prefill_dev_ + std::size_t(pre_pos) * H, stream_);
@@ -98,7 +170,11 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
   const __nv_bfloat16* tts_pad = tts_special_dev_ + 2 * H;
 
   // 4. Codec prefix tokens + optional speaker embedding
-  const int lang_id = resolve_language_id(cfg, req.language, req.speaker);
+  std::string eff_speaker;
+  if (cfg.type == ModelType::custom_voice) {
+    eff_speaker = req.speaker.empty() ? std::string("Vivian") : req.speaker;
+  }
+  const int lang_id = resolve_language_id(cfg, req.language, eff_speaker);
   std::vector<int> codec_prefix;
   if (lang_id < 0) {
     codec_prefix = {tc.codec_nothink_id, tc.codec_think_bos_id, tc.codec_think_eos_id};
@@ -109,15 +185,15 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
   bool has_speaker = false;
   bool use_ext_spk = false;
   int spk_id = -1;
-  if (req.speaker_embedding != nullptr) {
+  if (clone_feat != nullptr && !clone_feat->spk_emb.empty()) {
     has_speaker = true;
     use_ext_spk = true;
     std::vector<__nv_bfloat16> spk_bf16(H);
-    for (int i = 0; i < H; ++i) spk_bf16[i] = __float2bfloat16_rn(req.speaker_embedding[i]);
+    for (int i = 0; i < H; ++i) spk_bf16[i] = __float2bfloat16_rn(clone_feat->spk_emb[i]);
     CUDA_CHECK(cudaMemcpyAsync(ext_spk_dev_, spk_bf16.data(), std::size_t(H) * sizeof(__nv_bfloat16),
                                cudaMemcpyHostToDevice, stream_));
-  } else if (!req.speaker.empty()) {
-    spk_id = resolve_speaker_id(cfg, req.speaker);
+  } else if (!eff_speaker.empty()) {
+    spk_id = resolve_speaker_id(cfg, eff_speaker);
     if (spk_id >= 0) has_speaker = true;
   }
 
@@ -143,12 +219,85 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
     ++pre_pos;
   }
 
-  // 5. Assistant text body tokens: input_ids[3 : size - 5]
+  // 5. Text body (+ optional ICL reference codes & ref_text)
   std::vector<std::int32_t> body_ids(input_ids.begin() + 3, input_ids.end() - 5);
   const __nv_bfloat16* codec_pad_emb = weights_.talker_codec_emb + std::size_t(tc.codec_pad_id) * H;
   const __nv_bfloat16* codec_bos_emb = weights_.talker_codec_emb + std::size_t(tc.codec_bos_id) * H;
 
-  if (req.non_streaming_mode) {
+  if (icl_mode) {
+    const std::string ref_str = "<|im_start|>assistant\n" + req.ref_text + "<|im_end|>\n";
+    const auto ref_tok = tokenizer_->encode(ref_str);
+    if (ref_tok.size() < 5) throw std::invalid_argument("qwen3_tts: ref_text unexpectedly short");
+
+    std::vector<std::int32_t> all_text_ids(ref_tok.begin() + 3, ref_tok.end() - 2);
+    all_text_ids.insert(all_text_ids.end(), body_ids.begin(), body_ids.end());
+    const int n_txt = static_cast<int>(all_text_ids.size());
+    const int text_lens = n_txt + 1;  // + tts_eos
+    if (n_txt > 0) {
+      talker_.project_text_tokens(weights_, all_text_ids, tmp_proj_dev_, stream_);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(tmp_proj_dev_ + std::size_t(n_txt) * H, tts_eos,
+                               std::size_t(H) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_));
+
+    // Build codec_embed = [codec_bos, sum_groups(ref_codes)] in trailing_dev_ temporarily or prefill offset
+    const int rframes = clone_feat->ref_frames;
+    const int codec_lens = rframes + 1;
+    if (pre_pos + text_lens + codec_lens > 1024) {
+      throw std::invalid_argument("qwen3_tts: ICL prefill length exceeds 1024 slots");
+    }
+
+    if (req.non_streaming_mode) {
+      CUDA_CHECK(cudaMemcpyAsync(prefill_dev_ + std::size_t(pre_pos) * H, tmp_proj_dev_,
+                                 std::size_t(text_lens) * H * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream_));
+      for (int i = 0; i < text_lens; ++i) {
+        ops::bf16_add_inplace(prefill_dev_ + std::size_t(pre_pos + i) * H, codec_pad_emb, H, stream_);
+      }
+      pre_pos += text_lens;
+
+      __nv_bfloat16* icl_c = prefill_dev_ + std::size_t(pre_pos) * H;
+      CUDA_CHECK(cudaMemcpyAsync(icl_c, codec_bos_emb, std::size_t(H) * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(ref_codes_dev_, clone_feat->ref_codes.data(),
+                                 clone_feat->ref_codes.size() * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream_));
+      ops::lookup_codec_rows_sum(weights_.talker_codec_emb, weights_.cp_codec_embs_dev,
+                                 ref_codes_dev_, rframes, tc.num_code_groups, H, icl_c + H, stream_);
+      for (int i = 0; i < codec_lens; ++i) {
+        ops::bf16_add_inplace(icl_c + std::size_t(i) * H, tts_pad, H, stream_);
+      }
+      pre_pos += codec_lens;
+
+      CUDA_CHECK(cudaMemcpyAsync(trailing_dev_, tts_pad, std::size_t(H) * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream_));
+      out_trailing_len = 1;
+    } else {
+      __nv_bfloat16* icl_c = prefill_dev_ + std::size_t(pre_pos) * H;
+      CUDA_CHECK(cudaMemcpyAsync(icl_c, codec_bos_emb, std::size_t(H) * sizeof(__nv_bfloat16),
+                                 cudaMemcpyDeviceToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(ref_codes_dev_, clone_feat->ref_codes.data(),
+                                 clone_feat->ref_codes.size() * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream_));
+      ops::lookup_codec_rows_sum(weights_.talker_codec_emb, weights_.cp_codec_embs_dev,
+                                 ref_codes_dev_, rframes, tc.num_code_groups, H, icl_c + H, stream_);
+      const int overlap = std::min(text_lens, codec_lens);
+      ops::bf16_add_inplace(icl_c, tmp_proj_dev_, std::size_t(overlap) * H, stream_);
+      for (int i = overlap; i < codec_lens; ++i) {
+        ops::bf16_add_inplace(icl_c + std::size_t(i) * H, tts_pad, H, stream_);
+      }
+      pre_pos += codec_lens;
+      if (text_lens > codec_lens) {
+        out_trailing_len = text_lens - codec_lens;
+        CUDA_CHECK(cudaMemcpyAsync(trailing_dev_, tmp_proj_dev_ + std::size_t(codec_lens) * H,
+                                   std::size_t(out_trailing_len) * H * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToDevice, stream_));
+      } else {
+        CUDA_CHECK(cudaMemcpyAsync(trailing_dev_, tts_pad, std::size_t(H) * sizeof(__nv_bfloat16),
+                                   cudaMemcpyDeviceToDevice, stream_));
+        out_trailing_len = 1;
+      }
+    }
+  } else if (req.non_streaming_mode) {
     if (!body_ids.empty()) {
       talker_.project_text_tokens(weights_, body_ids, prefill_dev_ + std::size_t(pre_pos) * H, stream_);
     }

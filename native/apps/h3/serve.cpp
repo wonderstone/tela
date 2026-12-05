@@ -95,18 +95,23 @@ struct SocketGuard {
 
 double since_ms(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
+bool send_all_bytes(Socket fd, const char* p, std::size_t left) {
+  while (left > 0) {
+    const std::ptrdiff_t n = sock_send(fd, p, left);
+    if (n < 0 && sock_eintr()) continue;
+    if (n <= 0) return false;
+    p += n;
+    left -= std::size_t(n);
+  }
+  return true;
+}
+
 void send_json(Socket fd, int status, const char* reason, const nlohmann::json& body) {
   const std::string payload = body.dump();
   const std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + reason +
                            "\r\nContent-Type: application/json\r\nContent-Length: " + std::to_string(payload.size()) +
                            "\r\nConnection: close\r\n\r\n" + payload;
-  const char* p = resp.data();
-  for (std::size_t left = resp.size(); left > 0;) {
-    const std::ptrdiff_t n = sock_send(fd, p, left);
-    if (n < 0 && sock_eintr()) continue;
-    if (n <= 0) break;
-    p += n, left -= std::size_t(n);
-  }
+  (void)send_all_bytes(fd, resp.data(), resp.size());
 }
 
 std::ptrdiff_t recv_bounded(Socket fd, char* chunk, std::size_t want, Clock::time_point deadline) {
@@ -133,7 +138,8 @@ HttpRequest read_http(Socket fd) {
     if (buf.size() > k_max_headers && hdr_end == std::string::npos) throw std::runtime_error("HTTP headers too large");
   }
   HttpRequest req = parse_http_request(buf);
-  if (req.method == "POST" && req.path != "/free" && req.path != "/v1/qwen21/unload" && req.path != "/v1/longcat/unload" && !req.has_content_length)
+  if (req.method == "POST" && req.path != "/free" && req.path != "/v1/qwen21/unload" &&
+      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && !req.has_content_length)
     throw std::runtime_error("POST request requires Content-Length header");
   if (req.content_length > k_max_body) throw std::runtime_error("HTTP body exceeds 16 MiB limit");
   while (req.body.size() < req.content_length) {
@@ -155,6 +161,7 @@ struct ServerState {
   std::atomic<std::uint64_t> renders{0};
   std::unique_ptr<Qwen21Server, Qwen21ServerDeleter> qwen21_srv;
   std::unique_ptr<LongCatServer, LongCatServerDeleter> longcat_srv;
+  std::unique_ptr<Qwen3TtsServer, Qwen3TtsServerDeleter> qwen3tts_srv;
 };
 
 std::pair<std::uint64_t, std::uint64_t> vram_mb(int device) {
@@ -290,6 +297,55 @@ void handle_client(Socket client_fd, ServerState& st) {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "not found"}});
       }
       return;
+    } else if (st.qwen3tts_srv) {
+      if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/qwen3tts/health")) {
+        send_json(client_fd, 200, "OK", qwen3tts_health(*st.qwen3tts_srv, st.device, st.gpu_name));
+      } else if (req.method == "GET" && req.path == "/v1/qwen3tts/voices") {
+        send_json(client_fd, 200, "OK", qwen3tts_voices(*st.qwen3tts_srv));
+      } else if (req.method == "POST" && (req.path == "/free" || req.path == "/v1/qwen3tts/unload")) {
+        send_json(client_fd, 200, "OK", qwen3tts_unload(*st.qwen3tts_srv, st.device));
+      } else if (req.method == "POST" && req.path == "/v1/qwen3tts/load") {
+        try { send_json(client_fd, 200, "OK", qwen3tts_load(*st.qwen3tts_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && req.path == "/v1/qwen3tts/synthesize") {
+        try { send_json(client_fd, 200, "OK", qwen3tts_synthesize(*st.qwen3tts_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && req.path == "/v1/qwen3tts/stream") {
+        bool sent_headers = false;
+        try {
+          qwen3tts_stream(
+              *st.qwen3tts_srv, req.body, st.device,
+              [&](const std::string& content_type) {
+                sent_headers = true;
+                const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + content_type +
+                                        "\r\nTransfer-Encoding: chunked\r\nX-Audio-Sample-Rate: 24000"
+                                        "\r\nConnection: close\r\n\r\n";
+                (void)send_all_bytes(client_fd, hdr.data(), hdr.size());
+              },
+              [&](const char* data, std::size_t bytes) {
+                if (bytes == 0) return true;
+                char hex[32];
+                const int hlen = std::snprintf(hex, sizeof(hex), "%zx\r\n", bytes);
+                if (!send_all_bytes(client_fd, hex, static_cast<std::size_t>(hlen))) return false;
+                if (!send_all_bytes(client_fd, data, bytes)) return false;
+                return send_all_bytes(client_fd, "\r\n", 2);
+              });
+          if (sent_headers) (void)send_all_bytes(client_fd, "0\r\n\r\n", 5);
+        } catch (const nlohmann::json::exception& e) {
+          if (!sent_headers) send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}});
+        } catch (const std::invalid_argument& e) {
+          if (!sent_headers) send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}});
+        } catch (const std::exception& e) {
+          if (!sent_headers) send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}});
+        }
+      } else {
+        send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown qwen3tts endpoint"}});
+      }
+      return;
     }
     if (req.method == "GET" && req.path == "/health") {
       const auto [free_mb, total_mb] = vram_mb(st.device);
@@ -417,6 +473,8 @@ int run_serve(const ServeConfig& cfg) {
     st.longcat_srv = create_longcat_server(cfg.longcat, cfg.device);
   } else if (cfg.qwen21.enabled) {
     st.qwen21_srv = create_qwen21_server(cfg.qwen21, cfg.device);
+  } else if (cfg.qwen3tts.enabled) {
+    st.qwen3tts_srv = create_qwen3tts_server(cfg.qwen3tts, cfg.device);
   } else {
     std::vector<const char*> ptrs;
     ptrs.reserve(st.base_options.size());

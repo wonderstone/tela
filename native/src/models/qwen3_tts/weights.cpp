@@ -162,8 +162,9 @@ SnakeBetaF32 load_snake(Heap& heap, const Safetensors& sf, const std::string& pr
   return s;
 }
 
-std::vector<float> compute_codebook(const Safetensors& sf, const std::string& prefix) {
-  auto sum = read_as<float>(sf, prefix + ".embedding_sum");
+std::vector<float> compute_codebook(const Safetensors& sf, const std::string& prefix,
+                                    const std::string& embed_suffix = "embedding_sum") {
+  auto sum = read_as<float>(sf, prefix + "." + embed_suffix);
   const auto usage = read_as<float>(sf, prefix + ".cluster_usage");
   const std::size_t bins = usage.size();
   const std::size_t dim = sum.size() / bins;
@@ -174,9 +175,29 @@ std::vector<float> compute_codebook(const Safetensors& sf, const std::string& pr
   return sum;
 }
 
+void upload_codebook_and_norm2(Heap& heap, const Safetensors& sf, const std::string& prefix,
+                               float*& out_cb, float*& out_norm2, cudaStream_t stream) {
+  const auto cb = compute_codebook(sf, prefix, "embed_sum");
+  const std::size_t bins = sf.at(prefix + ".cluster_usage").shape[0];
+  const std::size_t dim = cb.size() / bins;
+  std::vector<float> norm2(bins, 0.0f);
+  for (std::size_t b = 0; b < bins; ++b) {
+    double acc = 0.0;
+    for (std::size_t d = 0; d < dim; ++d) {
+      const float v = cb[b * dim + d];
+      acc += double(v) * double(v);
+    }
+    norm2[b] = static_cast<float>(acc);
+  }
+  out_cb = static_cast<float*>(heap.alloc(cb.size() * sizeof(float), 256));
+  out_norm2 = static_cast<float*>(heap.alloc(norm2.size() * sizeof(float), 256));
+  CUDA_CHECK(cudaMemcpyAsync(out_cb, cb.data(), cb.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(out_norm2, norm2.data(), norm2.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+}
+
 }  // namespace
 
-void Weights::load(const std::filesystem::path& model_dir, cudaStream_t stream) {
+void Weights::load(const std::filesystem::path& model_dir, cudaStream_t stream, bool load_encoders) {
   unload();
   cfg = load_config(model_dir);
   model_sf = std::make_unique<Safetensors>(model_dir / "model.safetensors");
@@ -325,12 +346,93 @@ void Weights::load(const std::filesystem::path& model_dir, cudaStream_t stream) 
   vocoder.dec_out_act = load_snake(heap, st_sf, "decoder.decoder.5", stream);
   vocoder.dec_out_conv = load_conv1d(heap, st_sf, "decoder.decoder.6.conv", 1, stream);
 
+  // ---- Optional Base-model VoiceClone encoders ----
+  if (load_encoders && cfg.type == ModelType::base && model_sf->has("speaker_encoder.blocks.0.conv.weight")) {
+    has_speaker_encoder = true;
+    speaker_encoder.block0 = load_conv1d(heap, *model_sf, "speaker_encoder.blocks.0.conv", 1, stream);
+    speaker_encoder.se_res2.resize(3);
+    for (int i = 0; i < 3; ++i) {
+      const std::string p = "speaker_encoder.blocks." + std::to_string(i + 1);
+      auto& blk = speaker_encoder.se_res2[i];
+      const int dil = (i + 1 < static_cast<int>(cfg.speaker_encoder.dilations.size()))
+                          ? cfg.speaker_encoder.dilations[i + 1]
+                          : (i + 2);
+      blk.tdnn1 = load_conv1d(heap, *model_sf, p + ".tdnn1.conv", 1, stream);
+      blk.res2net.convs.resize(cfg.speaker_encoder.res2net_scale - 1);
+      for (int j = 0; j < cfg.speaker_encoder.res2net_scale - 1; ++j) {
+        blk.res2net.convs[j] = load_conv1d(
+            heap, *model_sf, p + ".res2net_block.blocks." + std::to_string(j) + ".conv", dil, stream);
+      }
+      blk.tdnn2 = load_conv1d(heap, *model_sf, p + ".tdnn2.conv", 1, stream);
+      blk.se_conv1 = load_conv1d(heap, *model_sf, p + ".se_block.conv1", 1, stream);
+      blk.se_conv2 = load_conv1d(heap, *model_sf, p + ".se_block.conv2", 1, stream);
+    }
+    speaker_encoder.mfa = load_conv1d(heap, *model_sf, "speaker_encoder.mfa.conv", 1, stream);
+    speaker_encoder.asp_tdnn = load_conv1d(heap, *model_sf, "speaker_encoder.asp.tdnn.conv", 1, stream);
+    speaker_encoder.asp_conv = load_conv1d(heap, *model_sf, "speaker_encoder.asp.conv", 1, stream);
+    speaker_encoder.fc = load_conv1d(heap, *model_sf, "speaker_encoder.fc", 1, stream);
+  }
+
+  if (load_encoders && cfg.type == ModelType::base && st_sf.has("encoder.encoder.layers.0.conv.weight")) {
+    has_speech_encoder = true;
+    speech_encoder.stem = load_conv1d(heap, st_sf, "encoder.encoder.layers.0.conv", 1, stream);
+    constexpr int k_strides[4] = {4, 5, 6, 8};
+    constexpr int k_res_idx[4] = {1, 4, 7, 10};
+    constexpr int k_down_idx[4] = {3, 6, 9, 12};
+    speech_encoder.stages.resize(4);
+    for (int i = 0; i < 4; ++i) {
+      auto& stg = speech_encoder.stages[i];
+      stg.stride = k_strides[i];
+      const std::string rp = "encoder.encoder.layers." + std::to_string(k_res_idx[i]);
+      stg.res_conv1 = load_conv1d(heap, st_sf, rp + ".block.1.conv", 1, stream);
+      stg.res_conv2 = load_conv1d(heap, st_sf, rp + ".block.3.conv", 1, stream);
+      stg.down_conv = load_conv1d(heap, st_sf, "encoder.encoder.layers." + std::to_string(k_down_idx[i]) + ".conv", 1, stream);
+    }
+    speech_encoder.final_conv = load_conv1d(heap, st_sf, "encoder.encoder.layers.14.conv", 1, stream);
+
+    speech_encoder.tf_layers.resize(8);
+    for (int i = 0; i < 8; ++i) {
+      const std::string p = "encoder.encoder_transformer.layers." + std::to_string(i);
+      auto& tl = speech_encoder.tf_layers[i];
+      tl.input_norm_w = upload_f32(heap, st_sf, p + ".input_layernorm.weight", stream);
+      tl.input_norm_b = upload_f32(heap, st_sf, p + ".input_layernorm.bias", stream);
+      tl.post_norm_w = upload_f32(heap, st_sf, p + ".post_attention_layernorm.weight", stream);
+      tl.post_norm_b = upload_f32(heap, st_sf, p + ".post_attention_layernorm.bias", stream);
+      tl.qkv = upload_concat3_f32(heap, st_sf, p + ".self_attn.q_proj.weight",
+                                  p + ".self_attn.k_proj.weight", p + ".self_attn.v_proj.weight", stream);
+      tl.o_proj = upload_f32(heap, st_sf, p + ".self_attn.o_proj.weight", stream);
+      tl.attn_scale = upload_f32(heap, st_sf, p + ".self_attn_layer_scale.scale", stream);
+      tl.fc1 = upload_f32(heap, st_sf, p + ".mlp.fc1.weight", stream);
+      tl.fc2 = upload_f32(heap, st_sf, p + ".mlp.fc2.weight", stream);
+      tl.mlp_scale = upload_f32(heap, st_sf, p + ".mlp_layer_scale.scale", stream);
+    }
+    speech_encoder.downsample = load_conv1d(heap, st_sf, "encoder.downsample.conv", 1, stream);
+
+    speech_encoder.sem_in_proj = upload_f32(heap, st_sf, "encoder.quantizer.semantic_residual_vector_quantizer.input_proj.weight", stream);
+    upload_codebook_and_norm2(heap, st_sf, "encoder.quantizer.semantic_residual_vector_quantizer.layers.0.codebook",
+                              speech_encoder.sem_cb, speech_encoder.sem_norm2, stream);
+
+    speech_encoder.ac_in_proj = upload_f32(heap, st_sf, "encoder.quantizer.acoustic_residual_vector_quantizer.input_proj.weight", stream);
+    const int n_ac = cfg.talker.num_code_groups - 1;  // 15 valid acoustic quantizers
+    speech_encoder.ac_cbs.resize(n_ac);
+    speech_encoder.ac_norm2s.resize(n_ac);
+    for (int g = 0; g < n_ac; ++g) {
+      upload_codebook_and_norm2(heap, st_sf,
+                                "encoder.quantizer.acoustic_residual_vector_quantizer.layers." + std::to_string(g) + ".codebook",
+                                speech_encoder.ac_cbs[g], speech_encoder.ac_norm2s[g], stream);
+    }
+  }
+
   gpu::sync_setup(stream);
   loaded = true;
 }
 
 void Weights::unload() {
   loaded = false;
+  has_speaker_encoder = false;
+  has_speech_encoder = false;
+  speaker_encoder = SpeakerEncoderWeights{};
+  speech_encoder = SpeechEncoderWeights{};
   talker_layers.clear();
   cp_layers.clear();
   cp_codec_embs.clear();

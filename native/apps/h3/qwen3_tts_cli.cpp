@@ -19,9 +19,12 @@ namespace h3::cli {
 int run_qwen3_tts(const std::vector<std::string>& args) {
   std::string model_dir;
   std::string text;
-  std::string speaker = "Vivian";
+  std::string speaker;
   std::string language = "Auto";
   std::string instruct;
+  std::string ref_audio;
+  std::string ref_text;
+  bool xvec_only = false;
   std::string out_path = "qwen3_tts_out.wav";
   bool greedy = false;
   bool streaming_text = false;
@@ -50,6 +53,9 @@ int run_qwen3_tts(const std::vector<std::string>& args) {
     else if (a == "--speaker") speaker = next_val("--speaker");
     else if (a == "--language") language = next_val("--language");
     else if (a == "--instruct") instruct = next_val("--instruct");
+    else if (a == "--ref-audio") ref_audio = next_val("--ref-audio");
+    else if (a == "--ref-text") ref_text = next_val("--ref-text");
+    else if (a == "--xvec-only") xvec_only = true;
     else if (a == "--instruct-file") {
       std::ifstream in(fs::path(next_val("--instruct-file")), std::ios::binary);
       if (!in) throw std::runtime_error("cannot open --instruct-file");
@@ -91,6 +97,9 @@ int run_qwen3_tts(const std::vector<std::string>& args) {
   req.speaker = speaker;
   req.language = language;
   req.instruct = instruct;
+  if (!ref_audio.empty()) req.ref_audio_path = fs::path(ref_audio);
+  req.ref_text = ref_text;
+  req.x_vector_only_mode = xvec_only;
   req.non_streaming_mode = !streaming_text;
   req.greedy = greedy;
   req.sampling = sampling;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/arena.h"
+#include "models/qwen3_tts/speaker_encoder.h"
+#include "models/qwen3_tts/speech_encoder.h"
 #include "models/qwen3_tts/talker.h"
 #include "models/qwen3_tts/vocoder.h"
 #include "models/text/tokenizer.h"
@@ -10,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace h3::qwen3_tts {
@@ -18,23 +21,29 @@ struct LoadOptions {
   int max_seq = 2048;
   int vocoder_max_window = 325;
   bool vocoder_tf32 = false;
+  bool load_encoders = true;
 };
 
 struct GenerateRequest {
   std::string text;
-  std::string speaker = "Vivian";
+  std::string speaker;  // Empty uses Vivian on CustomVoice; none on VoiceDesign/Base.
   std::string language = "Auto";
   std::string instruct;
   bool non_streaming_mode = true;
   bool greedy = false;
   SamplingOptions sampling{};
 
-  // VoiceClone extension hooks (M2)
-  const float* speaker_embedding = nullptr;  // [talker.hidden_size] host ptr if precomputed
-  const std::int32_t* ref_codes = nullptr;   // [ref_frames, 16]
-  int ref_frames = 0;
+  // VoiceClone inputs (Base models)
+  std::filesystem::path ref_audio_path;
   std::string ref_text;
   bool x_vector_only_mode = false;
+  const float* ref_wav_24k = nullptr;
+  int ref_wav_samples = 0;
+
+  // Precomputed/bypass VoiceClone tensors (optional)
+  const float* speaker_embedding = nullptr;  // [talker.hidden_size]
+  const std::int32_t* ref_codes = nullptr;   // [ref_frames, 16]
+  int ref_frames = 0;
 };
 
 struct GenerateResult {
@@ -46,6 +55,12 @@ struct GenerateResult {
   double decode_ms = 0.0;
   double vocoder_ms = 0.0;
   double total_ms = 0.0;
+};
+
+struct ClonePromptCacheEntry {
+  std::vector<float> spk_emb;
+  std::vector<std::int32_t> ref_codes;
+  int ref_frames = 0;
 };
 
 class Qwen3TTS {
@@ -76,11 +91,15 @@ class Qwen3TTS {
   const Weights& weights() const { return weights_; }
   TalkerRunner& talker() { return talker_; }
   VocoderRunner& vocoder() { return vocoder_; }
+  SpeakerEncoderRunner& speaker_encoder() { return speaker_enc_; }
+  SpeechEncoderRunner& speech_encoder() { return speech_enc_; }
   const h3::text_encoder::Tokenizer& tokenizer() const { return *tokenizer_; }
 
  private:
   void init_buffers();
   void prepare_prefill(const GenerateRequest& req, int& out_prefill_len, int& out_trailing_len);
+  const ClonePromptCacheEntry* resolve_clone_features(
+      const GenerateRequest& req, ClonePromptCacheEntry& scratch);
 
   bool loaded_ = false;
   LoadOptions opts_{};
@@ -91,6 +110,9 @@ class Qwen3TTS {
   std::unique_ptr<h3::text_encoder::Tokenizer> tokenizer_;
   TalkerRunner talker_;
   VocoderRunner vocoder_;
+  SpeakerEncoderRunner speaker_enc_;
+  SpeechEncoderRunner speech_enc_;
+  std::unordered_map<std::string, ClonePromptCacheEntry> clone_cache_;
 
   Arena prompt_arena_;
   __nv_bfloat16* prefill_dev_ = nullptr;
@@ -98,6 +120,7 @@ class Qwen3TTS {
   __nv_bfloat16* tts_special_dev_ = nullptr;  // [3, H]: bos, eos, pad
   __nv_bfloat16* tmp_proj_dev_ = nullptr;
   __nv_bfloat16* ext_spk_dev_ = nullptr;
+  std::int32_t* ref_codes_dev_ = nullptr;
 };
 
 void write_wav_pcm16(const std::filesystem::path& path, const float* samples, std::size_t count, int sample_rate);

@@ -111,4 +111,34 @@ void f32_sliding_window_rope_attn(const float* qkv, const float2* rope_table, co
 
 void clamp_f32(float* x, float lo, float hi, std::size_t n, cudaStream_t stream);
 
+// ---- VoiceClone Encoders (SpeakerEncoder & SpeechTokenizerEncoder, FP32) ----
+
+enum class ConvPadMode : int { zero = 0, reflect = 1, replicate = 2 };
+
+void conv1d_pad_im2col_f32(const float* x_ct, int in_c, int t_in, int t_out_start, int t_out_count,
+                           int kernel_size, int stride, int dilation, int left_pad, ConvPadMode mode,
+                           float* col_out, cudaStream_t stream);
+
+void relu_inplace_f32(float* x, std::size_t n, cudaStream_t stream);
+void elu_inplace_f32(float* x, std::size_t n, cudaStream_t stream);
+void tanh_inplace_f32(float* x, std::size_t n, cudaStream_t stream);
+
+void reduce_mean_ct_f32(const float* x_ct, int channels, int t_len, float* out_c, cudaStream_t stream);
+void sigmoid_scale_ct_f32(float* x_ct, const float* gate_c, int channels, int t_len, cudaStream_t stream);
+
+void asp_cat_stats_f32(const float* x_ct, int channels, int t_len, float* out_3ct, cudaStream_t stream);
+void asp_weighted_pool_f32(const float* att_ct, const float* x_ct, int channels, int t_len, float* out_2c,
+                           cudaStream_t stream);
+
+void f32_layer_norm(const float* x, const float* weight, const float* bias, float* out,
+                    int rows, int dim, float eps, cudaStream_t stream);
+
+void rvq_argmin_sub_f32(const float* neg2_dots_tk, const float* cb_norm2_k, const float* cb_kc,
+                        float* resid_tc, int frames, int cb_size, int dim,
+                        std::int32_t* out_codes_tg, int num_groups, int group_idx, cudaStream_t stream);
+
+void lookup_codec_rows_sum(const __nv_bfloat16* talker_codec_emb, const __nv_bfloat16* const* cp_codec_embs,
+                           const std::int32_t* d_codes_tg, int rows, int num_code_groups, int hidden_dim,
+                           __nv_bfloat16* out_embeds, cudaStream_t stream);
+
 }  // namespace h3::qwen3_tts::ops
