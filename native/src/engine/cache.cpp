@@ -148,10 +148,34 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   if (audio_bytes > 0) hash_bulk(sd, in.audio, audio_bytes);
   wanted[sound] = sd.finish();
 
+  Sha256 cvd, cad;
+  cvd.update(identity_).update(g.width).update(g.height).update(g.frames);
+  const bool has_ff = in.first_frame != nullptr && in.first_frame_width > 0 && in.first_frame_height > 0;
+  cvd.update(has_ff).update(in.first_frame_width).update(in.first_frame_height);
+  if (has_ff) hash_bulk(cvd, in.first_frame, picture_bytes(in.first_frame_width, in.first_frame_height));
+  const bool has_lf = in.last_frame != nullptr && in.last_frame_width > 0 && in.last_frame_height > 0;
+  cvd.update(has_lf).update(in.last_frame_width).update(in.last_frame_height);
+  if (has_lf) hash_bulk(cvd, in.last_frame, picture_bytes(in.last_frame_width, in.last_frame_height));
+  const bool has_cv = g.cond_video_frames > 0 && in.cond_video != nullptr;
+  cvd.update(has_cv).update(g.cond_video_frames).update(g.cond_video_frame_idx).update(in.cond_width).update(in.cond_height);
+  if (has_cv) hash_bulk(cvd, in.cond_video, std::size_t(g.cond_video_frames) * picture_bytes(in.cond_width, in.cond_height));
+  wanted[cond_video] = cvd.finish();
+
+  const std::size_t ca_bytes =
+      (in.cond_audio && g.cond_audio_cut > 0) ? std::size_t(g.cond_audio_cut) * std::max(0, in.cond_audio_channels) * sizeof(float) : 0;
+  cad.update(identity_).update(g.audio_t).update(g.cond_audio_t).update(g.cond_audio_cut)
+     .update(in.cond_audio_rate).update(in.cond_audio_channels);
+  if (ca_bytes > 0) hash_bulk(cad, in.cond_audio, ca_bytes);
+  wanted[cond_audio] = cad.finish();
+
   const std::uint8_t has_soundtrack = (in.audio != nullptr && g.sound_cut > 0) ? 1 : 0;
   Sha256 pr;
   pr.update(identity_).update(std::string(in.prompt)).update(has_soundtrack).update(g.width).update(g.height).update(g.frames)
-    .update(wanted[sheet]).update(wanted[guide]);
+    .update(wanted[sheet]).update(wanted[guide])
+    .update(has_ff).update(in.first_frame_width).update(in.first_frame_height);
+  if (has_ff) hash_bulk(pr, in.first_frame, picture_bytes(in.first_frame_width, in.first_frame_height));
+  pr.update(has_lf).update(in.last_frame_width).update(in.last_frame_height);
+  if (has_lf) hash_bulk(pr, in.last_frame, picture_bytes(in.last_frame_width, in.last_frame_height));
   wanted[prompt] = pr.finish();
   return wanted;
 }
@@ -194,6 +218,30 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
           encoded_.sound = encoders_.sound(in, g);
         }
         break;
+      case cond_video:
+        if (!need_piece[cond_video]) {
+          encoded_.first_frame.reset();
+          encoded_.cond_video.reset();
+          encoded_.last_frame.reset();
+        } else {
+          if (!encoders_.cond_video) throw std::runtime_error("cache: cond_video encoder is not bound");
+          CondVideoEncoded cv = encoders_.cond_video(in, g);
+          encoded_.first_frame = std::move(cv.first_frame);
+          encoded_.cond_video = std::move(cv.cond_video);
+          encoded_.last_frame = std::move(cv.last_frame);
+        }
+        break;
+      case cond_audio:
+        if (!need_piece[cond_audio]) {
+          encoded_.cond_audio.clear();
+          encoded_.cond_audio_t = 0;
+        } else {
+          if (!encoders_.cond_audio) throw std::runtime_error("cache: cond_audio encoder is not bound");
+          CondAudioEncoded ca = encoders_.cond_audio(in, g);
+          encoded_.cond_audio = std::move(ca.latent);
+          encoded_.cond_audio_t = ca.t;
+        }
+        break;
     }
     piece_ms[piece] = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     commit_piece(piece);
@@ -225,7 +273,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
 
   std::exception_ptr vae_err;
   try {
-    for (int piece : {sheet, guide, sound}) if (!cached[piece]) encode_piece(piece);
+    for (int piece : {sheet, guide, sound, cond_video, cond_audio}) if (!cached[piece]) encode_piece(piece);
   } catch (...) {
     vae_err = std::current_exception();
   }
@@ -246,6 +294,7 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   const std::vector<h3_picture> pics = input_sheets(in);
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
   if (g.guide_frames > 0 && !in.guide) throw std::runtime_error("cache: guide pixels are NULL with positive guide_frames");
+  if (g.cond_video_frames > 0 && !in.cond_video) throw std::runtime_error("cache: cond_video pixels are NULL with positive cond_video_frames");
   if (pics.size() != g.sheets.size()) throw std::runtime_error("cache: sheet count does not match geometry");
   for (std::size_t i = 0; i < pics.size(); ++i)
     if (!pics[i].rgb || pics[i].width <= 0 || pics[i].height <= 0)
@@ -261,19 +310,26 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   const bool has_sheets = !pics.empty();
   const bool has_guide = g.guide_frames > 0 && in.guide != nullptr;
   const bool has_sound = in.audio != nullptr && g.sound_cut > 0;
-  const std::array<bool, piece_count> need_piece = {true, has_sheets, has_guide, has_sound};
+  const bool has_cond_video = (in.first_frame != nullptr && in.first_frame_width > 0 && in.first_frame_height > 0) ||
+                              (in.last_frame != nullptr && in.last_frame_width > 0 && in.last_frame_height > 0) ||
+                              (g.cond_video_frames > 0 && in.cond_video != nullptr);
+  const bool has_cond_audio = in.cond_audio != nullptr && g.cond_audio_t > 0;
+  const std::array<bool, piece_count> need_piece = {true, has_sheets, has_guide, has_sound, has_cond_video, has_cond_audio};
   const bool miss_prompt = !cached[prompt];
   const bool miss_sheet = has_sheets && !cached[sheet];
   const bool miss_guide = has_guide && !cached[guide];
   const bool miss_sound = has_sound && !cached[sound];
-  if ((miss_prompt || miss_sheet || miss_guide || miss_sound) && encoders_.prepare)
-    encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound);
+  const bool miss_cond_video = has_cond_video && !cached[cond_video];
+  const bool miss_cond_audio = has_cond_audio && !cached[cond_audio];
+  if ((miss_prompt || miss_sheet || miss_guide || miss_sound || miss_cond_video || miss_cond_audio) && encoders_.prepare)
+    encoders_.prepare(in, g, miss_prompt, miss_sheet, miss_guide, miss_sound, miss_cond_video, miss_cond_audio);
 
   const bool run_overlap =
-      encoders_.prepare && miss_prompt && (miss_sheet || miss_guide || miss_sound) && should_overlap_encode();
+      encoders_.prepare && miss_prompt && (miss_sheet || miss_guide || miss_sound || miss_cond_video || miss_cond_audio) &&
+      should_overlap_encode();
   const auto piece_ms = load_or_encode_pieces(in, g, need_piece, cached, wanted, is_bypass, run_overlap);
 
-  const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound"};
+  const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound", "cond_video", "cond_audio"};
   std::string line;
   bool is_hit = true;
   for (int piece = 0; piece < piece_count; ++piece) {
@@ -282,7 +338,8 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
   }
   if (run_overlap) line += " overlap=on";
   log("cache", line);
-  return {encoded_, is_hit, piece_ms[prompt], piece_ms[sheet], piece_ms[guide], piece_ms[sound]};
+  return {encoded_, is_hit, piece_ms[prompt], piece_ms[sheet], piece_ms[guide], piece_ms[sound], piece_ms[cond_video],
+          piece_ms[cond_audio]};
 }
 
 }

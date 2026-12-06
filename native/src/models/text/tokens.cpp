@@ -134,6 +134,7 @@ Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets, std:
       label.replace(at, 2, std::to_string(i + 1));
     append_text(out, tokenizer, label);
     append_vision(out, sheets[i], spans);
+    out.span_is_video.push_back(0);
   }
   fill_positions(out, spans, 0, 0.f);
   return out;
@@ -143,9 +144,18 @@ Tokens present(const Tokenizer& tokenizer, const Picture& sheet, std::string_vie
   return present(tokenizer, std::span(&sheet, 1), picture_label);
 }
 
-Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position) {
+Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position,
+               int first_picture_index, std::string_view picture_label) {
   Tokens out;
   std::vector<std::pair<int, int>> spans;
+  for (std::size_t i = 0; i < clip.keyframes.size(); ++i) {
+    std::string label(picture_label);
+    if (const std::size_t at = label.find("%d"); at != std::string::npos)
+      label.replace(at, 2, std::to_string(first_picture_index + int(i)));
+    append_text(out, tokenizer, label);
+    append_vision(out, clip.keyframes[i], spans);
+    out.span_is_video.push_back(0);
+  }
   if (clip.has_soundtrack) append_text(out, tokenizer, "<Audio 1>: ");
   if (!clip.guide.empty()) {
     append_text(out, tokenizer, "<Video 1>: ");
@@ -158,6 +168,7 @@ Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, fl
       std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", (t0 + t1) / 2.0);
       append_text(out, tokenizer, ts_buf);
       append_vision(out, clip.guide[i], spans);
+      out.span_is_video.push_back(1);
     }
   }
 

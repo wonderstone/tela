@@ -48,8 +48,11 @@ struct HttpRequest {
 struct RenderJob {
   std::vector<std::string> refs, options;
   std::string prompt, prompt_neg, size, audio, sampler, out;
+  std::string first_frame, last_frame, cond_video, cond_audio;
   float cfg = 0.0f;
   int width = 0, height = 0, frames = 0;
+  int cond_frames = 0, cond_frame_idx = 0;
+  bool cond_tail = false;
   std::uint64_t seed = 0;
 };
 
@@ -211,7 +214,11 @@ inline void write_output_media(const h3_outputs& outputs, const std::filesystem:
 inline h3_inputs build_inputs(const engine::Clip& clip, const std::vector<h3_picture>& sheet_views,
                               const std::string& prompt, bool has_external_audio, const engine::Pcm& sound,
                               int width, int height, int frames, std::uint64_t seed,
-                              const std::string& prompt_neg = {}, float cfg_scale = 0.0f) {
+                              const std::string& prompt_neg = {}, float cfg_scale = 0.0f,
+                              const engine::Picture* first_frame = nullptr,
+                              const engine::Picture* last_frame = nullptr,
+                              const engine::Clip* cond_video = nullptr, int cond_frame_idx = 0,
+                              const engine::Pcm* cond_audio = nullptr) {
   h3_inputs in{};
   if (!clip.frames.empty() && clip.count > 0) {
     in.guide = clip.frames.data(), in.guide_frames = clip.count, in.guide_width = clip.width, in.guide_height = clip.height, in.guide_fps = 24.f;
@@ -225,6 +232,30 @@ inline h3_inputs build_inputs(const engine::Clip& clip, const std::vector<h3_pic
   in.audio = pcm.empty() ? nullptr : pcm.data(), in.audio_samples = int(pcm.size() / 2);
   in.audio_rate = has_external_audio ? sound.rate : clip.audio_rate, in.audio_channels = 2;
   in.width = width, in.height = height, in.frames = frames, in.seed = seed;
+  if (first_frame && !first_frame->rgb.empty() && first_frame->width > 0 && first_frame->height > 0) {
+    in.first_frame = first_frame->rgb.data();
+    in.first_frame_width = first_frame->width;
+    in.first_frame_height = first_frame->height;
+  }
+  if (last_frame && !last_frame->rgb.empty() && last_frame->width > 0 && last_frame->height > 0) {
+    in.last_frame = last_frame->rgb.data();
+    in.last_frame_width = last_frame->width;
+    in.last_frame_height = last_frame->height;
+  }
+  if (cond_video && !cond_video->frames.empty() && cond_video->count > 0) {
+    in.cond_video = cond_video->frames.data();
+    in.cond_frames = cond_video->count;
+    in.cond_width = cond_video->width;
+    in.cond_height = cond_video->height;
+    in.cond_fps = 24.f;
+    in.cond_frame_idx = cond_frame_idx;
+  }
+  if (cond_audio && !cond_audio->samples.empty() && cond_audio->count > 0) {
+    in.cond_audio = cond_audio->samples.data();
+    in.cond_audio_samples = cond_audio->count;
+    in.cond_audio_rate = cond_audio->rate;
+    in.cond_audio_channels = 2;
+  }
   return in;
 }
 
@@ -363,6 +394,22 @@ inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   if (auto v = r.opt_int("window_overlap", 0, INT_MAX)) job.options.push_back("window_overlap=" + std::to_string(*v));
   r.fwd_str("window_rope", "\"local\" or \"global\"", job.options);
   r.fwd_str("window_blend", "\"auto\", \"average\", or \"pin\"", job.options);
+  if (auto s = r.opt_str("first_frame", "a path string")) job.first_frame = std::move(*s);
+  if (auto s = r.opt_str("last_frame", "a path string")) job.last_frame = std::move(*s);
+  if (auto s = r.opt_str("cond_video", "a path string")) job.cond_video = std::move(*s);
+  if (auto v = r.opt_int("cond_frames", 0, INT_MAX)) job.cond_frames = *v;
+  if (auto v = r.opt_int("cond_frame_idx", -9999, 9999)) job.cond_frame_idx = *v;
+  if (const auto* v = r.field("cond_tail")) {
+    if (!v->is_boolean()) throw std::runtime_error("'cond_tail' must be a boolean");
+    job.cond_tail = v->get<bool>();
+  }
+  if (auto s = r.opt_str("cond_audio", "a path string")) job.cond_audio = std::move(*s);
+  if (job.cond_frames > 0 && job.cond_video.empty())
+    throw std::runtime_error("'cond_frames' requires non-empty 'cond_video'");
+  if (job.cond_tail && job.cond_video.empty())
+    throw std::runtime_error("'cond_tail' requires non-empty 'cond_video'");
+  if (job.cond_tail && job.cond_frames <= 0)
+    throw std::runtime_error("'cond_tail' requires positive 'cond_frames'");
 }
 
 }

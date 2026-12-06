@@ -81,6 +81,27 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
     if (std::abs(in.guide_fps - fps) > 1e-3)
       refuse("the guide is " + std::to_string(in.guide_fps) + " fps, the engine renders at 24");
   }
+  const bool has_first_frame =
+      in.first_frame != nullptr || in.first_frame_width > 0 || in.first_frame_height > 0;
+  if (has_first_frame && (!in.first_frame || std::min(in.first_frame_width, in.first_frame_height) <= 0))
+    refuse("first_frame needs pixels and a positive size");
+  const bool has_last_frame =
+      in.last_frame != nullptr || in.last_frame_width > 0 || in.last_frame_height > 0;
+  if (has_last_frame && (!in.last_frame || std::min(in.last_frame_width, in.last_frame_height) <= 0))
+    refuse("last_frame needs pixels and a positive size");
+  const bool has_cond_video =
+      in.cond_video != nullptr || in.cond_frames > 0 || in.cond_width > 0 || in.cond_height > 0;
+  if (has_cond_video) {
+    if (!in.cond_video || in.cond_frames < 1 || std::min(in.cond_width, in.cond_height) <= 0)
+      refuse("cond_video needs at least 1 frame of a positive size");
+    if (in.cond_fps > 0.f && std::abs(in.cond_fps - fps) > 1e-3f)
+      refuse("cond_video is " + std::to_string(in.cond_fps) + " fps, the engine renders at 24");
+  }
+  const bool has_cond_audio =
+      in.cond_audio != nullptr || in.cond_audio_samples > 0 || in.cond_audio_rate > 0 || in.cond_audio_channels > 0;
+  if (has_cond_audio && (!in.cond_audio || in.cond_audio_samples <= 0 || in.cond_audio_rate <= 0 ||
+                         in.cond_audio_channels < 1 || in.cond_audio_channels > 2))
+    refuse("cond_audio needs positive samples, sample rate, and one or two channels");
   const std::vector<h3_picture> pics = input_sheets(in);
   for (std::size_t i = 0; i < pics.size(); ++i) {
     if (std::min(pics[i].width, pics[i].height) <= 0)
@@ -98,15 +119,29 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
     while (g.frames % 17 != 5) ++g.frames;
   } else {
     g.frames = has_guide ? clip_frames(in.guide_frames) : 73;
+    if (has_cond_video && in.cond_frames > g.frames) {
+      g.frames = std::max(5, in.cond_frames);
+      while (g.frames % 17 != 5) ++g.frames;
+    }
   }
+  if (g.frames == 1 && (has_first_frame || has_last_frame || has_cond_video || has_cond_audio))
+    refuse("first_frame, last_frame, cond_video, and cond_audio require video renders with frames >= 5");
+  g.cond_keyframe_count = (has_first_frame ? 1 : 0) + (has_last_frame ? 1 : 0);
+
   if (in.width || in.height) {
     if (in.width % canvas_multiple || in.height % canvas_multiple || std::min(in.width, in.height) <= 0)
       refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
     g.width = in.width, g.height = in.height;
+  } else if (has_first_frame) {
+    std::tie(g.width, g.height) = fit_mp(in.first_frame_width, in.first_frame_height, settings.megapixels, canvas_multiple);
   } else if (has_guide) {
     std::tie(g.width, g.height) = fit_mp(in.guide_width, in.guide_height, settings.megapixels, canvas_multiple);
+  } else if (has_cond_video) {
+    std::tie(g.width, g.height) = fit_mp(in.cond_width, in.cond_height, settings.megapixels, canvas_multiple);
   } else if (!pics.empty()) {
     std::tie(g.width, g.height) = fit_mp(pics[0].width, pics[0].height, settings.megapixels, canvas_multiple);
+  } else if (has_last_frame) {
+    std::tie(g.width, g.height) = fit_mp(in.last_frame_width, in.last_frame_height, settings.megapixels, canvas_multiple);
   } else if (g.frames == 1) {
     std::tie(g.width, g.height) = fit_mp(1, 1, settings.megapixels, canvas_multiple);
   } else {
@@ -114,6 +149,20 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
   }
   g.video_t = latent_frames(g.frames);
   g.audio_t = (g.frames == 1) ? 0 : int(std::nearbyint(g.frames / fps * audio_hz));
+
+  if (has_cond_video && g.frames >= 5) {
+    const int eff = (in.cond_frames < 5) ? 1 : clip_frames(in.cond_frames);
+    const int idx = (in.cond_frame_idx >= 0) ? in.cond_frame_idx : (g.frames + in.cond_frame_idx);
+    if (idx < 0 || idx + eff > g.frames)
+      refuse("cond_video (" + std::to_string(eff) + " frames at frame_idx " + std::to_string(in.cond_frame_idx) +
+             ") exceeds target " + std::to_string(g.frames) + " frames");
+    if (has_first_frame && idx == 0)
+      refuse("cannot combine first_frame with cond_video anchored at frame 0");
+    if (has_last_frame && idx + eff > g.frames - 1)
+      refuse("cannot combine last_frame with cond_video overlapping final frame");
+    g.cond_video_frames = eff;
+    g.cond_video_frame_idx = idx;
+  }
 
   if (has_guide && g.frames >= 5) {
     g.guide_frames = clip_frames(std::min(in.guide_frames, g.frames));
@@ -148,6 +197,13 @@ Geometry geometry(const h3_inputs& in, const PackSettings& settings) {
     g.sound_samples = int((std::int64_t(g.sound_cut) * audio_vae_rate + in.audio_rate - 1) / in.audio_rate);
     g.reference_t = g.sound_samples / samples_per_step;
     g.reference_offset = g.sound_samples % samples_per_step / 2;
+  }
+  if (has_cond_audio && g.audio_t > 0) {
+    g.cond_audio_cut = int(std::min<double>(in.cond_audio_samples, std::nearbyint(g.frames / fps * in.cond_audio_rate)));
+    g.cond_audio_samples = int((std::int64_t(g.cond_audio_cut) * audio_vae_rate + in.cond_audio_rate - 1) / in.cond_audio_rate);
+    const int avail_steps = g.cond_audio_samples / samples_per_step;
+    if (avail_steps < 1) refuse("cond_audio is shorter than one 25 ms audio latent step");
+    g.cond_audio_t = std::min(g.audio_t, avail_steps);
   }
   return g;
 }

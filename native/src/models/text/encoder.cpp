@@ -123,29 +123,50 @@ struct Stack {
 };
 
 template <class OnVision, class OnText>
-void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, OnVision&& on_vision, OnText&& on_text) {
-  if (!vision_keep.empty() && vision_keep.size() != t.vision.size())
-    throw std::runtime_error("text encoder: vision_keep size " + std::to_string(vision_keep.size()) +
-                             " != vision tokens " + std::to_string(t.vision.size()));
+void walk_tokens(const Tokens& t, std::span<const std::uint8_t> vision_keep, bool default_is_video,
+                 bool keep_video_only, OnVision&& on_vision, OnText&& on_text) {
+  std::size_t g = 0, rem = 0, k = 0;
+  auto advance_span = [&] {
+    while (g < t.grids.size() && rem == 0) {
+      rem = std::size_t(t.grids[g].h / merge) * std::size_t(t.grids[g].w / merge);
+      if (rem == 0) ++g;
+    }
+  };
   for (std::size_t r = 0, v = 0; r < t.ids.size(); ++r) {
     if (v < t.vision.size() && t.vision[v] == int(r)) {
-      on_vision(r, vision_keep.empty() || vision_keep[v] != 0);
+      advance_span();
+      if (g >= t.grids.size()) throw std::runtime_error("text encoder: vision tokens exceed grid spans");
+      const bool span_vid = t.span_is_video.empty() ? default_is_video : (t.span_is_video[g] != 0);
+      const bool use_mask = !vision_keep.empty() && (!keep_video_only || span_vid);
+      bool keep = true;
+      if (use_mask) {
+        if (k >= vision_keep.size())
+          throw std::runtime_error("text encoder: vision_keep size " + std::to_string(vision_keep.size()) +
+                                   " smaller than video vision tokens");
+        keep = (vision_keep[k++] != 0);
+      }
+      on_vision(r, keep, span_vid);
       ++v;
+      if (--rem == 0) ++g;
     } else {
       on_text(r);
     }
   }
+  if (!vision_keep.empty() && k != vision_keep.size())
+    throw std::runtime_error("text encoder: vision_keep size " + std::to_string(vision_keep.size()) +
+                             " != vision tokens " + std::to_string(k));
 }
 
-void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, bool is_video,
-                 const Embeddings& embeddings, std::span<const std::uint8_t> vision_keep, const Config& cfg) {
+void append_rows(Stack& s, const Tokens& t, std::span<const Picture> static_pics, std::span<const Picture> video_pics,
+                 bool default_is_video, bool keep_video_only, const Embeddings& embeddings,
+                 std::span<const std::uint8_t> vision_keep, const Config& cfg) {
   const int base = s.rows;
   const auto table = rope(t, cfg);
   const std::size_t pairs = std::size_t(cfg.head_dim / 2);
   int kept = 0;
   walk_tokens(
-      t, vision_keep,
-      [&](std::size_t r, bool keep) {
+      t, vision_keep, default_is_video, keep_video_only,
+      [&](std::size_t r, bool keep, bool) {
         if (!keep) { s.vision.push_back(-1); return; }
         s.vision.push_back(base + kept++);
         s.rope.insert(s.rope.end(), table.begin() + r * pairs, table.begin() + (r + 1) * pairs);
@@ -155,36 +176,50 @@ void append_rows(Stack& s, const Tokens& t, std::span<const Picture> pictures, b
         embeddings.append(t.ids[r], s.embeds);
         s.rope.insert(s.rope.end(), table.begin() + r * pairs, table.begin() + (r + 1) * pairs);
       });
+  std::size_t stat_idx = 0, vid_idx = 0;
   for (std::size_t g = 0; g < t.grids.size(); ++g) {
-    if (!is_video) {
-      s.spans.push_back({pictures[g], pictures[g], t.grids[g]});
+    const bool span_vid = t.span_is_video.empty() ? default_is_video : (t.span_is_video[g] != 0);
+    if (!span_vid) {
+      if (stat_idx >= static_pics.size()) throw std::runtime_error("text encoder: missing static picture for vision span");
+      s.spans.push_back({static_pics[stat_idx], static_pics[stat_idx], t.grids[g]});
+      ++stat_idx;
     } else {
-      s.spans.push_back({pictures[std::min(2 * g, pictures.size() - 1)],
-                         pictures[std::min(2 * g + 1, pictures.size() - 1)], t.grids[g]});
+      if (video_pics.empty()) throw std::runtime_error("text encoder: missing guide frames for video vision span");
+      s.spans.push_back({video_pics[std::min(2 * vid_idx, video_pics.size() - 1)],
+                         video_pics[std::min(2 * vid_idx + 1, video_pics.size() - 1)], t.grids[g]});
+      ++vid_idx;
     }
   }
   s.rows += kept;
 }
 
-std::vector<std::uint8_t> filter_tags(const Tokens& t, std::span<const std::uint8_t> vision_keep) {
+std::vector<std::uint8_t> filter_tags(const Tokens& t, std::span<const std::uint8_t> vision_keep,
+                                      bool default_is_video, bool keep_video_only) {
   if (vision_keep.empty()) return t.tags;
   std::vector<std::uint8_t> out;
   out.reserve(t.tags.size());
   walk_tokens(
-      t, vision_keep,
-      [&](std::size_t r, bool keep) { if (keep) out.push_back(t.tags[r]); },
+      t, vision_keep, default_is_video, keep_video_only,
+      [&](std::size_t r, bool keep, bool) { if (keep) out.push_back(t.tags[r]); },
       [&](std::size_t r) { out.push_back(t.tags[r]); });
   return out;
 }
 
-void kept_vision_meta(const Tokens& t, std::span<const std::uint8_t> vision_keep, int offset,
-                      std::vector<std::int32_t>& vision_rows_out, int* after_last_vision_end = nullptr) {
-  int kept = 0, last_ve = -1;
+void kept_vision_meta(const Tokens& t, std::span<const std::uint8_t> vision_keep, bool default_is_video,
+                      bool keep_video_only, int offset, std::vector<std::int32_t>& vision_rows_out,
+                      int* after_last_vision_end = nullptr, int* non_video_kept = nullptr) {
+  int kept = 0, last_ve = -1, non_vid = 0;
   walk_tokens(
-      t, vision_keep,
-      [&](std::size_t, bool keep) { if (keep) vision_rows_out.push_back(offset + kept++); },
+      t, vision_keep, default_is_video, keep_video_only,
+      [&](std::size_t, bool keep, bool span_vid) {
+        if (keep) {
+          vision_rows_out.push_back(offset + kept++);
+          if (!span_vid) ++non_vid;
+        }
+      },
       [&](std::size_t r) { if (t.ids[r] == vision_end) last_ve = kept; ++kept; });
   if (after_last_vision_end) *after_last_vision_end = last_ve + 1;
+  if (non_video_kept) *non_video_kept = non_vid;
 }
 
 std::vector<std::uint8_t> build_prefix_vkeep(std::span<const Picture> sheets, const Tokens& head) {
@@ -697,9 +732,9 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
 
   const Tokens head = sheets.empty() ? Tokens{} : present(e.tokenizer, sheets, picture_label);
   const std::vector<std::uint8_t> prefix_vkeep = sheets.empty() ? std::vector<std::uint8_t>{} : build_prefix_vkeep(sheets, head);
-  const std::vector<std::uint8_t> prefix_tags = filter_tags(head, prefix_vkeep);
+  const std::vector<std::uint8_t> prefix_tags = filter_tags(head, prefix_vkeep, false, false);
   std::vector<std::int32_t> prefix_vrows;
-  kept_vision_meta(head, prefix_vkeep, 0, prefix_vrows);
+  kept_vision_meta(head, prefix_vkeep, false, false, 0, prefix_vrows);
 
   const std::vector<std::pair<int, int>> head_grids = extract_grids(head);
   const std::uint64_t head_digest = sheets.empty() ? 0ull : sheet_pixel_digest(sheets);
@@ -724,9 +759,10 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
   clip_tags.reserve(clips.size());
   int widest = 0;
   bool any_capture = false;
+  const int kf_start_index = int(sheets.size()) + 1;
   for (const Clip& c : clips) {
-    tokens.push_back(present(e.tokenizer, c, int(head.ids.size()), head.next));
-    clip_tags.push_back(filter_tags(tokens.back(), c.vision_keep));
+    tokens.push_back(present(e.tokenizer, c, int(head.ids.size()), head.next, kf_start_index, picture_label));
+    clip_tags.push_back(filter_tags(tokens.back(), c.vision_keep, true, true));
     widest = std::max(widest, int(clip_tags.back().size()));
     any_capture = any_capture || c.capture_saliency;
   }
@@ -744,18 +780,19 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
     const bool computes_prefix = first == 0 && !is_cached;
     Stack s;
     if (computes_prefix) {
-      append_rows(s, head, sheets, false, table, prefix_vkeep, cfg);
+      append_rows(s, head, sheets, {}, false, false, table, prefix_vkeep, cfg);
       s.prefix_rows = s.rows;
     }
     s.segments.push_back(0);
     for (std::size_t c = first; c < std::min(first + step, clips.size()); ++c) {
-      append_rows(s, tokens[c], clips[c].guide, true, table, clips[c].vision_keep, cfg);
+      append_rows(s, tokens[c], clips[c].keyframes, clips[c].guide, true, true, table, clips[c].vision_keep, cfg);
       s.segments.push_back(s.rows - s.prefix_rows);
     }
     std::vector<std::int32_t> clip_vrows;
+    int kf_vkept = 0;
     if (clips[first].capture_saliency) {
       int prompt_begin = 0;
-      kept_vision_meta(tokens[first], clips[first].vision_keep, out.prefix.rows, clip_vrows, &prompt_begin);
+      kept_vision_meta(tokens[first], clips[first].vision_keep, true, true, out.prefix.rows, clip_vrows, &prompt_begin, &kf_vkept);
       s.capture_saliency = true;
       s.capture_prompt_begin = prompt_begin;
       s.capture_clip_rows = int(clip_tags[first].size());
@@ -773,7 +810,7 @@ Batch encode(Encoder& e, std::span<const Picture> sheets, std::span<const Clip> 
         p.attn_l24 = pass.attn_l24;
         p.attn_l40 = pass.attn_l40;
         p.vision_rows = prefix_vrows;
-        p.sheet_vision_count = int(prefix_vrows.size());
+        p.sheet_vision_count = int(prefix_vrows.size()) + kf_vkept;
         p.vision_rows.insert(p.vision_rows.end(), clip_vrows.begin(), clip_vrows.end());
       }
       out.prompts.push_back(std::move(p));
@@ -803,7 +840,7 @@ Qwen21Encoded encode_qwen21(Encoder& e, std::string_view prompt, std::span<const
 
   Stack s;
   s.segments.push_back(0);
-  append_rows(s, qt.tokens, refs, false, table, {}, cfg);
+  append_rows(s, qt.tokens, refs, {}, false, false, table, {}, cfg);
   s.segments.push_back(s.rows);
 
   std::vector<__nv_bfloat16> dummy_kv;

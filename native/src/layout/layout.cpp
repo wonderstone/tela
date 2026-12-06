@@ -100,7 +100,7 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   } else if (guide_n == 0) {
     layout.ref_video_begin = next[int(Group::sheet)];
     layout.ref_video_end = layout.ref_video_begin + sheet_n;
-  } else if (sheet_n == 0) {
+  } else {
     layout.ref_video_begin = next[int(Group::guide)];
     layout.ref_video_end = layout.ref_video_begin + guide_n;
   }

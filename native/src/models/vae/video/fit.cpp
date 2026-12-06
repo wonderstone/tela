@@ -199,4 +199,45 @@ std::vector<std::uint8_t> resize_frames_lanczos(const std::uint8_t* frames, int 
   return out;
 }
 
+std::vector<std::uint8_t> fit_frames_center_crop(const std::uint8_t* frames, int count, int width, int height,
+                                                 int out_w, int out_h) {
+  if (count <= 0) throw std::invalid_argument("vae fit: frame count must be positive");
+  check_dims(width, height, out_w, out_h, "center_crop");
+  if (width == out_w && height == out_h) {
+    const std::size_t bytes = std::size_t(count) * height * width * k_rgb_channels;
+    return std::vector<std::uint8_t>(frames, frames + bytes);
+  }
+  const double old_aspect = double(width) / double(height);
+  const double new_aspect = double(out_w) / double(out_h);
+  int x = 0, y = 0;
+  if (old_aspect > new_aspect) {
+    x = std::clamp(int(std::llround((double(width) - double(width) * (new_aspect / old_aspect)) / 2.0)), 0, (width - 1) / 2);
+  } else if (old_aspect < new_aspect) {
+    y = std::clamp(int(std::llround((double(height) - double(height) * (old_aspect / new_aspect)) / 2.0)), 0, (height - 1) / 2);
+  }
+  const int crop_w = width - 2 * x;
+  const int crop_h = height - 2 * y;
+  const std::size_t in_stride = std::size_t(height) * width * k_rgb_channels;
+  const std::size_t crop_stride = std::size_t(crop_h) * crop_w * k_rgb_channels;
+  const std::size_t out_stride = std::size_t(out_h) * out_w * k_rgb_channels;
+  const LanczosPlan plan = make_lanczos_plan(crop_w, crop_h, out_w, out_h);
+  std::vector<std::uint8_t> out(std::size_t(count) * out_stride);
+  const bool parallel_rows = (count == 1);
+  parallel_for(count, [&](int f) {
+    const std::uint8_t* src = frames + std::size_t(f) * in_stride;
+    if (x == 0 && y == 0) {
+      std::vector<std::uint8_t> mid;
+      lanczos_into(src, plan, out.data() + std::size_t(f) * out_stride, mid, parallel_rows);
+      return;
+    }
+    std::vector<std::uint8_t> cropped(crop_stride), mid;
+    for (int row = 0; row < crop_h; ++row) {
+      const std::uint8_t* srow = src + (std::size_t(y + row) * width + x) * k_rgb_channels;
+      std::copy(srow, srow + std::size_t(crop_w) * k_rgb_channels, cropped.data() + std::size_t(row) * crop_w * k_rgb_channels);
+    }
+    lanczos_into(cropped.data(), plan, out.data() + std::size_t(f) * out_stride, mid, parallel_rows);
+  });
+  return out;
+}
+
 }

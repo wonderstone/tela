@@ -23,7 +23,7 @@ struct Pcm {
   int count = 0, rate = 0;
 };
 
-Clip read_clip(const std::filesystem::path& video, int max_frames = 0);
+Clip read_clip(const std::filesystem::path& video, int max_frames = 0, bool from_tail = false);
 Picture read_picture(const std::filesystem::path& image);
 
 Pcm read_pcm(const std::filesystem::path& file);

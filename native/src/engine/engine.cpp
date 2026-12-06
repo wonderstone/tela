@@ -279,10 +279,10 @@ Codecs& ensure_codecs(h3_engine& e) {
 
 Cache make_cache(h3_engine& e) {
   Encoders encoders{
-      .prepare = [&e](const h3_inputs& in, const Geometry& g, bool np, bool nsh, bool ng, bool ns) {
+      .prepare = [&e](const h3_inputs& in, const Geometry& g, bool np, bool nsh, bool ng, bool ns, bool ncv, bool nca) {
         Codecs& codecs = ensure_codecs(e);
         const int pf = (e.active_prompt_frames > 0) ? std::min(g.guide_frames, e.active_prompt_frames) : g.guide_frames;
-        const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns);
+        const std::size_t need = codecs.encode_scratch_bytes(g, np, nsh, ng, ns, ncv, nca);
         const std::size_t floor = np ? ((std::size_t(2200) << 20) + std::size_t(pf / 24) * (std::size_t(40) << 20)) : 0;
         ensure_vram(e, std::max(need, floor), std::size_t(512) << 20);
         codecs.start_prep(in, g, ng, ns);
@@ -296,6 +296,8 @@ Cache make_cache(h3_engine& e) {
       .sheets = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sheets(in, g, e.model.arena, e.stream); },
       .guide = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_guide(in, g, e.model.arena, e.stream); },
       .sound = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_sound(in, g, e.model.arena, e.stream); },
+      .cond_video = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_cond_video(in, g, e.model.arena, e.stream); },
+      .cond_audio = [&e](const h3_inputs& in, const Geometry& g) { return ensure_codecs(e).encode_cond_audio(in, g, e.model.arena, e.stream); },
   };
   return Cache(identity_of(e.options), std::move(encoders));
 }
@@ -484,6 +486,17 @@ void check_inputs(const h3_inputs& in) {
         throw std::runtime_error(sheets.size() == 1 ? "inputs: the sheet is missing or empty"
                                                     : "inputs: sheet " + std::to_string(i + 1) + " is missing or empty");
   }
+  if ((in.first_frame || in.first_frame_width > 0 || in.first_frame_height > 0) &&
+      (!in.first_frame || in.first_frame_width <= 0 || in.first_frame_height <= 0))
+    throw std::runtime_error("inputs: first_frame is missing or empty");
+  if ((in.last_frame || in.last_frame_width > 0 || in.last_frame_height > 0) &&
+      (!in.last_frame || in.last_frame_width <= 0 || in.last_frame_height <= 0))
+    throw std::runtime_error("inputs: last_frame is missing or empty");
+  if ((in.cond_video || in.cond_frames > 0 || in.cond_width > 0 || in.cond_height > 0) &&
+      (!in.cond_video || in.cond_frames <= 0 || in.cond_width <= 0 || in.cond_height <= 0))
+    throw std::runtime_error("inputs: cond_video is missing or empty");
+  if (in.cond_audio && (in.cond_audio_samples <= 0 || in.cond_audio_rate <= 0 || in.cond_audio_channels <= 0))
+    throw std::runtime_error("inputs: cond_audio has no samples, rate or channels");
   if (!in.prompt) throw std::runtime_error("inputs: the prompt is missing");
   if (in.audio && (in.audio_samples <= 0 || in.audio_rate <= 0 || in.audio_channels <= 0))
     throw std::runtime_error("inputs: the audio has no samples, rate or channels");
@@ -678,6 +691,12 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
   if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
     throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  const bool has_hard_cond =
+      (s.eff.first_frame != nullptr && s.eff.first_frame_width > 0 && s.eff.first_frame_height > 0) ||
+      (s.eff.last_frame != nullptr && s.eff.last_frame_width > 0 && s.eff.last_frame_height > 0) ||
+      s.geometry.cond_video_frames > 0 || s.geometry.cond_audio_t > 0;
+  if (s.wplan.is_windowed() && has_hard_cond)
+    throw std::runtime_error("pack_windows: first_frame/last_frame/cond_video/cond_audio require single-pass mode; increase --window-frames or --vram-budget");
 
   ScopeGuard finish_codecs{[&] { e.active_gazes = nullptr; e.active_prompt_frames = 0; codecs.finish_encode(); }};
   s.cond = encode_conditioning(e, s, codecs, out);
@@ -718,11 +737,12 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
 
   if (!s.wplan.is_windowed()) {
     const AudioMode dec_audio_mode = s.decode_audio ? s.eff_pack.audio_mode : AudioMode::none;
+    const bool dec_partial_forced = is_partial_forced_cond_audio(in, s.geometry, dec_audio_mode);
     const std::size_t stage_bytes =
         (in.request || !s.request.dwd_adapter.empty())
             ? 0
             : ensure_codecs(e).decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
-                                                    s.request.audio_t, dec_audio_mode);
+                                                    s.request.audio_t, dec_audio_mode, dec_partial_forced);
     model::prepare(e.model, s.request, s.eff_attn, stage_bytes, e.stream);
     CUDA_CHECK(cudaStreamSynchronize(e.stream));
     out.restore_ms = since_ms(mark);
@@ -747,10 +767,14 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
 void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   Codecs& codecs = ensure_codecs(e);
   const AudioMode dec_audio_mode = s.decode_audio ? s.eff_pack.audio_mode : AudioMode::none;
+  const bool dec_partial_forced = is_partial_forced_cond_audio(s.eff, s.geometry, dec_audio_mode);
   const std::size_t decode_scratch =
       e.result.dwd_frames.empty()
-          ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t, dec_audio_mode)
-          : ((dec_audio_mode == AudioMode::generate && s.request.audio_t > 0) ? (std::size_t(512) << 20) : 0);
+          ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
+                                        dec_audio_mode, dec_partial_forced)
+          : (((dec_audio_mode == AudioMode::generate || dec_partial_forced) && s.request.audio_t > 0)
+                 ? (std::size_t(512) << 20)
+                 : 0);
   if (decode_scratch > e.model.arena.capacity())
     ensure_vram(e, decode_scratch, std::size_t(256) << 20, "decode_vram");
   if (s.relay.fn) {
@@ -903,16 +927,18 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
 
   Codecs& codecs = ensure_codecs(e);
   const AudioMode s2_audio_mode = (s1.geometry.audio_t <= 0) ? AudioMode::none : s1.eff_pack.audio_mode;
+  const bool s2_partial_forced = is_partial_forced_cond_audio(in, s1.geometry, s2_audio_mode);
+  const bool s2_gen_audio = (s2_audio_mode == AudioMode::generate || s2_partial_forced);
   const std::size_t expected_audio_floats =
       std::size_t(model::audio_in) * model::audio_streams * std::size_t(std::max(0, s1.geometry.audio_t));
-  const bool reuse_s1_audio_latent = (s2_audio_mode == AudioMode::generate && s1.geometry.audio_t > 0 &&
-                                      s1_audio_latent.size() == expected_audio_floats);
+  const bool reuse_s1_audio_latent =
+      (s2_gen_audio && s1.geometry.audio_t > 0 && s1_audio_latent.size() == expected_audio_floats);
   if (reuse_s1_audio_latent && s1.request.audio_scale != 1.f && s1.request.audio_scale != 0.f) {
     const float inv = 1.f / s1.request.audio_scale;
     for (float& v : s1_audio_latent) v *= inv;
   }
   const bool need_audio_enc =
-      (!reuse_s1_audio_latent && s2_audio_mode == AudioMode::generate && s1.geometry.audio_t > 0 && !s1_audio.empty());
+      (!reuse_s1_audio_latent && s2_gen_audio && s1.geometry.audio_t > 0 && !s1_audio.empty());
 
   const auto enc2_t0 = Clock::now();
   ensure_vram(e, codecs.stage2_encode_scratch_bytes(frame_count, h2, w2, need_audio_enc ? s1.geometry.audio_t : 0),
@@ -946,11 +972,23 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
 
   const Encoded* s2_cond_ptr = &s1.cond.source();
   std::optional<Encoded> s2_cfg_owner;
+  const bool has_cond_visual =
+      (in.first_frame != nullptr && in.first_frame_width > 0 && in.first_frame_height > 0) ||
+      (in.last_frame != nullptr && in.last_frame_width > 0 && in.last_frame_height > 0) ||
+      (s1.geometry.cond_video_frames > 0 && in.cond_video != nullptr);
+  if (has_cond_visual) {
+    s2_cfg_owner = *s2_cond_ptr;
+    CondVideoEncoded cv2 = codecs.encode_cond_video(s2.eff, s2.geometry, e.model.arena, e.stream);
+    s2_cfg_owner->first_frame = std::move(cv2.first_frame);
+    s2_cfg_owner->cond_video = std::move(cv2.cond_video);
+    s2_cfg_owner->last_frame = std::move(cv2.last_frame);
+    s2_cond_ptr = &*s2_cfg_owner;
+  }
   if (s2.eff.cfg_scale > 1.0f && s2_cond_ptr->prompt_neg.states.empty()) {
     h3_inputs neg_in = s2.eff;
     neg_in.prompt = s2.eff.prompt_neg ? s2.eff.prompt_neg : "";
     ensure_vram(e, codecs.encode_scratch_bytes(s1.geometry, true, false, false, false), std::size_t(512) << 20);
-    s2_cfg_owner = *s2_cond_ptr;
+    if (!s2_cfg_owner) s2_cfg_owner = *s2_cond_ptr;
     s2_cfg_owner->prompt_neg = codecs.encode_prompt(
         neg_in, s1.geometry, e.model.arena, e.stream, e.options.is_cache,
         (s1.cond.gazes && e.options.codec_opsd.is_vlm_drop) ? &*s1.cond.gazes : nullptr, false, picture_label_of(e));
@@ -1029,7 +1067,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (s.eff.frames == 0 && (e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)) s.eff.frames = 1;
   if (s.eff.cfg_scale <= 0.f && e.options.cfg_scale > 0.f) s.eff.cfg_scale = e.options.cfg_scale;
   if (!s.eff.prompt_neg && !e.options.prompt_neg.empty()) s.eff.prompt_neg = e.options.prompt_neg.c_str();
-  if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode) s.eff_pack.audio_mode = AudioMode::generate;
+  if (s.eff_pack.audio_mode == AudioMode::forced && !s.eff.audio && !e.options.has_explicit_audio_mode)
+    s.eff_pack.audio_mode = AudioMode::generate;
   if (s.eff_pack.audio_mode == AudioMode::none) s.eff.audio = nullptr, s.eff.audio_samples = s.eff.audio_rate = s.eff.audio_channels = 0;
 
   if (e.progress_fn) {

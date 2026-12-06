@@ -418,8 +418,21 @@ Prompt Codecs::encode_prompt(const h3_inputs& in, const Geometry& g, Arena& aren
         g.guide_width, g.guide_height);
   }
 
+  std::vector<Impl::PrefixSheet> kf_fitted;
+  if (in.first_frame != nullptr && in.first_frame_width > 0 && in.first_frame_height > 0 && g.width > 0 && g.height > 0) {
+    kf_fitted.push_back(
+        {g.width, g.height, vae::fit_sheet(in.first_frame, in.first_frame_width, in.first_frame_height, g.width, g.height)});
+  }
+  if (in.last_frame != nullptr && in.last_frame_width > 0 && in.last_frame_height > 0 && g.width > 0 && g.height > 0) {
+    kf_fitted.push_back(
+        {g.width, g.height,
+         vae::fit_frames_center_crop(in.last_frame, 1, in.last_frame_width, in.last_frame_height, g.width, g.height)});
+  }
+
   text_encoder::Clip clip;
   clip.prompt = in.prompt;
+  clip.keyframes.reserve(kf_fitted.size());
+  for (const auto& kf : kf_fitted) clip.keyframes.push_back({kf.rgb.data(), kf.height, kf.width, {}});
   clip.has_soundtrack = (in.audio != nullptr && g.sound_cut > 0);
   clip.capture_saliency = capture_saliency;
   if (sampled_count > 0) {
@@ -573,8 +586,61 @@ Sound Codecs::encode_pcm_audio(std::span<const float> stereo_pcm, int sample_rat
   return Sound{{}, std::move(latent), 0, tgt_crop.steps};
 }
 
+CondVideoEncoded Codecs::encode_cond_video(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
+  CondVideoEncoded out;
+  const bool has_ff = (in.first_frame != nullptr && in.first_frame_width > 0 && in.first_frame_height > 0);
+  const bool has_lf = (in.last_frame != nullptr && in.last_frame_width > 0 && in.last_frame_height > 0);
+  const bool has_cv = (g.cond_video_frames > 0 && in.cond_video != nullptr);
+  if (!has_ff && !has_lf && !has_cv) return out;
+  if (g.width <= 0 || g.height <= 0 || g.width % 16 != 0 || g.height % 16 != 0)
+    throw std::runtime_error("encode_cond_video: target dimensions must be positive multiples of 16");
+
+  impl_->release_text_scratch();
+  vae::Encoder& enc = impl_->ensure_video_enc();
+  if (has_ff) {
+    const std::vector<std::uint8_t> rgb =
+        vae::fit_sheet(in.first_frame, in.first_frame_width, in.first_frame_height, g.width, g.height);
+    ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
+    std::vector<float> latent = enc.encode_sheet(rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+    out.first_frame = CondFrame{std::move(latent), 1, g.height / 16, g.width / 16, 0};
+  }
+  if (has_cv) {
+    const std::vector<std::uint8_t> rgb =
+        vae::fit_frames_center_crop(in.cond_video, g.cond_video_frames, in.cond_width, in.cond_height, g.width, g.height);
+    ensure_arena(arena, enc.scratch_bytes(g.cond_video_frames, g.height, g.width));
+    std::vector<float> latent =
+        (g.cond_video_frames == 1)
+            ? enc.encode_sheet(rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream)
+            : enc.encode_guide(rgb.data(), g.cond_video_frames, g.height, g.width, arena.at(0), arena.capacity(), stream);
+    out.cond_video = CondFrame{std::move(latent), latent_frames(g.cond_video_frames), g.height / 16, g.width / 16,
+                               g.cond_video_frame_idx};
+  }
+  if (has_lf) {
+    const std::vector<std::uint8_t> rgb =
+        vae::fit_frames_center_crop(in.last_frame, 1, in.last_frame_width, in.last_frame_height, g.width, g.height);
+    ensure_arena(arena, enc.scratch_bytes(1, g.height, g.width));
+    std::vector<float> latent = enc.encode_sheet(rgb.data(), g.height, g.width, arena.at(0), arena.capacity(), stream);
+    out.last_frame = CondFrame{std::move(latent), 1, g.height / 16, g.width / 16, std::max(0, g.frames - 1)};
+  }
+  impl_->release_transient_video_enc();
+  return out;
+}
+
+CondAudioEncoded Codecs::encode_cond_audio(const h3_inputs& in, const Geometry& g, Arena& arena, cudaStream_t stream) {
+  if (!in.cond_audio || g.cond_audio_cut <= 0 || g.cond_audio_t <= 0) return CondAudioEncoded{};
+  const audio_vae::Wave wave =
+      audio_vae::resample(in.cond_audio, g.cond_audio_cut, in.cond_audio_channels, in.cond_audio_rate);
+  impl_->release_text_scratch();
+  audio_vae::HostModel& aud = impl_->ensure_audio();
+  const audio_vae::Crop crop{0, g.cond_audio_t};
+  ensure_arena(arena, audio_vae::scratch_bytes(aud, crop.steps));
+  std::vector<float> latent = audio_vae::encode(aud, wave, crop, arena.at(0), stream);
+  impl_->release_transient_audio();
+  return CondAudioEncoded{std::move(latent), crop.steps};
+}
+
 std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bool need_sheet, bool need_guide,
-                                         bool need_sound) const {
+                                         bool need_sound, bool need_cond_video, bool need_cond_audio) const {
   std::size_t vae_need = 0;
   if (need_guide && g.guide_frames > 0) {
     vae_need = impl_->ensure_video_enc().scratch_bytes(g.guide_frames, g.guide_height, g.guide_width);
@@ -582,7 +648,11 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     vae::Encoder& enc = impl_->ensure_video_enc();
     for (const SheetGeometry& s : g.sheets) vae_need = std::max(vae_need, enc.scratch_bytes(1, s.height, s.width));
   }
-  if (need_sound && g.audio_t > 0) vae_need = std::max(vae_need, std::size_t(750) << 20);
+  if (need_cond_video && g.width > 0 && g.height > 0) {
+    vae_need = std::max(vae_need, impl_->ensure_video_enc().scratch_bytes(std::max(1, g.cond_video_frames), g.height, g.width));
+  }
+  if ((need_sound && g.audio_t > 0) || (need_cond_audio && g.cond_audio_t > 0))
+    vae_need = std::max(vae_need, std::size_t(750) << 20);
 
   std::size_t text_need = 0;
   if (need_prompt) {
@@ -594,7 +664,8 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     }
     const int sampled = g.guide_frames > 0 ? (g.guide_frames + 11) / 12 : 0;
     const int guide_vtokens = ((sampled + 1) / 2) * (g.guide_height / 32) * (g.guide_width / 32);
-    const int vision_rows = sheet_vtokens + guide_vtokens;
+    const int kf_vtokens = g.cond_keyframe_count * (g.height / 32) * (g.width / 32);
+    const int vision_rows = sheet_vtokens + guide_vtokens + kf_vtokens;
     const int cached_rows = sheet_vtokens > 0 ? sheet_vtokens + 16 : 0;
     const auto prec = impl_->paths.is_text_int4 ? text_encoder::WeightPrecision::int4 : text_encoder::WeightPrecision::int8;
     text_need = text_encoder::estimate_vram_bytes(prec, vision_rows + 160, vision_rows, cached_rows, impl_->vram_budget, true);
@@ -616,13 +687,14 @@ std::size_t Codecs::guide_scratch_bytes(const Geometry& g) const {
   return encode_scratch_bytes(g, true, !g.sheets.empty(), g.guide_frames > 0, false);
 }
 
-std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode) const {
+std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, AudioMode audio_mode,
+                                         bool force_audio_decode) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   std::size_t need = impl_->use_image_vae(t)
                          ? impl_->ensure_image_dec().scratch_bytes(h, w)
                          : impl_->ensure_video_dec().scratch_bytes(t, h, w);
-  if (audio_mode == AudioMode::generate && audio_t > 0)
+  if ((audio_mode == AudioMode::generate || force_audio_decode) && audio_t > 0)
     need = std::max(need, audio_vae::decode_scratch_bytes(impl_->ensure_audio_dec(), audio_t));
   return need;
 }
@@ -664,7 +736,8 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
                                 arena.at(0), arena.capacity(), stream);
   }
   if (audio_mode == AudioMode::none || request.audio_t <= 0) return out;
-  if (audio_mode == AudioMode::generate) {
+  const bool partial_forced = is_partial_forced_cond_audio(in, g, audio_mode);
+  if (audio_mode == AudioMode::generate || partial_forced) {
     audio_vae::DecoderHostModel& dec = impl_->ensure_audio_dec();
     std::vector<float> z = result.audio;
     if (request.audio_scale != 1.f && request.audio_scale != 0.f) {
@@ -676,18 +749,61 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     out.audio_rate = audio_vae::sample_rate;
     const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::sample_rate));
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
+    if (partial_forced) {
+      if (in.cond_audio_channels != 1 && in.cond_audio_channels != 2)
+        throw std::runtime_error("decode: unsupported audio channel count " + std::to_string(in.cond_audio_channels));
+      if (out.audio.size() < target_samples * 2) out.audio.resize(target_samples * 2, 0.f);
+      const int locked_max = std::min<int>(int(target_samples), g.cond_audio_t * audio_vae::step_samples);
+      int n = 0;
+      auto stitch_sample = [&](int idx, float l, float r, int blend, int blend_start) {
+        if (idx >= blend_start && blend > 0) {
+          const float t = float(idx - blend_start + 1) / float(blend + 1);
+          out.audio[2 * std::size_t(idx)] = (1.f - t) * l + t * out.audio[2 * std::size_t(idx)];
+          out.audio[2 * std::size_t(idx) + 1] = (1.f - t) * r + t * out.audio[2 * std::size_t(idx) + 1];
+        } else {
+          out.audio[2 * std::size_t(idx)] = l;
+          out.audio[2 * std::size_t(idx) + 1] = r;
+        }
+      };
+      if (in.cond_audio_rate == audio_vae::sample_rate) {
+        n = std::min(locked_max, g.cond_audio_cut);
+        const int blend = (std::size_t(n) < target_samples) ? std::min(256, n) : 0;
+        const int blend_start = n - blend;
+        for (int i = 0; i < n; ++i) {
+          const float l = in.cond_audio[in.cond_audio_channels == 2 ? 2 * std::size_t(i) : i];
+          const float r = in.cond_audio[in.cond_audio_channels == 2 ? 2 * std::size_t(i) + 1 : i];
+          stitch_sample(i, l, r, blend, blend_start);
+        }
+      } else {
+        const audio_vae::Wave w =
+            audio_vae::resample(in.cond_audio, g.cond_audio_cut, in.cond_audio_channels, in.cond_audio_rate);
+        n = std::min(locked_max, w.count);
+        const int blend = (std::size_t(n) < target_samples) ? std::min(256, n) : 0;
+        const int blend_start = n - blend;
+        for (int i = 0; i < n; ++i)
+          stitch_sample(i, w.samples[i], w.samples[std::size_t(w.count) + i], blend, blend_start);
+      }
+    }
     return out;
   }
+  const float* forced_pcm = nullptr;
+  int forced_cut = 0, forced_rate = 0, forced_channels = 0;
   if (in.audio && g.sound_cut > 0) {
-    out.audio_rate = in.audio_rate;
-    out.audio.resize(std::size_t(g.sound_cut) * 2);
-    if (in.audio_channels == 2) {
-      std::memcpy(out.audio.data(), in.audio, out.audio.size() * sizeof(float));
-    } else if (in.audio_channels == 1) {
-      for (int i = 0; i < g.sound_cut; ++i)
-        out.audio[2 * std::size_t(i)] = out.audio[2 * std::size_t(i) + 1] = in.audio[i];
+    forced_pcm = in.audio, forced_cut = g.sound_cut, forced_rate = in.audio_rate, forced_channels = in.audio_channels;
+  } else if (in.cond_audio && g.cond_audio_cut > 0) {
+    forced_pcm = in.cond_audio, forced_cut = g.cond_audio_cut, forced_rate = in.cond_audio_rate, forced_channels = in.cond_audio_channels;
+  }
+  if (forced_pcm && forced_cut > 0) {
+    out.audio_rate = forced_rate;
+    const int target_samples = std::max(forced_cut, int(std::nearbyint(out.frame_count / 24.0 * forced_rate)));
+    out.audio.assign(std::size_t(target_samples) * 2, 0.f);
+    if (forced_channels == 2) {
+      std::memcpy(out.audio.data(), forced_pcm, std::size_t(forced_cut) * 2 * sizeof(float));
+    } else if (forced_channels == 1) {
+      for (int i = 0; i < forced_cut; ++i)
+        out.audio[2 * std::size_t(i)] = out.audio[2 * std::size_t(i) + 1] = forced_pcm[i];
     } else {
-      throw std::runtime_error("decode: unsupported audio channel count " + std::to_string(in.audio_channels));
+      throw std::runtime_error("decode: unsupported audio channel count " + std::to_string(forced_channels));
     }
   }
   return out;

@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 #define H3_VERSION "0.3.0"
-#define H3_ABI_VERSION 2u
+#define H3_ABI_VERSION 3u
 
 typedef struct h3_engine h3_engine;
 
@@ -52,6 +52,17 @@ typedef struct {
   int sheet_count;
   const char* prompt_neg;  // optional negative prompt for CFG (NULL = none)
   float cfg_scale;         // <= 1.0 disables CFG (default 0)
+  // Orthogonal latent hard conditioning (optional, NULL/0 = omitted):
+  const uint8_t* first_frame;  // RGB24 [first_frame_height, first_frame_width], anchored at frame 0 (stretch)
+  int first_frame_width, first_frame_height;
+  const uint8_t* last_frame;   // RGB24 [last_frame_height, last_frame_width], anchored at frames-1 (center cover-crop)
+  int last_frame_width, last_frame_height;
+  const uint8_t* cond_video;   // RGB24 [cond_frames, cond_height, cond_width], clip anchored at cond_frame_idx (center crop)
+  int cond_frames, cond_width, cond_height;
+  float cond_fps;              // must be 24.f (or <= 0 defaults to 24.f)
+  int cond_frame_idx;          // target pixel frame index (default 0; <0 counts from end of output frames)
+  const float* cond_audio;     // PCM [cond_audio_samples, cond_audio_channels], drives Kind::cond_audio at target timeline
+  int cond_audio_samples, cond_audio_rate, cond_audio_channels;
 } h3_inputs;
 
 // Engine-owned until the next h3_render or h3_close.

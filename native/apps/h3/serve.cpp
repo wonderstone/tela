@@ -226,10 +226,26 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
   }
   const engine::Clip clip = refs.guide.empty() ? engine::Clip{} : engine::read_clip(refs.guide, max_clip_frames);
   const engine::Pcm sound = refs.audio.empty() ? engine::Pcm{} : engine::read_pcm(refs.audio);
+  const engine::Picture first_frame = job.first_frame.empty() ? engine::Picture{} : engine::read_picture(job.first_frame);
+  const engine::Picture last_frame = job.last_frame.empty() ? engine::Picture{} : engine::read_picture(job.last_frame);
+  const auto snap_cond = [](int n) { return (n < 5) ? 1 : ((n - 5) / 17) * 17 + 5; };
+  const int eff_cond = (job.cond_tail && job.cond_frames > 0) ? snap_cond(job.cond_frames) : job.cond_frames;
+  const int cond_limit = eff_cond > 0 ? eff_cond : max_clip_frames;
+  const engine::Clip cond_video =
+      job.cond_video.empty() ? engine::Clip{} : engine::read_clip(job.cond_video, cond_limit, job.cond_tail);
+  if (eff_cond > 0 && cond_video.count < eff_cond)
+    throw BadRequestError("cond_video has only " + std::to_string(cond_video.count) + " frames, need " +
+                          std::to_string(eff_cond));
+  const engine::Pcm cond_audio = job.cond_audio.empty() ? engine::Pcm{} : engine::read_pcm(job.cond_audio);
   const double io_in_ms = since_ms(io_in_t0);
 
   const h3_inputs inputs = build_inputs(clip, sheet_views, job.prompt, !refs.audio.empty(), sound,
-                                        width, height, frames, job.seed, job.prompt_neg, job.cfg);
+                                        width, height, frames, job.seed, job.prompt_neg, job.cfg,
+                                        job.first_frame.empty() ? nullptr : &first_frame,
+                                        job.last_frame.empty() ? nullptr : &last_frame,
+                                        job.cond_video.empty() ? nullptr : &cond_video,
+                                        job.cond_frame_idx,
+                                        job.cond_audio.empty() ? nullptr : &cond_audio);
 
   OwnedOutput owned;
   double dit_ms = 0;

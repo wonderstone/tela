@@ -40,6 +40,9 @@ struct Cli {
   std::vector<fs::path> guides;
   std::vector<cli::SheetRef> sheets;
   fs::path audio, output;
+  fs::path first_frame, last_frame, cond_video, cond_audio;
+  int cond_frames = 0, cond_frame_idx = 0;
+  bool cond_tail = false;
   std::string prompt, prompt_neg, request;
   bool has_prompt = false;
   float cfg = 0.0f;
@@ -55,7 +58,7 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--scheduler <native_flow|beta|beta57>] [--steps <n>] [--denoise <float>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--stage2-steps <n> [--stage2-size <2.0mp|WxH>] [--stage2-denoise <float>] [--stage2-sampler <euler|...>] [--stage2-scheduler <beta|...>]] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] [--first-frame <img_path>] [--last-frame <img_path>] [--cond-video <mp4_path> [--cond-frames <n>] [--cond-frame-idx <n>] [--cond-tail]] [--cond-audio <wav_path>] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--scheduler <native_flow|beta|beta57>] [--steps <n>] [--denoise <float>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--stage2-steps <n> [--stage2-size <2.0mp|WxH>] [--stage2-denoise <float>] [--stage2-sampler <euler|...>] [--stage2-scheduler <beta|...>]] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
@@ -146,6 +149,20 @@ Cli parse_render(const std::vector<std::string>& args) {
     } else if (key == "guide") cli.guides.push_back(cur.need(key, eq));
     else if (key == "guides") list.push_back(cur.need(key, eq));
     else if (key == "sheet") cli.sheets.push_back({cur.need(key, eq), 0});
+    else if (key == "first-frame" || key == "first_frame") cli.first_frame = cur.need(key, eq);
+    else if (key == "last-frame" || key == "last_frame") cli.last_frame = cur.need(key, eq);
+    else if (key == "cond-video" || key == "cond_video") cli.cond_video = cur.need(key, eq);
+    else if (key == "cond-frames" || key == "cond_frames") {
+      cli.cond_frames = parse_flag_int<int>(key, cur.need(key, eq));
+      if (cli.cond_frames < 0) usage("--cond-frames must be 0 or more");
+    } else if (key == "cond-frame-idx" || key == "cond_frame_idx") {
+      cli.cond_frame_idx = parse_flag_int<int>(key, cur.need(key, eq));
+    } else if (key == "cond-tail" || key == "cond_tail") {
+      const std::string v = cli::ascii_lower(cur.opt(eq));
+      if (v == "on" || v == "1" || v == "true") cli.cond_tail = true;
+      else if (v == "off" || v == "0" || v == "false") cli.cond_tail = false;
+      else usage("--cond-tail must be on/off");
+    } else if (key == "cond-audio" || key == "cond_audio") cli.cond_audio = cur.need(key, eq);
     else if (key == "audio") {
       const std::string val = cur.need(key, eq);
       if (cli::is_audio_mode_word(val)) cli.options.push_back("audio=" + cli::ascii_lower(val));
@@ -164,6 +181,9 @@ Cli parse_render(const std::vector<std::string>& args) {
       if (cli.frames < 0) usage("--frames must be 0 or more");
     } else push_engine_opt(cli.options, key, cur.opt(eq));
   }
+  if (cli.cond_frames > 0 && cli.cond_video.empty()) usage("--cond-frames requires --cond-video");
+  if (cli.cond_tail && cli.cond_video.empty()) usage("--cond-tail requires --cond-video");
+  if (cli.cond_tail && cli.cond_frames <= 0) usage("--cond-tail requires positive --cond-frames");
   if ((cli.width == 0) != (cli.height == 0)) usage("--width and --height must both be set");
   for (const fs::path& file : list) {
     std::ifstream in(file);
@@ -368,6 +388,10 @@ void render_clips(const Cli& cli) {
   for (const fs::path& g : cli.guides) if (!fs::exists(g)) throw std::runtime_error("no such guide " + g.string());
   for (const cli::SheetRef& s : cli.sheets) if (!fs::exists(s.path)) throw std::runtime_error("no such reference image " + s.path.string());
   if (!cli.audio.empty() && !fs::exists(cli.audio)) throw std::runtime_error("no such audio " + cli.audio.string());
+  if (!cli.first_frame.empty() && !fs::exists(cli.first_frame)) throw std::runtime_error("no such first_frame " + cli.first_frame.string());
+  if (!cli.last_frame.empty() && !fs::exists(cli.last_frame)) throw std::runtime_error("no such last_frame " + cli.last_frame.string());
+  if (!cli.cond_video.empty() && !fs::exists(cli.cond_video)) throw std::runtime_error("no such cond_video " + cli.cond_video.string());
+  if (!cli.cond_audio.empty() && !fs::exists(cli.cond_audio)) throw std::runtime_error("no such cond_audio " + cli.cond_audio.string());
   const std::vector<fs::path> files = outputs_of(cli);
   const std::size_t run_count = std::max<std::size_t>(1, cli.guides.size());
 
@@ -379,13 +403,33 @@ void render_clips(const Cli& cli) {
   };
   const int max_clip_frames = clip_limit(cli.frames);
 
-  struct InitialMedia { std::vector<engine::Picture> sheets; engine::Pcm sound; engine::Clip first_clip; };
+  struct InitialMedia {
+    std::vector<engine::Picture> sheets;
+    engine::Pcm sound;
+    engine::Clip first_clip;
+    engine::Picture first_frame;
+    engine::Picture last_frame;
+    engine::Clip cond_video;
+    engine::Pcm cond_audio;
+  };
   auto init_fut = std::async(std::launch::async, [&] {
     InitialMedia m;
     m.sheets.reserve(cli.sheets.size());
     for (const cli::SheetRef& s : cli.sheets) m.sheets.push_back(engine::read_picture(s.path));
     if (!cli.audio.empty()) m.sound = engine::read_pcm(cli.audio);
     if (!cli.guides.empty()) m.first_clip = engine::read_clip(cli.guides[0], max_clip_frames);
+    if (!cli.first_frame.empty()) m.first_frame = engine::read_picture(cli.first_frame);
+    if (!cli.last_frame.empty()) m.last_frame = engine::read_picture(cli.last_frame);
+    if (!cli.cond_video.empty()) {
+      const auto snap_cond = [](int n) { return (n < 5) ? 1 : ((n - 5) / 17) * 17 + 5; };
+      const int eff_cond = (cli.cond_tail && cli.cond_frames > 0) ? snap_cond(cli.cond_frames) : cli.cond_frames;
+      const int cond_limit = eff_cond > 0 ? eff_cond : max_clip_frames;
+      m.cond_video = engine::read_clip(cli.cond_video, cond_limit, cli.cond_tail);
+      if (eff_cond > 0 && m.cond_video.count < eff_cond)
+        throw std::runtime_error("cond_video has only " + std::to_string(m.cond_video.count) + " frames, need " +
+                                 std::to_string(eff_cond));
+    }
+    if (!cli.cond_audio.empty()) m.cond_audio = engine::read_pcm(cli.cond_audio);
     return m;
   });
 
@@ -416,7 +460,12 @@ void render_clips(const Cli& cli) {
       }
       const int eff_frames = (cli.frames == 0 && cli::is_image_output_ext(files[i])) ? 1 : cli.frames;
       const h3_inputs inputs = cli::build_inputs(clip, sheet_views, cli.prompt, !cli.audio.empty(), init.sound,
-                                                 cli.width, cli.height, eff_frames, cli.seed, cli.prompt_neg, cli.cfg);
+                                                 cli.width, cli.height, eff_frames, cli.seed, cli.prompt_neg, cli.cfg,
+                                                 cli.first_frame.empty() ? nullptr : &init.first_frame,
+                                                 cli.last_frame.empty() ? nullptr : &init.last_frame,
+                                                 cli.cond_video.empty() ? nullptr : &init.cond_video,
+                                                 cli.cond_frame_idx,
+                                                 cli.cond_audio.empty() ? nullptr : &init.cond_audio);
       bool had_preview = false;
       const h3_outputs out = render_with_hud(engine, inputs, files[i].filename().string(), detach, had_preview);
       flush_write();

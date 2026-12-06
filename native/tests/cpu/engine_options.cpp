@@ -440,7 +440,7 @@ int main() {
                  {"window_rope"});
       // Round 10: --cfg, --prompt-neg, --sampler (lcm|euler|piflow), --dwd-adapter, auto-preset, ABI v2, --version, doctor, quantize
       {
-        require(h3_abi_version() == 2u, "h3_abi_version == 2");
+        require(h3_abi_version() == 3u, "h3_abi_version == 3");
         require(h3_inputs_bytes() == sizeof(h3_inputs), "h3_inputs_bytes");
         require(h3_outputs_bytes() == sizeof(h3_outputs), "h3_outputs_bytes");
         require(h3_picture_bytes() == sizeof(h3_picture), "h3_picture_bytes");
@@ -508,7 +508,7 @@ int main() {
       // CLI: --version, --help, quantize error checks, 0-ref T2I/T2V allowed by CLI, --cfg/--prompt-neg/--sampler
       {
         const CliResult ver = run_h3(h3_bin, {"--version"});
-        require(ver.code == 0 && ver.output.find("sfumato tela 0.3.0 (abi v2)") != std::string::npos,
+        require(ver.code == 0 && ver.output.find("sfumato tela 0.3.0 (abi v3)") != std::string::npos,
                 "--version output: " + ver.output);
         const CliResult hlp = run_h3(h3_bin, {"--help"});
         require(hlp.code == 0 && hlp.output.find("tela doctor") != std::string::npos &&

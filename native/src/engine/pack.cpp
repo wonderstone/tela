@@ -246,15 +246,43 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
   }
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : audio_mode;
   const auto latent_size = [](int steps) { return std::size_t(audio_in) * audio_streams * steps; };
-  if (eff_audio == AudioMode::forced && g.reference_t <= 0)
+  if (g.cond_audio_t > 0 &&
+      (e.cond_audio_t != g.cond_audio_t || e.cond_audio.size() != latent_size(e.cond_audio_t)))
+    refuse("cond_audio has " + std::to_string(e.cond_audio_t) + " audio steps, the inputs need " + std::to_string(g.cond_audio_t));
+  if (eff_audio == AudioMode::forced && g.reference_t <= 0 && g.cond_audio_t <= 0)
     refuse("the render needs the clip's sound (forced audio); pass --audio generate or --audio none for silent inputs");
-  if ((eff_audio == AudioMode::forced || (eff_audio == AudioMode::generate && g.reference_t > 0)) &&
+  if ((eff_audio == AudioMode::forced || (eff_audio == AudioMode::generate && g.reference_t > 0)) && g.reference_t > 0 &&
       (e.sound.reference_t != g.reference_t || e.sound.reference.size() != latent_size(e.sound.reference_t)))
     refuse("the sound's reference has " + std::to_string(e.sound.reference_t) + " audio steps, the inputs need " + std::to_string(g.reference_t));
-  if (eff_audio == AudioMode::forced &&
+  if (eff_audio == AudioMode::forced && g.reference_t > 0 &&
       (e.sound.target_t != g.audio_t || e.sound.target.size() != latent_size(e.sound.target_t)))
     refuse("the sound's target has " + std::to_string(e.sound.target_t) + " audio steps, the target needs " + std::to_string(g.audio_t));
 }
+
+void check_cond_pieces(const Encoded& e, const Geometry& g, const h3_inputs& in) {
+  const auto refuse = [](const std::string& what) { fail("pack: " + what); };
+  const int tgt_h = g.height / latent_pixels, tgt_w = g.width / latent_pixels;
+  const auto check_cf = [&](const char* name, const std::optional<CondFrame>& cf, int want_t, int want_idx) {
+    if (!cf) refuse(std::string(name) + " is not encoded");
+    if (cf->t != want_t || cf->h != tgt_h || cf->w != tgt_w ||
+        cf->latent.size() != std::size_t(latent_channels) * want_t * tgt_h * tgt_w)
+      refuse(std::string(name) + " shape does not match target geometry");
+    if (cf->frame_idx != want_idx)
+      refuse(std::string(name) + " frame index does not match geometry");
+  };
+  if (in.first_frame != nullptr && in.first_frame_width > 0 && in.first_frame_height > 0)
+    check_cf("first_frame", e.first_frame, 1, 0);
+  if (g.cond_video_frames > 0)
+    check_cf("cond_video", e.cond_video, latent_frames(g.cond_video_frames), g.cond_video_frame_idx);
+  if (in.last_frame != nullptr && in.last_frame_width > 0 && in.last_frame_height > 0)
+    check_cf("last_frame", e.last_frame, 1, std::max(0, g.frames - 1));
+}
+
+struct CondVideoSlice {
+  int t = 0;
+  int frame_idx = 0;
+  std::span<const float> rows;
+};
 
 struct SequenceSlice {
   const std::vector<std::uint8_t>& prompt_tags;
@@ -274,6 +302,9 @@ struct SequenceSlice {
   std::span<const std::uint8_t> pcrg_keep;
   std::span<const std::uint8_t> pcrg_cache;
   double rope_shift = 0.0;
+  std::span<const CondVideoSlice> cond_videos;
+  bool has_cond_audio = false;
+  int cond_audio_t = 0;
 };
 
 struct PackedSequence {
@@ -287,6 +318,8 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   double cursor = double(text_rows);
   seq.text(text_rows);
   const double ref_cursor = cursor + double(s.sheets.size()) + s.rope_shift;
+  const double target_cursor =
+      ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, s.has_guide ? time_span(s.guide_t) : 0.0);
   const bool has_pcrg_keep = s.has_guide && s.pcrg_active && count_kept(s.pcrg_keep) > 0;
   const bool has_pcrg_cache = s.has_guide && s.pcrg_active && count_kept(s.pcrg_cache) > 0;
 
@@ -298,6 +331,13 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
   const bool emit_guide_tail = s.has_guide && (!s.pcrg_active || has_pcrg_cache);
 
   if (has_pcrg_keep) seq.video_sparse(Kind::cond, s.guide_t, s.guide, ref_cursor, s.pcrg_keep, false);
+  for (const CondVideoSlice& cv : s.cond_videos) {
+    const double cond_t = target_cursor + frame_rescale * double(cv.frame_idx);
+    seq.video(Kind::cond, cv.t, s.target, cond_t);
+  }
+  if (s.has_cond_audio && s.cond_audio_t > 0) {
+    seq.audio(Kind::cond_audio, s.cond_audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
+  }
   for (const Sheet& sh : s.sheets) {
     seq.video_sparse(Kind::ref_img, 1, frame_of(sh.h, sh.w), cursor, sh.keep);
     cursor += 1.0;
@@ -307,14 +347,14 @@ PackedSequence pack_sequence(const SequenceSlice& s) {
     seq.audio(Kind::ref_audio, s.ref_audio_t, ref_cursor, audio_ref_frame.col_at.front(), audio_ref_frame.col_at.back());
   }
   if (emit_guide_tail) seq.video_sparse(Kind::ref_img, s.guide_t, s.guide, ref_cursor, guide_tail, s.pcrg_active);
-  const double target_cursor =
-      ref_cursor + std::max(s.has_ref_audio ? double(s.ref_audio_t) : 0.0, s.has_guide ? time_span(s.guide_t) : 0.0);
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
 
   PackedSequence out;
   out.layout = layout::regroup(seq.segments, seq.positions, s.prompt_tags);
   if (has_pcrg_keep) append_filtered(out.cond_video, s.guide_rows, s.pcrg_keep);
+  for (const CondVideoSlice& cv : s.cond_videos)
+    out.cond_video.insert(out.cond_video.end(), cv.rows.begin(), cv.rows.end());
   for (std::size_t si = 0; si < s.sheets.size(); ++si) append_filtered(out.cond_video, s.sheet_rows[si], s.sheets[si].keep);
   if (emit_guide_tail) append_filtered(out.cond_video, s.guide_rows, guide_tail);
   return out;
@@ -360,10 +400,19 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
       r.clean_audio.assign(init.clean_audio.begin(), init.clean_audio.end());
       for (float& value : r.clean_audio) value *= r.audio_scale;
       r.mask_audio.clear();
-    } else if (eff_audio == AudioMode::forced) {
+    } else if (eff_audio == AudioMode::forced && g.reference_t > 0) {
       r.clean_audio = e.sound.target;
       for (float& value : r.clean_audio) value *= r.audio_scale;
       r.mask_audio.assign(audio_floats, 0.f);
+    } else if (eff_audio == AudioMode::forced && g.cond_audio_t > 0) {
+      r.clean_audio.assign(audio_floats, 0.f);
+      r.mask_audio.assign(audio_floats, 1.f);
+      for (int lane = 0; lane < audio_in * audio_streams; ++lane) {
+        for (int k = 0; k < e.cond_audio_t && k < r.audio_t; ++k) {
+          r.clean_audio[std::size_t(lane) * r.audio_t + k] = e.cond_audio[std::size_t(lane) * e.cond_audio_t + k] * r.audio_scale;
+          r.mask_audio[std::size_t(lane) * r.audio_t + k] = 0.f;
+        }
+      }
     } else {
       r.clean_audio.assign(audio_floats, 0.f);
       r.mask_audio.clear();
@@ -392,6 +441,7 @@ model::Request pack(const Encoded& e, const h3_inputs& inputs, const PackSetting
 model::Request pack_with_geometry(const Encoded& e, const Geometry& g, const h3_inputs& inputs,
                                   const PackSettings& settings, const LatentInit& init) {
   check_pieces(e, g, settings.audio_mode);
+  check_cond_pieces(e, g, inputs);
   check_knots(settings.knots, "pack");
 
   const std::span<const Sheet> sheets = encoded_sheets(e);
@@ -401,7 +451,23 @@ model::Request pack_with_geometry(const Encoded& e, const Geometry& g, const h3_
   const PcrgGuideMasks pcrg = has_guide ? split_pcrg_guide(e.guide, guide) : PcrgGuideMasks{};
   const AudioMode eff_audio = (g.audio_t <= 0) ? AudioMode::none : settings.audio_mode;
   const bool has_ref_audio = eff_audio != AudioMode::none && g.reference_t > 0;
+  const bool has_cond_audio = g.audio_t > 0 && g.cond_audio_t > 0;
   const std::uint64_t seed = inputs.seed;
+
+  std::vector<std::vector<float>> cond_row_owners;
+  std::vector<CondVideoSlice> cond_videos;
+  auto push_cf = [&](const CondFrame& cf) {
+    std::vector<float> rows = patchify(cf.latent, cf.t, cf.h, cf.w);
+    augment(rows, settings.visual_aug, seed, cond_video_stream);
+    cond_row_owners.push_back(std::move(rows));
+    cond_videos.push_back({cf.t, cf.frame_idx, cond_row_owners.back()});
+  };
+  if (inputs.first_frame != nullptr && inputs.first_frame_width > 0 && inputs.first_frame_height > 0 && e.first_frame)
+    push_cf(*e.first_frame);
+  if (g.cond_video_frames > 0 && e.cond_video)
+    push_cf(*e.cond_video);
+  if (inputs.last_frame != nullptr && inputs.last_frame_width > 0 && inputs.last_frame_height > 0 && e.last_frame)
+    push_cf(*e.last_frame);
 
   std::vector<float> guide_rows;
   if (has_guide) {
@@ -428,14 +494,22 @@ model::Request pack_with_geometry(const Encoded& e, const Geometry& g, const h3_
       .pcrg_keep = pcrg.keep_only,
       .pcrg_cache = pcrg.cache_only,
       .rope_shift = 0.0,
+      .cond_videos = cond_videos,
+      .has_cond_audio = has_cond_audio,
+      .cond_audio_t = has_cond_audio ? g.cond_audio_t : 0,
   });
 
   model::Request r;
   r.layout = std::move(packed.layout);
   r.cond_video = std::move(packed.cond_video);
-  if (has_ref_audio) {
-    r.cond_audio = audio_rows(e.sound.reference, e.sound.reference_t);
+  if (has_cond_audio) {
+    r.cond_audio = audio_rows(e.cond_audio, e.cond_audio_t);
     augment(r.cond_audio, settings.audio_aug, seed, cond_audio_stream);
+  }
+  if (has_ref_audio) {
+    std::vector<float> ref_rows = audio_rows(e.sound.reference, e.sound.reference_t);
+    augment(ref_rows, settings.audio_aug, seed, cond_audio_stream);
+    r.cond_audio.insert(r.cond_audio.end(), ref_rows.begin(), ref_rows.end());
   }
   init_request_noise(r, e, g, eff_audio, inputs, settings, init, true);
   return r;
@@ -669,6 +743,12 @@ WindowPackContext pack_windows(const Encoded& e, const h3_inputs& inputs, const 
   if (plan.windows.empty()) fail("pack_windows: empty window plan");
   if (plan.is_windowed() && inputs.cfg_scale > 1.0f)
     fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
+  const bool has_hard_cond =
+      (inputs.first_frame != nullptr && inputs.first_frame_width > 0 && inputs.first_frame_height > 0) ||
+      (inputs.last_frame != nullptr && inputs.last_frame_width > 0 && inputs.last_frame_height > 0) ||
+      g.cond_video_frames > 0 || g.cond_audio_t > 0;
+  if (has_hard_cond)
+    fail("pack_windows: first_frame/last_frame/cond_video/cond_audio are not supported with windowed MultiDiffusion; increase --window-frames or --vram-budget");
   if (!window_prompts.empty() && window_prompts.size() != plan.windows.size())
     fail("pack_windows: window_prompts size must match plan.windows size");
 

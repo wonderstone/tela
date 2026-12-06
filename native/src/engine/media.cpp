@@ -146,7 +146,7 @@ ClipProbe probe_clip(const fs::path& file) {
 
 }
 
-Clip read_clip(const fs::path& video, int max_frames) {
+Clip read_clip(const fs::path& video, int max_frames, bool from_tail) {
   const ClipProbe info = probe_clip(video);
   Clip clip;
   clip.width = info.width;
@@ -156,11 +156,14 @@ Clip read_clip(const fs::path& video, int max_frames) {
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
-  const int src_limit = max_frames > 0 ? int(std::ceil(max_frames * info.fps / 24.0)) + 2 : 0;
+  const int src_limit = (!from_tail && max_frames > 0) ? int(std::ceil(max_frames * info.fps / 24.0)) + 2 : 0;
   int source_frames = 0;
   std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit);
   std::vector<int> picked = pick_frames(source_frames, info.fps);
-  if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
+  if (max_frames > 0 && int(picked.size()) > max_frames) {
+    if (from_tail) picked.erase(picked.begin(), picked.end() - max_frames);
+    else picked.resize(static_cast<std::size_t>(max_frames));
+  }
   bool is_identity = int(picked.size()) == source_frames;
   for (int k = 0; is_identity && k < source_frames; ++k)
     if (picked[k] != k) is_identity = false;

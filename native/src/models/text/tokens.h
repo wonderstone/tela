@@ -22,6 +22,7 @@ struct Tokens {
   std::vector<std::int32_t> vision;
   std::vector<std::uint8_t> tags;
   std::vector<float> positions;
+  std::vector<std::uint8_t> span_is_video;
   float next = 0;
 };
 
@@ -29,7 +30,8 @@ Tokens present(const Tokenizer& tokenizer, std::span<const Picture> sheets,
                std::string_view picture_label = "<Picture %d>: ");
 Tokens present(const Tokenizer& tokenizer, const Picture& sheet,
                std::string_view picture_label = "<Picture %d>: ");
-Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position);
+Tokens present(const Tokenizer& tokenizer, const Clip& clip, int prefix_rows, float prefix_position,
+               int first_picture_index = 1, std::string_view picture_label = "<Picture %d>: ");
 
 inline constexpr std::string_view qwen21_default_system_prompt =
     "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";

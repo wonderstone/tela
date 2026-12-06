@@ -47,6 +47,20 @@ struct Sound {
   std::vector<float> target;
   int reference_t = 0, target_t = 0;
 };
+struct CondFrame {
+  std::vector<float> latent;
+  int t = 0, h = 0, w = 0;
+  int frame_idx = 0;
+};
+struct CondVideoEncoded {
+  std::optional<CondFrame> first_frame;
+  std::optional<CondFrame> cond_video;
+  std::optional<CondFrame> last_frame;
+};
+struct CondAudioEncoded {
+  std::vector<float> latent;
+  int t = 0;
+};
 struct Encoded {
   Prompt prompt;
   Prompt prompt_neg;
@@ -54,6 +68,11 @@ struct Encoded {
   std::vector<Sheet> sheets;
   Guide guide;
   Sound sound;
+  std::optional<CondFrame> first_frame;
+  std::optional<CondFrame> cond_video;
+  std::optional<CondFrame> last_frame;
+  std::vector<float> cond_audio;
+  int cond_audio_t = 0;
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none };
@@ -115,7 +134,14 @@ struct Geometry {
   std::vector<SheetGeometry> sheets;
   int sound_cut = 0, sound_samples = 0;
   int reference_t = 0, reference_offset = 0;
+  int cond_video_frames = 0, cond_video_frame_idx = 0, cond_keyframe_count = 0;
+  int cond_audio_cut = 0, cond_audio_samples = 0, cond_audio_t = 0;
 };
+
+inline bool is_partial_forced_cond_audio(const h3_inputs& in, const Geometry& g, AudioMode audio_mode) {
+  return audio_mode == AudioMode::forced && !in.audio && in.cond_audio && g.cond_audio_t > 0 &&
+         g.cond_audio_t < g.audio_t;
+}
 
 std::vector<h3_picture> input_sheets(const h3_inputs& inputs);
 
@@ -171,12 +197,15 @@ class Codecs {
   Sheet encode_sheet(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Guide encode_guide(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   Sound encode_sound(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  CondVideoEncoded encode_cond_video(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
+  CondAudioEncoded encode_cond_audio(const h3_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
-                                   bool need_sound) const;
+                                   bool need_sound, bool need_cond_video = false, bool need_cond_audio = false) const;
   std::size_t stage2_encode_scratch_bytes(int frames, int height, int width, int audio_t) const;
   std::size_t guide_scratch_bytes(const Geometry& geometry) const;
-  std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced) const;
+  std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
+                                   bool force_audio_decode = false) const;
   Guide encode_video_frames(std::span<const std::uint8_t> rgb, int frames, int height, int width, Arena& arena,
                             cudaStream_t stream);
   Sound encode_pcm_audio(std::span<const float> stereo_pcm, int sample_rate, int audio_t, Arena& arena,

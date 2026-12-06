@@ -25,6 +25,7 @@ struct Picture {
 
 struct Clip {
   std::string prompt;
+  std::vector<Picture> keyframes;
   std::vector<Picture> guide;
   bool has_soundtrack = true;
   std::vector<std::uint8_t> vision_keep;

@@ -20,6 +20,9 @@ std::vector<std::uint8_t> fit_sheet(const std::uint8_t* rgb, int width, int heig
 std::vector<std::uint8_t> resize_frames_lanczos(const std::uint8_t* frames, int count, int width, int height,
                                                 int out_w, int out_h);
 
+std::vector<std::uint8_t> fit_frames_center_crop(const std::uint8_t* frames, int count, int width, int height,
+                                                 int out_w, int out_h);
+
 struct Tiles {
   std::vector<int> start;
   std::vector<int> length;
