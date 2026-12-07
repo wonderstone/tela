@@ -547,6 +547,130 @@ void encode_chunk(std::string_view chunk, const VocabMap& vocab,
   pretokenize(cps, [&](std::span<const std::uint32_t> tok) { bpe_encode(tok, vocab, ranks, out); });
 }
 
+
+template <class VocabMap, class AddedMap>
+struct TokenizerJsonSax : nlohmann::json::json_sax_t {
+  VocabMap& vocab;
+  std::unordered_map<std::string, int>& ranks;
+  AddedMap& added;
+
+  int depth = 0;
+  std::string key_d1, key_d2, key_d3;
+
+  // added_tokens item state (object at depth 2 inside depth-1 array "added_tokens")
+  bool in_added_arr = false;
+  bool in_added_obj = false;
+  bool has_id = false, has_content = false, cur_special = false;
+  std::int32_t cur_id = -1;
+  std::string cur_content;
+
+  // model state
+  bool in_model = false;
+  bool in_vocab = false;
+  bool in_merges = false;
+  bool in_merge_pair = false;
+  int merge_rank = 0;
+  std::string merge_a, merge_b;
+  int merge_elem = 0;
+
+  TokenizerJsonSax(VocabMap& v, std::unordered_map<std::string, int>& r, AddedMap& a)
+      : vocab(v), ranks(r), added(a) {}
+
+  bool null() override { return true; }
+  bool boolean(bool val) override {
+    if (in_added_obj && depth == 3 && key_d3 == "special") cur_special = val;
+    return true;
+  }
+  bool number_integer(number_integer_t val) override {
+    if (in_added_obj && depth == 3 && key_d3 == "id") { cur_id = std::int32_t(val); has_id = true; }
+    else if (in_vocab && depth == 3) { vocab.emplace(std::move(key_d3), std::int32_t(val)); }
+    return true;
+  }
+  bool number_unsigned(number_unsigned_t val) override {
+    if (in_added_obj && depth == 3 && key_d3 == "id") { cur_id = std::int32_t(val); has_id = true; }
+    else if (in_vocab && depth == 3) { vocab.emplace(std::move(key_d3), std::int32_t(val)); }
+    return true;
+  }
+  bool number_float(number_float_t, const string_t&) override { return true; }
+  bool string(string_t& val) override {
+    if (in_added_obj && depth == 3 && key_d3 == "content") {
+      cur_content = std::move(val);
+      has_content = true;
+    } else if (in_merges && depth == 3 && !in_merge_pair) {
+      ranks.emplace(std::move(val), merge_rank++);
+    } else if (in_merge_pair && depth == 4) {
+      if (merge_elem == 0) merge_a = std::move(val);
+      else if (merge_elem == 1) merge_b = std::move(val);
+      ++merge_elem;
+    }
+    return true;
+  }
+  bool binary(binary_t&) override { return true; }
+  bool start_object(std::size_t) override {
+    ++depth;
+    if (depth == 2 && key_d1 == "model") in_model = true;
+    else if (in_added_arr && depth == 3) {
+      in_added_obj = true;
+      has_id = false;
+      has_content = false;
+      cur_special = false;
+      cur_id = -1;
+      cur_content.clear();
+    } else if (in_model && depth == 3 && key_d2 == "vocab") {
+      in_vocab = true;
+    }
+    return true;
+  }
+  bool end_object() override {
+    if (in_vocab && depth == 3) {
+      in_vocab = false;
+    } else if (in_added_obj && depth == 3) {
+      if (has_id && has_content) added.insert_or_assign(std::move(cur_content), Tokenizer::AddedToken{cur_id, cur_special});
+      in_added_obj = false;
+    } else if (in_model && depth == 2) {
+      in_model = false;
+    }
+    --depth;
+    return depth >= 0;
+  }
+  bool start_array(std::size_t) override {
+    ++depth;
+    if (depth == 2 && key_d1 == "added_tokens") in_added_arr = true;
+    else if (in_model && depth == 3 && key_d2 == "merges") in_merges = true;
+    else if (in_merges && depth == 4) {
+      in_merge_pair = true;
+      merge_elem = 0;
+      merge_a.clear();
+      merge_b.clear();
+    }
+    return true;
+  }
+  bool end_array() override {
+    if (in_merge_pair && depth == 4) {
+      if (merge_elem >= 2) {
+        std::string pair = merge_a;
+        pair.push_back(' ');
+        pair += merge_b;
+        ranks.emplace(std::move(pair), merge_rank++);
+      }
+      in_merge_pair = false;
+    } else if (in_merges && depth == 3) {
+      in_merges = false;
+    } else if (in_added_arr && depth == 2) {
+      in_added_arr = false;
+    }
+    --depth;
+    return depth >= 0;
+  }
+  bool key(string_t& val) override {
+    if (depth == 1) key_d1 = std::move(val);
+    else if (depth == 2) key_d2 = std::move(val);
+    else if (depth == 3) key_d3 = std::move(val);
+    return true;
+  }
+  bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception& ex) override { throw ex; }
+};
+
 }  // namespace
 
 Tokenizer::Tokenizer(const std::filesystem::path& dir, bool add_h3_extras) {
@@ -597,6 +721,23 @@ Tokenizer::Tokenizer(const std::filesystem::path& dir, bool add_h3_extras) {
       throw std::runtime_error("tokenizer: malformed tokenizer_config.json in " + dir.string());
   }
 
+  finalize(add_h3_extras, dir.string());
+}
+
+Tokenizer Tokenizer::from_json_str(std::string_view json_text, bool add_h3_extras) {
+  Tokenizer tok;
+  tok.vocab_.reserve(200000);
+  tok.ranks_.reserve(200000);
+  tok.added_map_.reserve(256);
+  TokenizerJsonSax sax(tok.vocab_, tok.ranks_, tok.added_map_);
+  if (!nlohmann::json::sax_parse(json_text, &sax) || sax.depth != 0) {
+    throw std::runtime_error("tokenizer: malformed tokenizer.json");
+  }
+  tok.finalize(add_h3_extras, "tokenizer.json");
+  return tok;
+}
+
+void Tokenizer::finalize(bool add_h3_extras, std::string_view label) {
   std::int32_t max_id = 0;
   for (const auto& [_, id] : vocab_) {
     if (id > max_id) max_id = id;
@@ -608,7 +749,7 @@ Tokenizer::Tokenizer(const std::filesystem::path& dir, bool add_h3_extras) {
     max_id = std::max<std::int32_t>(max_id, 151675);
   }
   if (max_id < 0 || max_id > 16777216) {
-    throw std::runtime_error("tokenizer: unsupported max token id in " + dir.string());
+    throw std::runtime_error("tokenizer: unsupported max token id in " + std::string(label));
   }
 
   decode_table_.assign(std::size_t(max_id) + 1, DecodeEntry{});

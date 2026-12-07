@@ -30,7 +30,9 @@ class Tokenizer {
     bool special = false;
   };
 
+  Tokenizer() = default;
   explicit Tokenizer(const std::filesystem::path& dir, bool add_h3_extras = true);
+  static Tokenizer from_json_str(std::string_view json_text, bool add_h3_extras = false);
 
   std::vector<std::int32_t> encode(std::string_view text) const;
   std::string decode(std::span<const std::int32_t> ids, bool skip_special_tokens = false) const;
@@ -40,6 +42,8 @@ class Tokenizer {
   std::size_t vocab_size() const noexcept { return decode_table_.size(); }
 
  private:
+  void finalize(bool add_h3_extras, std::string_view label);
+
   struct DecodeEntry {
     std::string raw;
     std::string bytes;

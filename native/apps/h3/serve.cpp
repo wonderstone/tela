@@ -139,7 +139,7 @@ HttpRequest read_http(Socket fd) {
   }
   HttpRequest req = parse_http_request(buf);
   if (req.method == "POST" && req.path != "/free" && req.path != "/v1/qwen21/unload" &&
-      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && !req.has_content_length)
+      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && req.path != "/v1/music3/unload" && !req.has_content_length)
     throw std::runtime_error("POST request requires Content-Length header");
   if (req.content_length > k_max_body) throw std::runtime_error("HTTP body exceeds 16 MiB limit");
   while (req.body.size() < req.content_length) {
@@ -163,6 +163,7 @@ struct ServerState {
   std::unique_ptr<LongCatServer, LongCatServerDeleter> longcat_srv;
   std::unique_ptr<Qwen3TtsServer, Qwen3TtsServerDeleter> qwen3tts_srv;
   std::unique_ptr<AceStepServer, AceStepServerDeleter> acestep_srv;
+  std::unique_ptr<Music3Server, Music3ServerDeleter> music3_srv;
 };
 
 std::pair<std::uint64_t, std::uint64_t> vram_mb(int device) {
@@ -382,6 +383,25 @@ void handle_client(Socket client_fd, ServerState& st) {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown acestep endpoint"}});
       }
       return;
+    } else if (st.music3_srv) {
+      if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/music3/health")) {
+        send_json(client_fd, 200, "OK", music3_health(*st.music3_srv, st.device, st.gpu_name));
+      } else if (req.method == "POST" && (req.path == "/free" || req.path == "/v1/music3/unload")) {
+        send_json(client_fd, 200, "OK", music3_unload(*st.music3_srv, st.device));
+      } else if (req.method == "POST" && req.path == "/v1/music3/load") {
+        try { send_json(client_fd, 200, "OK", music3_load(*st.music3_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && req.path == "/v1/music3/generate") {
+        try { send_json(client_fd, 200, "OK", music3_generate(*st.music3_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else {
+        send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown music3 endpoint"}});
+      }
+      return;
     }
     if (req.method == "GET" && req.path == "/health") {
       const auto [free_mb, total_mb] = vram_mb(st.device);
@@ -513,6 +533,8 @@ int run_serve(const ServeConfig& cfg) {
     st.qwen3tts_srv = create_qwen3tts_server(cfg.qwen3tts, cfg.device);
   } else if (cfg.acestep.enabled) {
     st.acestep_srv = create_acestep_server(cfg.acestep, cfg.device);
+  } else if (cfg.music3.enabled) {
+    st.music3_srv = create_music3_server(cfg.music3, cfg.device);
   } else {
     std::vector<const char*> ptrs;
     ptrs.reserve(st.base_options.size());

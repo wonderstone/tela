@@ -5,6 +5,7 @@
 #include "longcat_serve.h"
 #include "qwen21_serve.h"
 #include "acestep_serve.h"
+#include "music3_serve.h"
 #include "qwen3_tts_serve.h"
 #include "h3/engine.h"
 
@@ -39,6 +40,7 @@ struct ServeConfig {
   LongCatServeConfig longcat;
   Qwen3TtsServeConfig qwen3tts;
   AceStepServeConfig acestep;
+  Music3ServeConfig music3;
 };
 
 struct HttpRequest {
