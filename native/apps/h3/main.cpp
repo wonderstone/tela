@@ -4,6 +4,7 @@
 #include "engine/media.h"
 #include "h3/engine.h"
 #include "longcat_cli.h"
+#include "acestep_cli.h"
 #include "qwen3_tts_cli.h"
 #include "preview.h"
 #include "serve.h"
@@ -262,6 +263,32 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "qwen3-tts-tf32") {
       cfg.qwen3tts.enabled = true;
       cfg.qwen3tts.vocoder_tf32 = true;
+    } else if (key == "acestep") {
+      cfg.acestep.enabled = true;
+    } else if (key == "acestep-checkpoints") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.checkpoints_dir = cur.need(key, eq);
+    } else if (key == "acestep-dit") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.dit_dir = cur.need(key, eq);
+    } else if (key == "acestep-lm") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.lm_dir = cur.need(key, eq);
+    } else if (key == "acestep-text-encoder") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.text_encoder_dir = cur.need(key, eq);
+    } else if (key == "acestep-vae") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.vae_dir = cur.need(key, eq);
+    } else if (key == "acestep-allow-root") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "acestep-preload") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.preload = true;
+    } else if (key == "acestep-no-preload") {
+      cfg.acestep.enabled = true;
+      cfg.acestep.preload = false;
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   return cfg;
@@ -548,7 +575,8 @@ int main(int argc, char** argv) {
     if (cmd == "quantize") return run_quantize(parse_quantize(rest));
     if (cmd == "longcat") return cli::run_longcat(rest);
     if (cmd == "qwen3-tts") return cli::run_qwen3_tts(rest);
-    usage("the command is `render`, `serve`, `doctor`, `quantize`, `longcat`, or `qwen3-tts`");
+    if (cmd == "acestep") return cli::run_acestep(rest);
+    usage("the command is `render`, `serve`, `doctor`, `quantize`, `longcat`, `qwen3-tts`, or `acestep`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

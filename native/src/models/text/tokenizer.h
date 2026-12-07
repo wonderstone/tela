@@ -1,7 +1,11 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -11,14 +15,44 @@ namespace h3::text_encoder {
 
 class Tokenizer {
  public:
+  struct StringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
+  };
+
+  struct StringEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+  };
+
+  struct AddedToken {
+    std::int32_t id = -1;
+    bool special = false;
+  };
 
   explicit Tokenizer(const std::filesystem::path& dir, bool add_h3_extras = true);
+
   std::vector<std::int32_t> encode(std::string_view text) const;
+  std::string decode(std::span<const std::int32_t> ids, bool skip_special_tokens = false) const;
+
+  std::optional<std::int32_t> token_to_id(std::string_view token) const;
+  std::optional<std::string_view> id_to_token(std::int32_t id) const;
+  std::size_t vocab_size() const noexcept { return decode_table_.size(); }
 
  private:
-  std::unordered_map<std::string, std::int32_t> vocab_;
+  struct DecodeEntry {
+    std::string raw;
+    std::string bytes;
+    bool special = false;
+    bool valid = false;
+  };
+
+  std::unordered_map<std::string, std::int32_t, StringHash, StringEq> vocab_;
   std::unordered_map<std::string, int> ranks_;
-  std::vector<std::pair<std::string, std::int32_t>> added_;
+  std::unordered_map<std::string, AddedToken, StringHash, StringEq> added_map_;
+  std::array<bool, 256> starts_added_{};
+  std::array<std::vector<std::size_t>, 256> added_lens_{};
+  std::vector<DecodeEntry> decode_table_;
 };
 
 }
