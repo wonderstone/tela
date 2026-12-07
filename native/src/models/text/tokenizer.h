@@ -59,4 +59,6 @@ class Tokenizer {
   std::vector<DecodeEntry> decode_table_;
 };
 
+std::vector<std::string> qwen2_pretokenize_nfc(std::string_view text);
+
 }

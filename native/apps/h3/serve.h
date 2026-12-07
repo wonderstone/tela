@@ -6,6 +6,7 @@
 #include "qwen21_serve.h"
 #include "acestep_serve.h"
 #include "music3_serve.h"
+#include "yue2_serve.h"
 #include "qwen3_tts_serve.h"
 #include "h3/engine.h"
 
@@ -41,6 +42,7 @@ struct ServeConfig {
   Qwen3TtsServeConfig qwen3tts;
   AceStepServeConfig acestep;
   Music3ServeConfig music3;
+  YuE2ServeConfig yue2;
 };
 
 struct HttpRequest {

@@ -854,4 +854,17 @@ std::optional<std::string_view> Tokenizer::id_to_token(std::int32_t id) const {
   return std::string_view(e.raw);
 }
 
+std::vector<std::string> qwen2_pretokenize_nfc(std::string_view text) {
+  std::vector<std::string> pieces;
+  if (text.empty()) return pieces;
+  const std::vector<std::uint32_t> cps = nfc(text);
+  pretokenize(cps, [&](std::span<const std::uint32_t> tok) {
+    std::string utf8;
+    utf8.reserve(tok.size() * 2);
+    for (std::uint32_t cp : tok) append_utf8(cp, utf8);
+    pieces.push_back(std::move(utf8));
+  });
+  return pieces;
+}
+
 }  // namespace h3::text_encoder

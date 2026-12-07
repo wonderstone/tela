@@ -6,6 +6,7 @@
 #include "longcat_cli.h"
 #include "acestep_cli.h"
 #include "music3_cli.h"
+#include "yue2_cli.h"
 #include "qwen3_tts_cli.h"
 #include "preview.h"
 #include "serve.h"
@@ -313,6 +314,26 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "music3-no-preload") {
       cfg.music3.enabled = true;
       cfg.music3.preload = false;
+    } else if (key == "yue2") {
+      cfg.yue2.enabled = true;
+    } else if (key == "yue2-model") {
+      cfg.yue2.enabled = true;
+      cfg.yue2.model_dir = cur.need(key, eq);
+    } else if (key == "yue2-vae") {
+      cfg.yue2.enabled = true;
+      cfg.yue2.vae_dir = cur.need(key, eq);
+    } else if (key == "yue2-max-seq") {
+      cfg.yue2.enabled = true;
+      cfg.yue2.max_seq = parse_flag_int<int>(key, cur.need(key, eq));
+    } else if (key == "yue2-allow-root") {
+      cfg.yue2.enabled = true;
+      cfg.yue2.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "yue2-preload") {
+      cfg.yue2.enabled = true;
+      cfg.yue2.preload = true;
+    } else if (key == "yue2-no-preload") {
+      cfg.yue2.enabled = true;
+      cfg.yue2.preload = false;
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   return cfg;
@@ -601,6 +622,7 @@ int main(int argc, char** argv) {
     if (cmd == "qwen3-tts") return cli::run_qwen3_tts(rest);
     if (cmd == "acestep") return cli::run_acestep(rest);
     if (cmd == "music3") return cli::run_music3(rest);
+    if (cmd == "yue2") return cli::run_yue2(rest);
     usage("the command is `render`, `serve`, `doctor`, `quantize`, `longcat`, `qwen3-tts`, or `acestep`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
