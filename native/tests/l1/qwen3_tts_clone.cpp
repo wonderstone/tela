@@ -37,6 +37,25 @@ double cosine_sim(const float* a, const float* b, std::size_t n) {
 
 int main() {
   return check::run("qwen3_tts_clone", [] {
+    // 0. Pure unit check for ICL trailing-silence padding helper
+    {
+      constexpr int sr = 24000;
+      std::vector<float> short_tail(sr + 2400, 0.0f);  // 1.0s tone + 100ms silence
+      for (int i = 0; i < sr; ++i) short_tail[i] = 0.25f;
+      const auto padded = h3::qwen3_tts::ensure_icl_trailing_silence(
+          short_tail.data(), static_cast<int>(short_tail.size()), sr, 550);
+      check::require(padded.size() == std::size_t(sr + 13200),
+                     "expected 100ms tail to be padded to 550ms (13200 samples)");
+      // Idempotent when already >= 550ms
+      const auto padded2 = h3::qwen3_tts::ensure_icl_trailing_silence(
+          padded.data(), static_cast<int>(padded.size()), sr, 550);
+      check::require(padded2.size() == padded.size(), "already-padded audio should not grow");
+      // Disabled when min_silence_ms == 0
+      const auto raw = h3::qwen3_tts::ensure_icl_trailing_silence(
+          short_tail.data(), static_cast<int>(short_tail.size()), sr, 0);
+      check::require(raw.size() == short_tail.size(), "min_silence_ms=0 should disable padding");
+    }
+
     const fs::path golden_dir = find_dir("TELA_QWEN3_GOLDEN", R"(E:\TelaBuild\tmp\qwen3_golden)");
     const fs::path base_dir = find_dir("TELA_QWEN3_BASE_MODEL", R"(D:\Shared-Models\tts\qwen3_tts_12hz_1_7b_base)");
     if (golden_dir.empty() || base_dir.empty()) {

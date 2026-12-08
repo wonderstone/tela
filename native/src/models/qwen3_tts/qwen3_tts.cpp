@@ -92,21 +92,24 @@ const ClonePromptCacheEntry* Qwen3TTS::resolve_clone_features(
     return &scratch;
   }
 
-  // Case 2: Reference WAV on disk (cache by path + size + mtime + icl mode).
+  // Case 2: Reference WAV on disk (cache by path + size + mtime + icl mode + pad ms).
   if (!req.ref_audio_path.empty()) {
     std::error_code ec;
     const auto sz = std::filesystem::file_size(req.ref_audio_path, ec);
     const auto mt = std::filesystem::last_write_time(req.ref_audio_path, ec).time_since_epoch().count();
+    const int pad_ms = want_icl ? std::clamp(req.icl_min_trailing_silence_ms, 0, 5000) : 0;
     const std::string key = req.ref_audio_path.string() + "|" + std::to_string(sz) + "|" +
-                            std::to_string(mt) + "|" + (want_icl ? "1" : "0");
+                            std::to_string(mt) + "|" + (want_icl ? "1" : "0") + "|" + std::to_string(pad_ms);
     if (const auto it = clone_cache_.find(key); it != clone_cache_.end()) {
       return &it->second;
     }
-    const auto wav = read_wav_resampled_f32(req.ref_audio_path, weights_.cfg.speaker_encoder.sample_rate);
+    const int sr = weights_.cfg.speaker_encoder.sample_rate;
+    const auto wav = read_wav_resampled_f32(req.ref_audio_path, sr);
     ClonePromptCacheEntry entry;
     entry.spk_emb = speaker_enc_.encode_wav(weights_, wav.data(), static_cast<int>(wav.size()), stream_);
     if (want_icl) {
-      entry.ref_codes = speech_enc_.encode_wav(weights_, wav.data(), static_cast<int>(wav.size()),
+      const auto icl_wav = ensure_icl_trailing_silence(wav.data(), static_cast<int>(wav.size()), sr, pad_ms);
+      entry.ref_codes = speech_enc_.encode_wav(weights_, icl_wav.data(), static_cast<int>(icl_wav.size()),
                                                entry.ref_frames, stream_);
     }
     if (clone_cache_.size() >= 16) clone_cache_.clear();
@@ -118,7 +121,10 @@ const ClonePromptCacheEntry* Qwen3TTS::resolve_clone_features(
   if (req.ref_wav_24k != nullptr && req.ref_wav_samples > 0) {
     scratch.spk_emb = speaker_enc_.encode_wav(weights_, req.ref_wav_24k, req.ref_wav_samples, stream_);
     if (want_icl) {
-      scratch.ref_codes = speech_enc_.encode_wav(weights_, req.ref_wav_24k, req.ref_wav_samples,
+      const int sr = weights_.cfg.speaker_encoder.sample_rate;
+      const int pad_ms = std::clamp(req.icl_min_trailing_silence_ms, 0, 5000);
+      const auto icl_wav = ensure_icl_trailing_silence(req.ref_wav_24k, req.ref_wav_samples, sr, pad_ms);
+      scratch.ref_codes = speech_enc_.encode_wav(weights_, icl_wav.data(), static_cast<int>(icl_wav.size()),
                                                  scratch.ref_frames, stream_);
     }
     return &scratch;
@@ -529,6 +535,40 @@ void write_wav_pcm16(const std::filesystem::path& path, const float* samples, st
   }
   out.write(reinterpret_cast<const char*>(pcm.data()), data_bytes);
   if (!out) throw std::runtime_error("qwen3_tts: failed writing wav " + path.string());
+}
+
+std::vector<float> ensure_icl_trailing_silence(const float* wav, int num_samples, int sample_rate,
+                                               int min_silence_ms) {
+  if (wav == nullptr || num_samples <= 0) return {};
+  std::vector<float> out(wav, wav + num_samples);
+  if (sample_rate <= 0 || min_silence_ms <= 0) return out;
+
+  const int clamped_ms = std::min(min_silence_ms, 5000);
+  const int target_silent = static_cast<int>(std::llround(double(sample_rate) * double(clamped_ms) / 1000.0));
+  if (target_silent <= 0) return out;
+
+  // -45 dBFS threshold: catches speech/breath tails while treating clean digital/mic floor as silence.
+  constexpr float kSilenceThresh = 0.005623413f;
+  int trailing_silent = 0;
+  for (int i = num_samples - 1; i >= 0 && trailing_silent < target_silent; --i) {
+    if (std::fabs(wav[i]) <= kSilenceThresh) {
+      ++trailing_silent;
+    } else {
+      break;
+    }
+  }
+  if (trailing_silent >= target_silent) return out;
+
+  // If the clip ends mid-waveform with zero silence, apply a short 5ms fade-out before zeros to prevent a click.
+  if (trailing_silent == 0) {
+    const int fade = std::min(num_samples, std::max(1, sample_rate / 200));
+    for (int i = 0; i < fade; ++i) {
+      const float gain = float(fade - 1 - i) / float(fade);
+      out[num_samples - fade + i] *= gain;
+    }
+  }
+  out.resize(std::size_t(num_samples) + std::size_t(target_silent - trailing_silent), 0.0f);
+  return out;
 }
 
 }  // namespace h3::qwen3_tts

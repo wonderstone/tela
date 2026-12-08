@@ -210,6 +210,9 @@ h3::qwen3_tts::GenerateRequest parse_request(const nlohmann::json& j, const Qwen
   } else if (j.contains("x_vector_only") && j["x_vector_only"].is_boolean()) {
     req.x_vector_only_mode = j["x_vector_only"].get<bool>();
   }
+  if (j.contains("icl_min_trailing_silence_ms") && j["icl_min_trailing_silence_ms"].is_number_integer()) {
+    req.icl_min_trailing_silence_ms = std::clamp(j["icl_min_trailing_silence_ms"].get<int>(), 0, 5000);
+  }
 
   if (j.contains("out") && j["out"].is_string() && !j["out"].get<std::string>().empty()) {
     out_path = validate_allowed_path(j["out"].get<std::string>(), cfg.allowed_roots, "out", false, /*require_wav_ext=*/true);

@@ -37,6 +37,7 @@ struct GenerateRequest {
   std::filesystem::path ref_audio_path;
   std::string ref_text;
   bool x_vector_only_mode = false;
+  int icl_min_trailing_silence_ms = 550;  // Pad ICL ref_audio trailing silence to avoid Mimi boundary bleed (0=off).
   const float* ref_wav_24k = nullptr;
   int ref_wav_samples = 0;
 
@@ -125,5 +126,10 @@ class Qwen3TTS {
 };
 
 void write_wav_pcm16(const std::filesystem::path& path, const float* samples, std::size_t count, int sample_rate);
+
+// Ensure ICL reference audio ends with at least `min_silence_ms` of silence (<= -45 dBFS)
+// before Mimi 12.5Hz SpeechEncoder tokenization, preventing trailing-phoneme bleed into target frame 0.
+std::vector<float> ensure_icl_trailing_silence(const float* wav, int num_samples, int sample_rate,
+                                               int min_silence_ms = 550);
 
 }  // namespace h3::qwen3_tts
