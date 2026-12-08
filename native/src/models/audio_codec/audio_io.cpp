@@ -312,7 +312,7 @@ AudioBuffer read_audio(const std::filesystem::path& path,
        "-of", "default=noprint_wrappers=1", staged.string()},
       false, true, false);
   const auto probe_bytes = probe.read_all_bounded(16u << 10, 30000);
-  if (probe.finish(10000) != 0) {
+  if (probe.finish() != 0) {
     throw std::runtime_error("audio_io: ffprobe failed on " + path.string());
   }
   const std::string probe_str(reinterpret_cast<const char*>(probe_bytes.data()), probe_bytes.size());
@@ -336,7 +336,7 @@ AudioBuffer read_audio(const std::filesystem::path& path,
        "-ar", std::to_string(sample_rate), "pipe:1"},
       false, true, false);
   const auto pcm_bytes = dec.read_all_bounded(kMaxDecodedPcmBytes, 60000);
-  if (dec.finish(10000) != 0) {
+  if (dec.finish() != 0) {
     throw std::runtime_error("audio_io: ffmpeg failed decoding " + path.string());
   }
   const std::size_t frame_bytes = std::size_t(channels) * sizeof(float);

@@ -35,7 +35,7 @@ std::vector<std::uint8_t> capture_proc_bounded(const std::vector<std::string>& a
                                              int timeout_ms = 120000) {
   os::Process proc(args, false, true, false);
   std::vector<std::uint8_t> data = proc.read_all_bounded(max_bytes, timeout_ms);
-  const int rc = proc.finish(10000);
+  const int rc = proc.finish();
   if (rc != 0) throw std::runtime_error("ltx23 media: command failed (" + args.front() + ")");
   return data;
 }
@@ -699,22 +699,29 @@ void Ltx23Pipeline::validate_request(const Ltx23GenerateRequest& req, const std:
     }
     (void)normalize_frame_index(g.frame_idx, req.frames);
   }
-  const std::int64_t t_lat_budget = (req.frames - 1) / 8 + 1;
-  const std::int64_t h_lat_budget = req.height / 32;
-  const std::int64_t w_lat_budget = req.width / 32;
-  const std::int64_t base_v_budget = t_lat_budget * h_lat_budget * w_lat_budget;
-  std::int64_t appended_v_budget = 0;
+  const bool do_sp_up_b = req.two_stage_upsample && req.upsample_spatial;
+  const bool do_tm_up_b = req.two_stage_upsample && req.upsample_temporal;
+  const int w1_b = do_sp_up_b ? (req.width / 2) : req.width;
+  const int h1_b = do_sp_up_b ? (req.height / 2) : req.height;
+  const int f1_b = (do_tm_up_b && req.frames > 1) ? (1 + (req.frames - 1) / 2) : req.frames;
+  const std::int64_t base_v1_budget =
+      static_cast<std::int64_t>((f1_b - 1) / 8 + 1) * (h1_b / 32) * (w1_b / 32);
+  const std::int64_t base_v2_budget =
+      static_cast<std::int64_t>((req.frames - 1) / 8 + 1) * (req.height / 32) * (req.width / 32);
+  std::int64_t appended_v1_budget = 0;
   for (const GuideSpec& g : req.guides) {
     if (g.media_path.empty() || g.strength <= 0.0f || g.inplace) continue;
     const int ds = (g.downscale_factor > 0) ? g.downscale_factor : 1;
-    const std::int64_t gh = std::max<std::int64_t>(1, (req.height / ds) / 32);
-    const std::int64_t gw = std::max<std::int64_t>(1, (req.width / ds) / 32);
-    const int g_frames = (g.max_frames > 0) ? g.max_frames : 1;
+    const std::int64_t gh = std::max<std::int64_t>(1, (h1_b / ds) / 32);
+    const std::int64_t gw = std::max<std::int64_t>(1, (w1_b / ds) / 32);
+    // max_frames == 0 means decode up to full Stage-1 target frame count f1_b (#3).
+    const int g_frames = (g.max_frames > 0) ? std::min(g.max_frames, f1_b) : f1_b;
     const std::int64_t gt = (g_frames - 1) / 8 + 1;
-    appended_v_budget += gt * gh * gw;
+    appended_v1_budget += gt * gh * gw;
   }
-  if (base_v_budget <= 0 || base_v_budget + appended_v_budget > 65536LL) {
-    throw std::invalid_argument("ltx23: combined target + guide latent token count exceeds 65536 budget");
+  if (base_v1_budget <= 0 || base_v2_budget <= 0 || base_v1_budget + appended_v1_budget > 65536LL ||
+      base_v2_budget > 65536LL) {
+    throw std::invalid_argument("ltx23: stage latent token count (base + appended guides) exceeds 65536 budget");
   }
   const double audio_sec_budget = static_cast<double>(req.frames) / static_cast<double>(req.fps);
   if (audio_sec_budget > 60.0) {
@@ -845,6 +852,16 @@ Ltx23Result Ltx23Pipeline::generate(const Ltx23GenerateRequest& req,
   int ref_a_len = 0;
   if (!req.ref_audio_path.empty() && req.ref_audio_strength > 0.0f) {
     const audio_codec::AudioBuffer ref_buf = audio_codec::read_audio(req.ref_audio_path, req.allowed_read_roots);
+    // Check combined audio + ref_audio token budget BEFORE Audio VAE workspace allocation (#3).
+    const double ref_sec = (ref_buf.sample_rate > 0)
+                               ? (static_cast<double>(ref_buf.frames) / static_cast<double>(ref_buf.sample_rate))
+                               : 0.0;
+    const double est_samples_16k = ref_sec * static_cast<double>(impl_->cfg.audio_vae.sample_rate);
+    const double est_mel = est_samples_16k / static_cast<double>(impl_->cfg.audio_vae.hop_length) + 1.0;
+    const int est_ref_lat = static_cast<int>(std::ceil(est_mel / 4.0));
+    if (a_tok1 + est_ref_lat > 4096) {
+      throw std::invalid_argument("ltx23: combined target + ref_audio tokens exceed 4096 budget");
+    }
     const AudioLatent a_ref = impl_->vae_a.encode(ref_buf, 0, stream);
     ref_a_len = a_ref.t;
     if (a_tok1 + ref_a_len > 4096) {

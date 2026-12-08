@@ -527,6 +527,9 @@ nlohmann::json ltx23_generate(Ltx23Server& srv, const std::string& body_json, in
   };
   if (!request_id.empty()) {
     std::lock_guard<std::mutex> hl(srv.health_mu);
+    if (srv.active_request_ids.count(request_id) > 0) {
+      throw std::invalid_argument("ltx23: duplicate active request_id: " + request_id);
+    }
     srv.active_request_ids.insert(request_id);
     srv.finished_request_ok.erase(request_id);
   }

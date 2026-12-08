@@ -570,10 +570,11 @@ std::vector<std::uint8_t> Process::read_all_bounded(std::size_t max_bytes, int t
 int Process::finish(int timeout_ms) {
   using Clock = std::chrono::steady_clock;
   int eff_ms = timeout_ms;
-  if (eff_ms <= 0 && has_deadline_) {
+  if (has_deadline_) {
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
     const std::int64_t rem_ms = (deadline_ns_ - now_ns) / 1000000LL;
-    eff_ms = (rem_ms > 0) ? static_cast<int>(std::min<std::int64_t>(rem_ms, INT_MAX)) : 1;
+    const int stored_ms = (rem_ms > 0) ? static_cast<int>(std::min<std::int64_t>(rem_ms, INT_MAX)) : 1;
+    eff_ms = (eff_ms > 0) ? std::min(eff_ms, stored_ms) : stored_ms;
   }
 #ifdef _WIN32
   if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
@@ -1105,7 +1106,7 @@ void write_exclusive_file_in_roots(const fs::path& path, const std::vector<fs::p
     throw;
   }
 #else
-  const int fd = ::open(full.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+  const int fd = ::open(full.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) throw std::runtime_error("cannot create exclusive file: " + full.string());
   try {
     verify_handle_within_roots(final_path_from_fd(fd), roots);
@@ -1135,13 +1136,27 @@ void publish_file_handle_bound_unlocked(const fs::path& src_tmp, const fs::path&
   const fs::path safe_parent = ensure_dir_in_roots(dst_final.parent_path(), roots);
   const fs::path dst = safe_parent / dst_final.filename();
 #ifdef _WIN32
-  HANDLE h_src = CreateFileW(src_tmp.c_str(), DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
-                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-  if (h_src == INVALID_HANDLE_VALUE) {
-    throw std::runtime_error("cannot open source file for handle-bound publish: " + src_tmp.string());
+  HANDLE h_dst_dir = CreateFileW(safe_parent.c_str(), FILE_LIST_DIRECTORY | FILE_ADD_FILE | SYNCHRONIZE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h_dst_dir == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("cannot open verified destination directory: " + safe_parent.string());
   }
+  HANDLE h_src = INVALID_HANDLE_VALUE;
   try {
+    BY_HANDLE_FILE_INFORMATION dfi{};
+    if (!GetFileInformationByHandle(h_dst_dir, &dfi) || (dfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        !(dfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      throw std::runtime_error("destination parent is not a real directory: " + safe_parent.string());
+    }
+    verify_handle_within_roots(final_path_from_handle(h_dst_dir), roots);
+
+    h_src = CreateFileW(src_tmp.c_str(), DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h_src == INVALID_HANDLE_VALUE) {
+      throw std::runtime_error("cannot open source file for handle-bound publish: " + src_tmp.string());
+    }
     BY_HANDLE_FILE_INFORMATION fi{};
     if (!GetFileInformationByHandle(h_src, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
         (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -1153,20 +1168,23 @@ void publish_file_handle_bound_unlocked(const fs::path& src_tmp, const fs::path&
         ((dst_attr & FILE_ATTRIBUTE_REPARSE_POINT) || (dst_attr & FILE_ATTRIBUTE_DIRECTORY))) {
       throw std::runtime_error("refusing to publish onto symlink/directory destination: " + dst.string());
     }
-    const std::wstring dst_w = dst.wstring();
-    const std::size_t buf_sz = sizeof(FILE_RENAME_INFO) + (dst_w.size() + 1u) * sizeof(wchar_t);
+    // Bind rename directly to verified destination directory handle (RootDirectory = h_dst_dir) with relative filename (#2).
+    const std::wstring dst_name = dst_final.filename().wstring();
+    const std::size_t buf_sz = sizeof(FILE_RENAME_INFO) + (dst_name.size() + 1u) * sizeof(wchar_t);
     std::vector<std::byte> buf(buf_sz, std::byte{0});
     auto* ri = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
     ri->ReplaceIfExists = TRUE;
-    ri->RootDirectory = nullptr;
-    ri->FileNameLength = static_cast<DWORD>(dst_w.size() * sizeof(wchar_t));
-    std::memcpy(ri->FileName, dst_w.c_str(), (dst_w.size() + 1u) * sizeof(wchar_t));
+    ri->RootDirectory = h_dst_dir;
+    ri->FileNameLength = static_cast<DWORD>(dst_name.size() * sizeof(wchar_t));
+    std::memcpy(ri->FileName, dst_name.c_str(), (dst_name.size() + 1u) * sizeof(wchar_t));
     if (!SetFileInformationByHandle(h_src, FileRenameInfo, ri, static_cast<DWORD>(buf_sz))) {
       throw std::runtime_error("SetFileInformationByHandle(FileRenameInfo) failed publishing: " + dst.string());
     }
     CloseHandle(h_src);
+    CloseHandle(h_dst_dir);
   } catch (...) {
-    CloseHandle(h_src);
+    if (h_src != INVALID_HANDLE_VALUE) CloseHandle(h_src);
+    CloseHandle(h_dst_dir);
     throw;
   }
 #else
@@ -1218,38 +1236,42 @@ void publish_file_pair_in_roots(const fs::path& src1, const fs::path& dst1, cons
   std::error_code ec;
   fs::path bak1;
   bool backed_up = false;
+  // Copy-backup existing dst1 without moving it away so final1 is never absent before replacement (#13).
   if (fs::exists(final1, ec) && !ec) {
+    if (fs::is_symlink(final1, ec) || !fs::is_regular_file(final1, ec)) {
+      throw std::runtime_error("refusing to replace non-regular primary destination: " + final1.string());
+    }
+    const std::vector<std::byte> old_bytes = read_regular_file_bounded(final1, std::size_t(1) << 30, roots);
     std::random_device rd;
     bak1 = p1 / (".bak_" + std::to_string(process_id()) + "_" + std::to_string(rd()) + "_" + dst1.filename().string());
-    publish_file_handle_bound_unlocked(final1, bak1, roots);
+    write_exclusive_file_in_roots(bak1, roots, old_bytes.data(), old_bytes.size());
     backed_up = true;
   }
   try {
     publish_file_handle_bound_unlocked(src1, dst1, roots);
-    try {
-      publish_file_handle_bound_unlocked(src2, dst2, roots);
-    } catch (...) {
-      // Roll back dst1 so a failed second publication never leaves a mixed pair.
-      try {
-        if (backed_up) {
-          publish_file_handle_bound_unlocked(bak1, dst1, roots);
-        } else {
-          fs::remove(final1, ec);
-        }
-      } catch (...) {
-      }
-      throw;
-    }
-    if (backed_up) fs::remove(bak1, ec);
   } catch (...) {
-    if (backed_up && !fs::exists(final1, ec)) {
-      try {
+    if (backed_up) fs::remove(bak1, ec);
+    throw;
+  }
+  try {
+    publish_file_handle_bound_unlocked(src2, dst2, roots);
+  } catch (const std::exception& pub2_err) {
+    try {
+      if (backed_up) {
         publish_file_handle_bound_unlocked(bak1, dst1, roots);
-      } catch (...) {
+      } else {
+        std::error_code rm_ec;
+        fs::remove(final1, rm_ec);
+        if (rm_ec) throw std::runtime_error(rm_ec.message());
       }
+    } catch (const std::exception& rb_err) {
+      throw std::runtime_error(std::string("secondary publish failed (") + pub2_err.what() +
+                               ") and rollback of primary failed (" + rb_err.what() +
+                               (backed_up ? ("; backup preserved at " + bak1.string()) : "") + ")");
     }
     throw;
   }
+  if (backed_up) fs::remove(bak1, ec);
 }
 
 }

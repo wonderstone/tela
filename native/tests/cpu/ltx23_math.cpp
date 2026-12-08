@@ -305,5 +305,45 @@ int main() {
       caught_guide_budget = true;
     }
     check::require(caught_guide_budget, "combined target + guide tokens > 65536 must be rejected");
+
+    // Stage-specific preflight (#3): valid 2-stage 1280x768 241f with 2 guides passes (stage1=22320, stage2=29760).
+    Ltx23GenerateRequest valid_2s = bad_req;
+    valid_2s.sampler.manual_sigmas.clear();
+    valid_2s.width = 1280;
+    valid_2s.height = 768;
+    valid_2s.frames = 241;
+    valid_2s.two_stage_upsample = true;
+    valid_2s.upsample_spatial = true;
+    for (int i = 0; i < 2; ++i) {
+      GuideSpec g;
+      g.media_path = "guide.mp4";
+      g.strength = 1.0f;
+      g.inplace = false;
+      g.max_frames = 0;  // Full Stage-1 length (241f -> 31*12*20 = 7440 each; 7440 + 2*7440 = 22320 <= 65536)
+      valid_2s.guides.push_back(g);
+    }
+    Ltx23Pipeline::validate_request(valid_2s, "out.mp4");
+
+    // max_frames=0 oversized single-stage guide must be caught by preflight before allocation (#3).
+    Ltx23GenerateRequest huge_zero_max = bad_req;
+    huge_zero_max.sampler.manual_sigmas.clear();
+    huge_zero_max.width = 1024;
+    huge_zero_max.height = 1024;
+    huge_zero_max.frames = 257;  // 33 * 32 * 32 = 33792 base
+    {
+      GuideSpec g;
+      g.media_path = "guide.mp4";
+      g.strength = 1.0f;
+      g.inplace = false;
+      g.max_frames = 0;  // 33792 -> combined 67584 > 65536
+      huge_zero_max.guides.push_back(g);
+    }
+    bool caught_zero_max = false;
+    try {
+      Ltx23Pipeline::validate_request(huge_zero_max, "out.mp4");
+    } catch (const std::invalid_argument&) {
+      caught_zero_max = true;
+    }
+    check::require(caught_zero_max, "max_frames=0 guide exceeding combined 65536 budget must be rejected");
   });
 }
