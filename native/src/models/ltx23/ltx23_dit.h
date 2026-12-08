@@ -74,6 +74,7 @@ class AvDitModel {
   int streamed_block_count() const noexcept;
   DitPrecision active_precision() const noexcept;
   std::size_t resident_vram_bytes() const noexcept;
+  void validate_lora_stack(const LoraHostStack& loras) const;
 
   // Runs one full AV DiT denoising step with optional runtime LoRA stack.
   DitForwardOutput forward(const DitForwardInput& in, const LoraDeviceStack* loras = nullptr,

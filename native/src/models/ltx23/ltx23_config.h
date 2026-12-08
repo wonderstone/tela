@@ -186,6 +186,7 @@ struct GuideSpec {
   int max_frames = 0;                // 0 = all (for image=1)
   int crf = 0;                       // optional H264 preprocessing CRF matching LTXVPreprocess (0=off)
   int downscale_factor = 0;          // 0 = auto from loaded IC-LoRA metadata, >=1 explicit
+  bool end_anchored = false;         // preserves <0 end-anchoring across positive Stage-1 index remapping
 };
 
 struct SamplerSpec {

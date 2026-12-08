@@ -567,8 +567,10 @@ struct VideoVae::Impl {
     enc_conv_in = load_conv3d_host(file, "vae.encoder.conv_in");
     enc_conv_out = load_conv3d_host(file, "vae.encoder.conv_out");
     const int patch_c = 3 * cfg.patch_size * cfg.patch_size;
-    if (enc_conv_in.in_c != patch_c || enc_conv_out.out_c < 128) {
-      throw std::runtime_error("ltx23 video_vae: unexpected encoder input/output channels");
+    if (enc_conv_in.in_c != patch_c || enc_conv_out.out_c < 128 || enc_conv_in.k_t != 3 ||
+        enc_conv_in.k_h != 3 || enc_conv_in.k_w != 3 || enc_conv_out.k_t != 3 || enc_conv_out.k_h != 3 ||
+        enc_conv_out.k_w != 3) {
+      throw std::runtime_error("ltx23 video_vae: unexpected encoder input/output channels or kernel");
     }
     int enc_c = enc_conv_in.out_c;
     for (std::size_t bi = 0; bi < cfg.encoder_blocks.size(); ++bi) {
@@ -589,8 +591,9 @@ struct VideoVae::Impl {
         }
       } else {
         eb.downsample = load_conv3d_host(file, bp + ".conv");
-        if (eb.downsample.in_c != enc_c) {
-          throw std::runtime_error("ltx23 video_vae: encoder downsample channel mismatch");
+        if (eb.downsample.in_c != enc_c || eb.downsample.k_t != 3 || eb.downsample.k_h != 3 ||
+            eb.downsample.k_w != 3) {
+          throw std::runtime_error("ltx23 video_vae: encoder downsample channel or kernel mismatch");
         }
         enc_c *= std::max(1, sp.multiplier);
       }
@@ -602,8 +605,10 @@ struct VideoVae::Impl {
 
     dec_conv_in = load_conv3d_host(file, "vae.decoder.conv_in");
     dec_conv_out = load_conv3d_host(file, "vae.decoder.conv_out");
-    if (dec_conv_in.in_c != 128 || dec_conv_out.out_c != patch_c) {
-      throw std::runtime_error("ltx23 video_vae: unexpected decoder input/output channels");
+    if (dec_conv_in.in_c != 128 || dec_conv_out.out_c != patch_c || dec_conv_in.k_t != 3 ||
+        dec_conv_in.k_h != 3 || dec_conv_in.k_w != 3 || dec_conv_out.k_t != 3 || dec_conv_out.k_h != 3 ||
+        dec_conv_out.k_w != 3) {
+      throw std::runtime_error("ltx23 video_vae: unexpected decoder input/output channels or kernel");
     }
     int dec_c = dec_conv_in.out_c;
     // CausalVideoAutoencoder builds decoder up_blocks in reverse order of cfg.decoder_blocks.
@@ -630,8 +635,9 @@ struct VideoVae::Impl {
         const int st = (sp.kind.find("time") != std::string::npos || sp.kind.find("all") != std::string::npos) ? 2 : 1;
         const int sh = (sp.kind.find("space") != std::string::npos || sp.kind.find("all") != std::string::npos) ? 2 : 1;
         const int d2s = st * sh * sh;
-        if (db.upsample.in_c != dec_c || db.upsample.out_c <= 0 || (db.upsample.out_c % d2s) != 0) {
-          throw std::runtime_error("ltx23 video_vae: decoder upsample channel mismatch");
+        if (db.upsample.in_c != dec_c || db.upsample.out_c <= 0 || (db.upsample.out_c % d2s) != 0 ||
+            db.upsample.k_t != 3 || db.upsample.k_h != 3 || db.upsample.k_w != 3) {
+          throw std::runtime_error("ltx23 video_vae: decoder upsample channel or kernel mismatch");
         }
         dec_c = db.upsample.out_c / d2s;
       }
@@ -1059,9 +1065,15 @@ struct AudioVaeVocoder::Impl {
     ResBlock2dHost rb;
     rb.c1 = load_conv2d_host(st, pfx + ".conv1");
     rb.c2 = load_conv2d_host(st, pfx + ".conv2");
+    if (rb.c1.k_h != 3 || rb.c1.k_w != 3 || rb.c2.k_h != 3 || rb.c2.k_w != 3) {
+      throw std::runtime_error("ltx23 audio_vae: expected 3x3 kernels at '" + pfx + "'");
+    }
     if (st.has(pfx + ".nin_shortcut.conv.weight") || st.has(pfx + ".nin_shortcut.weight")) {
       rb.has_skip = true;
       rb.skip = load_conv2d_host(st, pfx + ".nin_shortcut");
+      if (rb.skip.k_h != 1 || rb.skip.k_w != 1) {
+        throw std::runtime_error("ltx23 audio_vae: expected 1x1 nin_shortcut at '" + pfx + "'");
+      }
     }
     return rb;
   }
@@ -1085,8 +1097,9 @@ struct AudioVaeVocoder::Impl {
 
     enc_conv_in = load_conv2d_host(file, "audio_vae.encoder.conv_in");
     enc_conv_out = load_conv2d_host(file, "audio_vae.encoder.conv_out");
-    if (enc_conv_in.in_c != 2 || enc_conv_out.out_c < 16) {
-      throw std::runtime_error("ltx23 audio_vae: unexpected encoder input/output channels");
+    if (enc_conv_in.in_c != 2 || enc_conv_out.out_c < 16 || enc_conv_in.k_h != 3 || enc_conv_in.k_w != 3 ||
+        enc_conv_out.k_h != 3 || enc_conv_out.k_w != 3) {
+      throw std::runtime_error("ltx23 audio_vae: unexpected encoder input/output channels or kernel");
     }
     enc_mid1 = load_res2d(file, "audio_vae.encoder.mid.block_1");
     enc_mid2 = load_res2d(file, "audio_vae.encoder.mid.block_2");
@@ -1105,8 +1118,9 @@ struct AudioVaeVocoder::Impl {
 
     dec_conv_in = load_conv2d_host(file, "audio_vae.decoder.conv_in");
     dec_conv_out = load_conv2d_host(file, "audio_vae.decoder.conv_out");
-    if (dec_conv_in.in_c <= 0 || (128 % dec_conv_in.in_c) != 0 || dec_conv_out.out_c != 2) {
-      throw std::runtime_error("ltx23 audio_vae: unexpected decoder input/output channels");
+    if (dec_conv_in.in_c <= 0 || (128 % dec_conv_in.in_c) != 0 || dec_conv_out.out_c != 2 ||
+        dec_conv_in.k_h != 3 || dec_conv_in.k_w != 3 || dec_conv_out.k_h != 3 || dec_conv_out.k_w != 3) {
+      throw std::runtime_error("ltx23 audio_vae: unexpected decoder input/output channels or kernel");
     }
     dec_mid1 = load_res2d(file, "audio_vae.decoder.mid.block_1");
     dec_mid2 = load_res2d(file, "audio_vae.decoder.mid.block_2");
@@ -1535,13 +1549,26 @@ struct LatentUpsampler::Impl {
     norm_in_w = read_st_f32(file, "initial_norm.weight");
     norm_in_b = read_st_f32(file, "initial_norm.bias");
     conv_out = load_conv3d_host(file, "final_conv");
+    auto require_k333 = [](const Conv3dHost& c, const char* what) {
+      if (c.k_t != 3 || c.k_h != 3 || c.k_w != 3) {
+        throw std::runtime_error(std::string("ltx23 upsampler: expected 3x3x3 kernel for ") + what);
+      }
+    };
+    require_k333(conv_in, "initial_conv");
+    require_k333(conv_out, "final_conv");
     if (conv_in.in_c != 128 || conv_in.out_c != c_mid || conv_out.in_c != c_mid || conv_out.out_c != 128 ||
         norm_in_w.size() != static_cast<std::size_t>(c_mid) || norm_in_b.size() != static_cast<std::size_t>(c_mid)) {
       throw std::runtime_error("ltx23 upsampler: initial/final layer shape mismatch");
     }
     for (int i = 0; i < cfg.num_blocks_per_stage; ++i) {
-      res_pre.push_back(load_res("res_blocks." + std::to_string(i)));
-      res_post.push_back(load_res("post_upsample_res_blocks." + std::to_string(i)));
+      auto r_pre = load_res("res_blocks." + std::to_string(i));
+      require_k333(r_pre.c1, "res_blocks.conv1");
+      require_k333(r_pre.c2, "res_blocks.conv2");
+      res_pre.push_back(std::move(r_pre));
+      auto r_post = load_res("post_upsample_res_blocks." + std::to_string(i));
+      require_k333(r_post.c1, "post_upsample_res_blocks.conv1");
+      require_k333(r_post.c2, "post_upsample_res_blocks.conv2");
+      res_post.push_back(std::move(r_post));
     }
     const auto& u0 = file.at("upsampler.0.weight");
     up0_w = read_st_f32(file, "upsampler.0.weight");
@@ -1551,9 +1578,9 @@ struct LatentUpsampler::Impl {
       if (has_meta && (!cfg.spatial_upsample || cfg.temporal_upsample)) {
         throw std::runtime_error("ltx23 upsampler: 4D spatial weights conflict with metadata");
       }
-      if (up0_shape[0] != c_mid * 4 || up0_shape[1] != c_mid ||
+      if (up0_shape[0] != c_mid * 4 || up0_shape[1] != c_mid || up0_shape[2] != 3 || up0_shape[3] != 3 ||
           (!up0_b.empty() && up0_b.size() != static_cast<std::size_t>(c_mid) * 4u)) {
-        throw std::runtime_error("ltx23 upsampler: spatial upsampler.0 shape mismatch");
+        throw std::runtime_error("ltx23 upsampler: spatial upsampler.0 shape/kernel mismatch");
       }
       cfg.spatial_upsample = true;
       cfg.temporal_upsample = false;
@@ -1561,9 +1588,9 @@ struct LatentUpsampler::Impl {
       if (has_meta && (!cfg.temporal_upsample || cfg.spatial_upsample)) {
         throw std::runtime_error("ltx23 upsampler: 5D temporal weights conflict with metadata");
       }
-      if (up0_shape[0] != c_mid * 2 || up0_shape[1] != c_mid ||
-          (!up0_b.empty() && up0_b.size() != static_cast<std::size_t>(c_mid) * 2u)) {
-        throw std::runtime_error("ltx23 upsampler: temporal upsampler.0 shape mismatch");
+      if (up0_shape[0] != c_mid * 2 || up0_shape[1] != c_mid || up0_shape[2] != 3 || up0_shape[3] != 3 ||
+          up0_shape[4] != 3 || (!up0_b.empty() && up0_b.size() != static_cast<std::size_t>(c_mid) * 2u)) {
+        throw std::runtime_error("ltx23 upsampler: temporal upsampler.0 shape/kernel mismatch");
       }
       cfg.spatial_upsample = false;
       cfg.temporal_upsample = true;

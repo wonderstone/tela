@@ -48,6 +48,7 @@ class Process {
 
   void write_all(const void* data, std::size_t bytes) const;
   std::vector<std::uint8_t> read_all() const;
+  std::vector<std::uint8_t> read_all_bounded(std::size_t max_bytes, int timeout_ms = 0);
   int finish();
 
  private:
@@ -82,6 +83,19 @@ std::FILE* popen_cmd(const char* cmd, const char* mode) noexcept;
 int pclose_cmd(std::FILE* pipe) noexcept;
 
 int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin_data, std::size_t stdin_bytes);
+
+// Handle-bound filesystem safety helpers (no symlink/reparse point traversal, final path bound inside roots).
+std::filesystem::path ensure_dir_in_roots(const std::filesystem::path& dir,
+                                          const std::vector<std::filesystem::path>& roots);
+void verify_regular_file_in_roots(const std::filesystem::path& path,
+                                  const std::vector<std::filesystem::path>& roots);
+std::vector<std::byte> read_regular_file_bounded(const std::filesystem::path& path, std::size_t max_bytes,
+                                                 const std::vector<std::filesystem::path>& roots = {});
+void write_exclusive_file_in_roots(const std::filesystem::path& path,
+                                   const std::vector<std::filesystem::path>& roots, const void* data,
+                                   std::size_t bytes);
+void publish_file_in_roots(const std::filesystem::path& src_tmp, const std::filesystem::path& dst_final,
+                           const std::vector<std::filesystem::path>& roots);
 
 }
 

@@ -207,6 +207,12 @@ int main() {
     check::require(map_frame_index_to_stage1(24, 49, 25) == 12 && map_frame_index_to_stage1(-1, 49, 25) == 24 &&
                        map_frame_index_to_stage1(-17, 49, 25) == 16,
                    "half-rate Stage-1 mapping mismatch");
+    // Preserving tail-anchoring across positive Stage-1 index remapping (-17 -> +16 in 25f):
+    const int s1_idx = map_frame_index_to_stage1(-17, 49, 25);
+    const int s1_inplace = compute_inplace_guide_start_latent(s1_idx, true, true, 2, 25, 4);
+    check::require(s1_inplace == 1, "Stage-1 tail-anchored multi-frame guide must start at 1 (not 2)");
+    const int s1_addguide = compute_add_guide_frame_offset(s1_idx, true, 25, 16);
+    check::require(s1_addguide == 1, "Stage-1 tail-anchored AddGuide offset must start at 1 (not 16)");
 
     std::vector<double> ct, ch, cw, et, eh, ew;
     build_video_coords(2, 1, 1, 9, 1, 24.0f, false, ct, ch, cw, et, eh, ew);
@@ -254,5 +260,28 @@ int main() {
       caught_cont = true;
     }
     check::require(caught_cont, "1-frame .mp4 container must be rejected");
+
+    // FPS < 1.0 and >201 manual_sigmas must fail closed.
+    Ltx23GenerateRequest bad_fps = bad_req;
+    bad_fps.sampler.manual_sigmas.clear();
+    bad_fps.fps = 0.25f;
+    bool caught_fps = false;
+    try {
+      Ltx23Pipeline::validate_request(bad_fps, "out.mp4");
+    } catch (const std::invalid_argument&) {
+      caught_fps = true;
+    }
+    check::require(caught_fps, "fps < 1.0 must be rejected");
+
+    Ltx23GenerateRequest too_many_sigmas = bad_req;
+    too_many_sigmas.sampler.manual_sigmas.assign(202, 0.5f);
+    too_many_sigmas.sampler.manual_sigmas.back() = 0.0f;
+    bool caught_ms_cap = false;
+    try {
+      Ltx23Pipeline::validate_request(too_many_sigmas, "out.mp4");
+    } catch (const std::invalid_argument&) {
+      caught_ms_cap = true;
+    }
+    check::require(caught_ms_cap, "manual_sigmas exceeding 201 entries must be rejected");
   });
 }

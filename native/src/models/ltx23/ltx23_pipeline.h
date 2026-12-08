@@ -19,6 +19,9 @@ namespace h3::ltx23 {
 int normalize_frame_index(int frame_idx, int total_frames);
 int pixel_frame_to_causal_latent_index(int frame_idx, int total_frames);
 int map_frame_index_to_stage1(int frame_idx, int full_frames, int stage1_frames);
+int compute_inplace_guide_start_latent(int frame_idx, bool end_anchored, bool from_tail, int guide_lat_t,
+                                       int total_pix_frames, int target_lat_t);
+int compute_add_guide_frame_offset(int frame_idx, bool end_anchored, int total_pix_frames, int span_pix);
 void build_video_coords(int t_lat, int h_lat, int w_lat, int t_offset_pix, int downscale_factor, float fps,
                         bool first_is_single_causal_frame, std::vector<double>& cs_t, std::vector<double>& cs_h,
                         std::vector<double>& cs_w, std::vector<double>& ce_t, std::vector<double>& ce_h,
@@ -117,7 +120,8 @@ class Ltx23Pipeline {
 
   // Encodes RGB/audio + saves MP4 (with 48 kHz AAC stereo audio muxed via ffmpeg) or PNG if single frame.
   static void write_result_media(const Ltx23Result& res, const std::filesystem::path& output_path,
-                                 const std::filesystem::path& optional_wav_path = {});
+                                 const std::filesystem::path& optional_wav_path = {},
+                                 const std::vector<std::filesystem::path>& writable_roots = {});
 
   // Exposed subsystems for granular numerical parity verification tests.
   Gemma3TextEncoder& text_encoder();

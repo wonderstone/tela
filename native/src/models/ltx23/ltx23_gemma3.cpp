@@ -52,6 +52,11 @@ std::size_t tv_numel(const TensorView& tv) {
 
 float read_scalar_f32(const Safetensors& st, const std::string& key, float fallback) {
   if (!st.has(key)) return fallback;
+  const auto& tv = st.at(key);
+  const std::size_t n = tv_numel(tv);
+  if (n != 1 || !(tv.shape.empty() || (tv.shape.size() == 1 && tv.shape[0] == 1))) {
+    throw std::runtime_error("ltx23 gemma3: expected scalar tensor for '" + key + "'");
+  }
   std::vector<float> v = read_as<float>(st, key);
   return v.empty() ? fallback : v[0];
 }

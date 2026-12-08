@@ -38,13 +38,14 @@ class LoraHostStack {
   int matched_tensor_count() const noexcept { return static_cast<int>(entries_.size()); }
   std::size_t total_device_bytes() const noexcept { return total_bytes_; }
   int max_rank() const noexcept { return max_rank_; }
-
- private:
-  friend class LoraDeviceStack;
   struct Entry {
     LoadedLoraTensor tensor;
     float strength = 1.0f;
   };
+  const std::vector<Entry>& entries() const noexcept { return entries_; }
+
+ private:
+  friend class LoraDeviceStack;
   std::vector<Entry> entries_;
   int ref_downscale_factor_ = 1;
   int max_rank_ = 0;

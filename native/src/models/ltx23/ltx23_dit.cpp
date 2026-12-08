@@ -131,8 +131,13 @@ class WeightReader {
         if (scale_k.size() > 7 && scale_k.ends_with(".weight")) {
           scale_k.replace(scale_k.size() - 7, 7, ".weight_scale");
           if (st_->has(scale_k)) {
+            const auto& sw = st_->at(scale_k);
+            const std::size_t s_numel = tv_numel(sw);
+            if (s_numel != 1 || !(sw.shape.empty() || (sw.shape.size() == 1 && sw.shape[0] == 1))) {
+              throw std::runtime_error("ltx23 dit: expected scalar weight_scale for '" + raw_key + "'");
+            }
             const auto sv = read_as<float>(*st_, scale_k);
-            if (sv.empty() || !std::isfinite(sv[0]) || sv[0] <= 0.0f) {
+            if (sv.size() != 1 || !std::isfinite(sv[0]) || sv[0] <= 0.0f) {
               throw std::runtime_error("ltx23 dit: invalid weight_scale for '" + raw_key + "'");
             }
             s.weight_scale = sv[0];
@@ -387,6 +392,14 @@ struct AvDitModel::Impl {
   std::unique_ptr<Pinned> stream_pinned;
   Pieces stream_pieces;
   Arena scratch_arena;
+  std::unordered_map<std::string, std::pair<int, int>> linear_shapes;
+
+  void record_linear_shape(const std::string& canon, const TensorSpec& s) {
+    constexpr std::string_view k_sfx = ".weight";
+    if (canon.size() > k_sfx.size() && canon.ends_with(k_sfx)) {
+      linear_shapes.emplace(canon.substr(0, canon.size() - k_sfx.size()), std::pair<int, int>{s.rows, s.cols});
+    }
+  }
 
   void load(const std::filesystem::path& path, const Ltx23ModelConfig& c, DitPrecision requested_prec,
             std::size_t vram_budget_bytes) {
@@ -400,6 +413,7 @@ struct AvDitModel::Impl {
       ls.canonical_name = canon;
       const std::string wk = wr.resolve(canon + ".weight");
       ls.weight = wr.inspect(wk, false, requested_prec, quant, exp_r, exp_c);
+      linear_shapes.emplace(canon, std::pair<int, int>{ls.weight.rows, ls.weight.cols});
       off = round_up(off, std::size_t(256));
       ls.weight.offset = off;
       off += ls.weight.bytes;
@@ -508,6 +522,7 @@ struct AvDitModel::Impl {
                                 *present_flag = true;
                               }
                               t = wr.inspect(wr.resolve(canon), f32, requested_prec, quant, exp_r, exp_c);
+                              record_linear_shape(canon, t);
                               off = round_up(off, std::size_t(256));
                               t.offset = off;
                               off += t.bytes;
@@ -1127,6 +1142,22 @@ int AvDitModel::streamed_block_count() const noexcept {
 }
 DitPrecision AvDitModel::active_precision() const noexcept { return impl_ ? impl_->active_prec : DitPrecision::bf16; }
 std::size_t AvDitModel::resident_vram_bytes() const noexcept { return impl_ ? impl_->resident_vram : 0; }
+
+void AvDitModel::validate_lora_stack(const LoraHostStack& loras) const {
+  if (!impl_) throw std::runtime_error("ltx23 dit: model not loaded");
+  for (const auto& entry : loras.entries()) {
+    const auto& lt = entry.tensor;
+    const auto it = impl_->linear_shapes.find(lt.canonical_target);
+    if (it == impl_->linear_shapes.end()) {
+      throw std::runtime_error("ltx23 lora: target '" + lt.canonical_target + "' not present in loaded DiT");
+    }
+    if (lt.rows != it->second.first || lt.cols != it->second.second) {
+      throw std::runtime_error("ltx23 lora: target '" + lt.canonical_target + "' shape " +
+                               std::to_string(lt.rows) + "x" + std::to_string(lt.cols) + " disagrees with DiT " +
+                               std::to_string(it->second.first) + "x" + std::to_string(it->second.second));
+    }
+  }
+}
 
 DitForwardOutput AvDitModel::forward(const DitForwardInput& in, const LoraDeviceStack* loras, cudaStream_t stream) {
   if (!impl_) throw std::runtime_error("ltx23 dit: model not loaded");

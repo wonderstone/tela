@@ -162,11 +162,13 @@ int main() {
 
     // 1. Tokenizer + Gemma-3 12B + DualLinearProjection + Embeddings1DConnector parity.
     if (want("te")) {
-      check::require(ref.has("ctx_video") && ref.has("ctx_audio"), "parity fixture lacks ctx_video/ctx_audio");
+      check::require(ref.has("ctx_video") && ref.has("ctx_audio") && ref.has("token_ids") &&
+                         ref.has("proj_video") && ref.has("proj_audio"),
+                     "parity fixture lacks required te tensors");
       Gemma3TextEncoder te;
       te.load(gemma_path, ckpt_fp8, {}, cfg);
 
-      if (ref.has("token_ids")) {
+      {
         const auto ref_ids = read_sf_i64(ref, "token_ids");
         const TokenizedPrompt got_tok = te.tokenizer().encode_prompt(prompt, true, {}, cfg.gemma.min_tokens);
         expect(!got_tok.ids.empty() && got_tok.ids.size() == ref_ids.size(), "token_ids length mismatch");
@@ -186,7 +188,7 @@ int main() {
         ++comparisons_run;
       }
 
-      if (ref.has("proj_video") && ref.has("proj_audio")) {
+      {
         const TokenizedPrompt tok = te.tokenizer().encode_prompt(prompt, true, {}, cfg.gemma.min_tokens);
         std::vector<float> pv, pa;
         te.debug_forward_hidden_and_proj(tok.ids, tok.attention_mask, pv, pa, stream);
@@ -358,7 +360,11 @@ int main() {
       expect(ma.cosine > 0.995 && ma.rel_l2 < 0.08, "dit audio velocity drift");
       ++comparisons_run;
 
-      if (ref.has("dit_v_ts_cond") && ref.has("dit_v_out_cond") && ref.has("dit_a_out_cond")) {
+      check::require(ref.has("dit_v_ts_cond") && ref.has("dit_v_out_cond") && ref.has("dit_a_out_cond") &&
+                         !distilled_lora_path.empty() && ref.has("dit_v_out_lora") && ref.has("dit_a_out_lora") &&
+                         ref.has("dit_v_out_lora_clean") && ref.has("dit_a_out_lora_clean"),
+                     "parity fixture lacks required dit_cond or dit+lora tensors");
+      {
         const auto vts_cond = read_sf_f32(ref, "dit_v_ts_cond");
         DitForwardInput fi_cond = fi;
         fi_cond.video_timesteps = vts_cond.data();
@@ -378,7 +384,7 @@ int main() {
         ++comparisons_run;
       }
 
-      if (!distilled_lora_path.empty() && ref.has("dit_v_out_lora") && ref.has("dit_a_out_lora")) {
+      {
         LoraHostStack lh;
         LoraSpec ls{distilled_lora_path, 0.8f};
         lh.load({&ls, 1}, cfg.dit.num_layers);

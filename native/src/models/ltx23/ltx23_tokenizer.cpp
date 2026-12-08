@@ -9,6 +9,8 @@
 #include <queue>
 #include <stdexcept>
 
+#include "core/os.h"
+
 namespace h3::ltx23 {
 namespace {
 
@@ -150,18 +152,7 @@ Gemma3Tokenizer Gemma3Tokenizer::from_model_file(const std::filesystem::path& mo
   }
   const std::filesystem::path target =
       std::filesystem::is_directory(model_path, ec) ? (model_path / "tokenizer.model") : model_path;
-  if (std::filesystem::is_symlink(target, ec) || !std::filesystem::is_regular_file(target, ec)) {
-    throw std::runtime_error("ltx23 tokenizer: expected regular non-symlink model file: " + target.string());
-  }
-  std::ifstream in(target, std::ios::binary | std::ios::ate);
-  if (!in) throw std::runtime_error("ltx23 tokenizer: cannot open " + target.string());
-  const auto sz = in.tellg();
-  if (sz <= 0) throw std::runtime_error("ltx23 tokenizer: empty model file " + target.string());
-  std::vector<std::byte> buf(static_cast<std::size_t>(sz));
-  in.seekg(0);
-  if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) {
-    throw std::runtime_error("ltx23 tokenizer: failed reading " + target.string());
-  }
+  const std::vector<std::byte> buf = os::read_regular_file_bounded(target, std::size_t(64) << 20);
   return from_model_bytes(buf, cfg);
 }
 

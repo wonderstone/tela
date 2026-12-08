@@ -1,6 +1,9 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -22,6 +25,7 @@
 #  include <csignal>
 #  include <fstream>
 #  include <fcntl.h>
+#  include <poll.h>
 #  include <spawn.h>
 #  include <sys/ioctl.h>
 #  include <sys/mman.h>
@@ -134,9 +138,19 @@ std::wstring quote_win_arg(const std::wstring& arg) {
 MappedFile::MappedFile(const fs::path& path) {
 #ifdef _WIN32
   HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                            FILE_ATTRIBUTE_NORMAL, nullptr);
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (file == INVALID_HANDLE_VALUE)
     throw std::runtime_error(path.string() + ": cannot open (win32 error " + std::to_string(GetLastError()) + ")");
+  FILE_BASIC_INFO binfo{};
+  if (!GetFileInformationByHandleEx(file, FileBasicInfo, &binfo, sizeof(binfo))) {
+    const DWORD err = GetLastError();
+    CloseHandle(file);
+    throw std::runtime_error(path.string() + ": cannot query attributes (win32 error " + std::to_string(err) + ")");
+  }
+  if (binfo.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) {
+    CloseHandle(file);
+    throw std::runtime_error(path.string() + ": symlink/reparse point or directory rejected");
+  }
   LARGE_INTEGER li{};
   if (!GetFileSizeEx(file, &li) || li.QuadPart < 0) {
     const DWORD err = GetLastError();
@@ -165,7 +179,7 @@ MappedFile::MappedFile(const fs::path& path) {
   file_handle_ = file;
   map_handle_ = map;
 #else
-  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) throw std::runtime_error(path.string() + ": cannot open: " + std::strerror(errno));
   struct stat st {};
   if (::fstat(fd, &st) != 0) {
@@ -438,6 +452,113 @@ std::vector<std::uint8_t> Process::read_all() const {
   return out;
 }
 
+std::vector<std::uint8_t> Process::read_all_bounded(std::size_t max_bytes, int timeout_ms) {
+  std::vector<std::uint8_t> out;
+  std::uint8_t chunk[1 << 16];
+  using Clock = std::chrono::steady_clock;
+  const auto start = Clock::now();
+  const auto abort_child = [&]() {
+#ifdef _WIN32
+    if (process_) {
+      TerminateProcess(static_cast<HANDLE>(process_), 1);
+      WaitForSingleObject(static_cast<HANDLE>(process_), 2000);
+      CloseHandle(static_cast<HANDLE>(process_));
+      process_ = nullptr;
+    }
+    if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
+    if (out_) CloseHandle(static_cast<HANDLE>(out_)), out_ = nullptr;
+#else
+    if (pid_ > 0) {
+      ::kill(static_cast<pid_t>(pid_), SIGKILL);
+      while (::waitpid(static_cast<pid_t>(pid_), nullptr, 0) < 0 && errno == EINTR) {}
+      pid_ = 0;
+    }
+    if (in_ >= 0) ::close(in_), in_ = -1;
+    if (out_ >= 0) ::close(out_), out_ = -1;
+#endif
+  };
+  auto check_deadline = [&]() {
+    if (timeout_ms > 0) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+      if (elapsed > timeout_ms) {
+        abort_child();
+        throw std::runtime_error(name_ + " timed out after " + std::to_string(timeout_ms) + " ms");
+      }
+    }
+  };
+#ifdef _WIN32
+  if (!out_) throw std::logic_error(name_ + ": stdout pipe is not open");
+  for (;;) {
+    check_deadline();
+    DWORD avail = 0;
+    if (!PeekNamedPipe(static_cast<HANDLE>(out_), nullptr, 0, nullptr, &avail, nullptr)) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_BROKEN_PIPE) break;
+      abort_child();
+      throw std::runtime_error("peeking " + name_ + " failed (win32 error " + std::to_string(err) + ")");
+    }
+    if (avail == 0) {
+      if (process_ && WaitForSingleObject(static_cast<HANDLE>(process_), 20) == WAIT_OBJECT_0) {
+        if (!PeekNamedPipe(static_cast<HANDLE>(out_), nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+      }
+      continue;
+    }
+    const DWORD want = static_cast<DWORD>(std::min<std::size_t>(avail, sizeof(chunk)));
+    DWORD got = 0;
+    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, want, &got, nullptr);
+    if (got > 0) {
+      if (out.size() + got > max_bytes) {
+        abort_child();
+        throw std::runtime_error(name_ + " stdout exceeded live byte cap (" + std::to_string(max_bytes) + ")");
+      }
+      out.insert(out.end(), chunk, chunk + got);
+    }
+    if (!ok) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_BROKEN_PIPE) break;
+      abort_child();
+      throw std::runtime_error("reading " + name_ + " failed (win32 error " + std::to_string(err) + ")");
+    }
+  }
+#else
+  if (out_ < 0) throw std::logic_error(name_ + ": stdout pipe is not open");
+  for (;;) {
+    check_deadline();
+    int wait_ms = -1;
+    if (timeout_ms > 0) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+      wait_ms = std::max<int>(1, timeout_ms - static_cast<int>(elapsed));
+    }
+    struct pollfd pfd {
+      out_, POLLIN | POLLHUP | POLLERR, 0
+    };
+    const int pr = ::poll(&pfd, 1, wait_ms);
+    if (pr == 0) {
+      abort_child();
+      throw std::runtime_error(name_ + " timed out after " + std::to_string(timeout_ms) + " ms");
+    }
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      abort_child();
+      throw std::runtime_error("polling " + name_ + " failed");
+    }
+    const ssize_t n = ::read(out_, chunk, sizeof(chunk));
+    if (n == 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      abort_child();
+      throw std::runtime_error("reading " + name_ + " failed");
+    }
+    if (out.size() + static_cast<std::size_t>(n) > max_bytes) {
+      abort_child();
+      throw std::runtime_error(name_ + " stdout exceeded live byte cap (" + std::to_string(max_bytes) + ")");
+    }
+    out.insert(out.end(), chunk, chunk + n);
+  }
+#endif
+  return out;
+}
+
 int Process::finish() {
 #ifdef _WIN32
   if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
@@ -667,6 +788,316 @@ int run_subprocess_stdin(const std::vector<std::string>& args, const void* stdin
   Process proc(args, true, false);
   if (stdin_bytes > 0) proc.write_all(stdin_data, stdin_bytes);
   return proc.finish();
+}
+
+namespace {
+
+bool path_components_contain(const fs::path& root, const fs::path& target) {
+  auto next_norm = [](auto it, auto end) {
+    while (it != end && (it->empty() || *it == ".")) ++it;
+    return it;
+  };
+  auto cmp_part = [](const fs::path& a, const fs::path& b) {
+#ifdef _WIN32
+    std::string sa = a.string(), sb = b.string();
+    for (char& ch : sa) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : sb) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return sa == sb;
+#else
+    return a.string() == b.string();
+#endif
+  };
+  auto ri = next_norm(root.begin(), root.end());
+  auto ti = next_norm(target.begin(), target.end());
+  while (ri != root.end()) {
+    if (ti == target.end() || !cmp_part(*ri, *ti)) return false;
+    ++ri;
+    ri = next_norm(ri, root.end());
+    ++ti;
+    ti = next_norm(ti, target.end());
+  }
+  return true;
+}
+
+fs::path strip_win_verbatim(const fs::path& p) {
+#ifdef _WIN32
+  std::wstring ws = p.wstring();
+  if (ws.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+    throw std::invalid_argument("UNC final path rejected");
+  }
+  if (ws.rfind(L"\\\\?\\", 0) == 0) {
+    return fs::path(ws.substr(4)).lexically_normal();
+  }
+#endif
+  return p.lexically_normal();
+}
+
+#ifdef _WIN32
+fs::path final_path_from_handle(HANDLE h) {
+  DWORD need = GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED);
+  if (need == 0) throw std::runtime_error("GetFinalPathNameByHandleW failed");
+  std::wstring buf(need + 1, L'\0');
+  DWORD got = GetFinalPathNameByHandleW(h, buf.data(), static_cast<DWORD>(buf.size()), FILE_NAME_NORMALIZED);
+  if (got == 0 || got >= buf.size()) throw std::runtime_error("GetFinalPathNameByHandleW read failed");
+  buf.resize(got);
+  return strip_win_verbatim(fs::path(buf));
+}
+#else
+fs::path final_path_from_fd(int fd) {
+#  ifdef __APPLE__
+  char buf[PATH_MAX];
+  if (::fcntl(fd, F_GETPATH, buf) != 0) throw std::runtime_error("F_GETPATH failed");
+  return fs::path(buf).lexically_normal();
+#  else
+  std::error_code ec;
+  fs::path link = fs::read_symlink("/proc/self/fd/" + std::to_string(fd), ec);
+  if (ec) throw std::runtime_error("cannot resolve fd path");
+  return link.lexically_normal();
+#  endif
+}
+#endif
+
+fs::path match_root_for(const fs::path& norm_target, const std::vector<fs::path>& roots) {
+  if (roots.empty()) throw std::invalid_argument("security policy requires non-empty path roots");
+  for (const auto& r : roots) {
+    std::error_code ec;
+    fs::path cr = fs::canonical(r, ec);
+    if (ec) continue;
+    cr = strip_win_verbatim(cr);
+    if (path_components_contain(cr, norm_target)) return cr;
+  }
+  throw std::invalid_argument("path outside authorized roots: " + norm_target.string());
+}
+
+void verify_handle_within_roots(const fs::path& real_p, const std::vector<fs::path>& roots) {
+  if (roots.empty()) return;
+  bool ok = false;
+  for (const auto& r : roots) {
+    std::error_code ec;
+    fs::path cr = fs::canonical(r, ec);
+    if (ec) continue;
+    cr = strip_win_verbatim(cr);
+    if (path_components_contain(cr, real_p)) {
+      ok = true;
+      break;
+    }
+  }
+  if (!ok) throw std::invalid_argument("handle resolved outside authorized roots: " + real_p.string());
+}
+
+}  // namespace
+
+fs::path ensure_dir_in_roots(const fs::path& dir, const std::vector<fs::path>& roots) {
+  const fs::path target_norm = strip_win_verbatim(dir.lexically_normal());
+  const fs::path matched_root = match_root_for(target_norm, roots);
+  const fs::path rel = target_norm.lexically_relative(matched_root);
+#ifdef _WIN32
+  auto open_dir_checked = [&](const fs::path& p) {
+    HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+      throw std::runtime_error("cannot verify dir handle: " + p.string());
+    }
+    FILE_BASIC_INFO binfo{};
+    const BOOL ok_attr = GetFileInformationByHandleEx(h, FileBasicInfo, &binfo, sizeof(binfo));
+    fs::path real_p;
+    try {
+      real_p = final_path_from_handle(h);
+    } catch (...) {
+      CloseHandle(h);
+      throw;
+    }
+    CloseHandle(h);
+    if (!ok_attr || (binfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        !(binfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      throw std::runtime_error("directory reparse/non-dir rejected: " + p.string());
+    }
+    verify_handle_within_roots(real_p, roots);
+    return real_p;
+  };
+  fs::path cur = open_dir_checked(matched_root);
+  for (const auto& comp : rel) {
+    if (comp.empty() || comp == ".") continue;
+    if (comp == "..") throw std::invalid_argument("dir traversal rejected");
+    cur /= comp;
+    if (!CreateDirectoryW(cur.c_str(), nullptr)) {
+      const DWORD err = GetLastError();
+      if (err != ERROR_ALREADY_EXISTS) {
+        throw std::runtime_error("CreateDirectoryW failed (" + std::to_string(err) + "): " + cur.string());
+      }
+    }
+    cur = open_dir_checked(cur);
+  }
+  return cur;
+#else
+  int dfd = ::open(matched_root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dfd < 0) throw std::runtime_error("cannot open root dir: " + matched_root.string());
+  try {
+    verify_handle_within_roots(final_path_from_fd(dfd), roots);
+    for (const auto& comp : rel) {
+      if (comp.empty() || comp == ".") continue;
+      if (comp == "..") throw std::invalid_argument("dir traversal rejected");
+      const std::string cname = comp.string();
+      if (::mkdirat(dfd, cname.c_str(), 0755) != 0 && errno != EEXIST) {
+        throw std::runtime_error("mkdirat failed for " + cname + ": " + std::strerror(errno));
+      }
+      int next = ::openat(dfd, cname.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (next < 0) throw std::runtime_error("openat dir failed (reparse/symlink?): " + cname);
+      ::close(dfd);
+      dfd = next;
+      verify_handle_within_roots(final_path_from_fd(dfd), roots);
+    }
+    fs::path res = final_path_from_fd(dfd);
+    ::close(dfd);
+    return res;
+  } catch (...) {
+    if (dfd >= 0) ::close(dfd);
+    throw;
+  }
+#endif
+}
+
+void verify_regular_file_in_roots(const fs::path& path, const std::vector<fs::path>& roots) {
+  (void)read_regular_file_bounded(path, 0, roots);
+}
+
+std::vector<std::byte> read_regular_file_bounded(const fs::path& path, std::size_t max_bytes,
+                                                 const std::vector<fs::path>& roots) {
+#ifdef _WIN32
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("cannot open file handle: " + path.string());
+  }
+  try {
+    FILE_BASIC_INFO binfo{};
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &binfo, sizeof(binfo)) ||
+        (binfo.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+      throw std::runtime_error("reparse point or directory rejected: " + path.string());
+    }
+    verify_handle_within_roots(final_path_from_handle(h), roots);
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) {
+      throw std::runtime_error("empty or invalid regular file: " + path.string());
+    }
+    std::vector<std::byte> out;
+    if (max_bytes > 0) {
+      const std::size_t sz = static_cast<std::size_t>(li.QuadPart);
+      if (sz > max_bytes) throw std::runtime_error("file exceeds size bound: " + path.string());
+      out.resize(sz);
+      std::size_t done = 0;
+      while (done < sz) {
+        const DWORD want = static_cast<DWORD>(std::min<std::size_t>(sz - done, 16u << 20));
+        DWORD got = 0;
+        if (!ReadFile(h, out.data() + done, want, &got, nullptr) || got == 0) {
+          throw std::runtime_error("ReadFile failed: " + path.string());
+        }
+        done += got;
+      }
+    }
+    CloseHandle(h);
+    return out;
+  } catch (...) {
+    CloseHandle(h);
+    throw;
+  }
+#else
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) throw std::runtime_error("cannot open file (symlink?): " + path.string());
+  try {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+      throw std::runtime_error("not a non-empty regular file: " + path.string());
+    }
+    verify_handle_within_roots(final_path_from_fd(fd), roots);
+    std::vector<std::byte> out;
+    if (max_bytes > 0) {
+      const std::size_t sz = static_cast<std::size_t>(st.st_size);
+      if (sz > max_bytes) throw std::runtime_error("file exceeds size bound: " + path.string());
+      out.resize(sz);
+      std::size_t done = 0;
+      while (done < sz) {
+        const ssize_t n = ::read(fd, out.data() + done, sz - done);
+        if (n > 0) done += static_cast<std::size_t>(n);
+        else if (n < 0 && errno == EINTR) continue;
+        else throw std::runtime_error("read failed: " + path.string());
+      }
+    }
+    ::close(fd);
+    return out;
+  } catch (...) {
+    ::close(fd);
+    throw;
+  }
+#endif
+}
+
+void write_exclusive_file_in_roots(const fs::path& path, const std::vector<fs::path>& roots, const void* data,
+                                   std::size_t bytes) {
+  const fs::path safe_parent = ensure_dir_in_roots(path.parent_path(), roots);
+  const fs::path full = safe_parent / path.filename();
+#ifdef _WIN32
+  HANDLE h = CreateFileW(full.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("cannot create exclusive file: " + full.string());
+  }
+  try {
+    verify_handle_within_roots(final_path_from_handle(h), roots);
+    const auto* p = static_cast<const std::byte*>(data);
+    std::size_t done = 0;
+    while (done < bytes) {
+      const DWORD want = static_cast<DWORD>(std::min<std::size_t>(bytes - done, 16u << 20));
+      DWORD wrote = 0;
+      if (!WriteFile(h, p + done, want, &wrote, nullptr) || wrote == 0) {
+        throw std::runtime_error("WriteFile failed: " + full.string());
+      }
+      done += wrote;
+    }
+    CloseHandle(h);
+  } catch (...) {
+    CloseHandle(h);
+    DeleteFileW(full.c_str());
+    throw;
+  }
+#else
+  const int fd = ::open(full.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+  if (fd < 0) throw std::runtime_error("cannot create exclusive file: " + full.string());
+  try {
+    verify_handle_within_roots(final_path_from_fd(fd), roots);
+    const auto* p = static_cast<const std::byte*>(data);
+    std::size_t done = 0;
+    while (done < bytes) {
+      const ssize_t n = ::write(fd, p + done, bytes - done);
+      if (n > 0) done += static_cast<std::size_t>(n);
+      else if (n < 0 && errno == EINTR) continue;
+      else throw std::runtime_error("write failed: " + full.string());
+    }
+    ::close(fd);
+  } catch (...) {
+    ::close(fd);
+    ::unlink(full.c_str());
+    throw;
+  }
+#endif
+}
+
+void publish_file_in_roots(const fs::path& src_tmp, const fs::path& dst_final, const std::vector<fs::path>& roots) {
+  const fs::path safe_parent = ensure_dir_in_roots(dst_final.parent_path(), roots);
+  const fs::path dst = safe_parent / dst_final.filename();
+  verify_regular_file_in_roots(src_tmp, roots);
+  std::error_code ec;
+  if (fs::is_symlink(dst, ec)) {
+    throw std::runtime_error("refusing to publish onto symlink destination: " + dst.string());
+  }
+#ifdef _WIN32
+  if (!MoveFileExW(src_tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    throw std::runtime_error("MoveFileExW failed publishing: " + dst.string());
+  }
+#else
+  fs::rename(src_tmp, dst);
+#endif
 }
 
 }

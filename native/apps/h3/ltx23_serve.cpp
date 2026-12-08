@@ -1,6 +1,7 @@
 #include "ltx23_serve.h"
 
 #include "core/check.h"
+#include "core/os.h"
 #include "models/ltx23/ltx23_pipeline.h"
 
 #include <cuda_runtime.h>
@@ -111,10 +112,11 @@ fs::path validate_path_in_roots(const std::string& raw, const std::vector<std::s
     throw std::invalid_argument(std::string("ltx23: invalid ") + label + " path: " + raw);
   }
   if (must_exist) {
-    if (!allow_dir && !fs::is_regular_file(canon, ec)) {
-      throw std::invalid_argument(std::string("ltx23: expected regular file for ") + label);
-    }
-    if (allow_dir && !fs::is_regular_file(canon, ec) && !fs::is_directory(canon, ec)) {
+    if (!allow_dir) {
+      if (!fs::is_regular_file(canon, ec)) {
+        throw std::invalid_argument(std::string("ltx23: expected regular file for ") + label);
+      }
+    } else if (!fs::is_regular_file(canon, ec) && !fs::is_directory(canon, ec)) {
       throw std::invalid_argument(std::string("ltx23: expected file or directory for ") + label);
     }
   }
@@ -133,18 +135,33 @@ fs::path validate_path_in_roots(const std::string& raw, const std::vector<std::s
   }
 
   bool ok = false;
+  std::vector<fs::path> root_paths;
   for (const auto& raw_root : roots) {
     if (has_unsafe_path_chars(raw_root)) continue;
     std::error_code rec;
     const auto r_canon = fs::weakly_canonical(utf8_to_path(raw_root), rec);
     if (rec || r_canon.empty()) continue;
+    root_paths.push_back(r_canon.lexically_normal());
     if (components_contain(r_canon.lexically_normal(), norm)) {
       ok = true;
-      break;
     }
   }
   if (!ok) throw std::invalid_argument(std::string("ltx23: path outside allowed roots for ") + label);
+  if (must_exist && !allow_dir) {
+    os::verify_regular_file_in_roots(norm, root_paths);
+  }
   return norm;
+}
+
+std::vector<fs::path> resolve_root_paths(const std::vector<std::string>& raw_roots) {
+  std::vector<fs::path> out;
+  for (const auto& r : raw_roots) {
+    if (has_unsafe_path_chars(r)) continue;
+    std::error_code ec;
+    const fs::path cr = fs::weakly_canonical(utf8_to_path(r), ec);
+    if (!ec && !cr.empty()) out.push_back(cr.lexically_normal());
+  }
+  return out;
 }
 
 ltx23::DitPrecision parse_precision(const std::string& p) {
@@ -209,9 +226,16 @@ struct Ltx23Server {
   Ltx23ServeConfig cfg;
   int device = 0;
   std::mutex mu;
+  std::mutex health_mu;
   std::atomic<std::uint64_t> renders{0};
   ltx23::PipelineLoadOptions loaded_opt;
   ltx23::Ltx23Pipeline pipe;
+  ltx23::PipelineRuntimeStats cached_stats{};
+  std::string cached_dit;
+  std::string cached_gemma;
+  std::string active_request_id;
+  std::string last_finished_request_id;
+  bool last_finished_ok = false;
 };
 
 void Ltx23ServerDeleter::operator()(Ltx23Server* p) const { delete p; }
@@ -231,19 +255,38 @@ std::unique_ptr<Ltx23Server, Ltx23ServerDeleter> create_ltx23_server(const Ltx23
   if (!opt.dit_path.empty() && !opt.gemma_path.empty() && cfg.preload) {
     srv->pipe.load(opt);
     srv->loaded_opt = opt;
+    srv->cached_stats = srv->pipe.stats();
+    srv->cached_dit = opt.dit_path.string();
+    srv->cached_gemma = opt.gemma_path.string();
   }
   return srv;
 }
 
 nlohmann::json ltx23_health(Ltx23Server& srv, int device, const std::string& gpu_name) {
   CUDA_CHECK(cudaSetDevice(device));
-  std::lock_guard<std::mutex> lock(srv.mu);
   const auto [free_mb, total_mb] = query_vram_mb(device);
-  const auto st = srv.pipe.stats();
+  ltx23::PipelineRuntimeStats st{};
+  std::string dit, gemma, active_req, last_req;
+  bool last_ok = false;
+  {
+    std::lock_guard<std::mutex> hl(srv.health_mu);
+    st = srv.cached_stats;
+    dit = srv.cached_dit;
+    gemma = srv.cached_gemma;
+    active_req = srv.active_request_id;
+    last_req = srv.last_finished_request_id;
+    last_ok = srv.last_finished_ok;
+  }
   return {
       {"ok", true},
       {"ready", true},
       {"mode", "ltx23"},
+      {"pid", os::process_id()},
+      {"instance_token", os::env_var("LTX23_INSTANCE_TOKEN")},
+      {"busy", !active_req.empty()},
+      {"active_request_id", active_req},
+      {"last_finished_request_id", last_req},
+      {"last_finished_ok", last_ok},
       {"gpu", gpu_name},
       {"vram_free_mb", free_mb},
       {"vram_total_mb", total_mb},
@@ -254,8 +297,8 @@ nlohmann::json ltx23_health(Ltx23Server& srv, int device, const std::string& gpu
       {"resident_vram_mb", static_cast<double>(st.resident_vram_bytes) / (1024.0 * 1024.0)},
       {"has_spatial_upscaler", st.has_spatial_upscaler},
       {"has_temporal_upscaler", st.has_temporal_upscaler},
-      {"dit", srv.loaded_opt.dit_path.string()},
-      {"gemma", srv.loaded_opt.gemma_path.string()},
+      {"dit", dit},
+      {"gemma", gemma},
       {"renders", srv.renders.load(std::memory_order_relaxed)},
   };
 }
@@ -265,6 +308,12 @@ nlohmann::json ltx23_unload(Ltx23Server& srv, int device) {
   std::lock_guard<std::mutex> lock(srv.mu);
   srv.pipe.unload();
   srv.loaded_opt = {};
+  {
+    std::lock_guard<std::mutex> hl(srv.health_mu);
+    srv.cached_stats = {};
+    srv.cached_dit.clear();
+    srv.cached_gemma.clear();
+  }
   const auto [free_mb, total_mb] = query_vram_mb(device);
   return {{"ok", true}, {"unloaded", true}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}};
 }
@@ -284,6 +333,12 @@ nlohmann::json ltx23_load(Ltx23Server& srv, const std::string& body_json, int de
     srv.loaded_opt = opt;
   }
   const auto st = srv.pipe.stats();
+  {
+    std::lock_guard<std::mutex> hl(srv.health_mu);
+    srv.cached_stats = st;
+    srv.cached_dit = opt.dit_path.string();
+    srv.cached_gemma = opt.gemma_path.string();
+  }
   const auto [free_mb, total_mb] = query_vram_mb(device);
   return {
       {"ok", true},
@@ -437,33 +492,54 @@ nlohmann::json ltx23_generate(Ltx23Server& srv, const std::string& body_json, in
     throw std::invalid_argument("ltx23 generate: 'dit' and 'gemma' must be set");
   }
 
+  const std::string request_id =
+      (j.contains("request_id") && j["request_id"].is_string()) ? j["request_id"].get<std::string>() : std::string();
+  const std::vector<fs::path> write_root_paths = resolve_root_paths(write_roots);
   ltx23::Ltx23Result res;
   double load_ms = 0.0;
   ltx23::PipelineRuntimeStats st;
-  {
-    std::lock_guard<std::mutex> lock(srv.mu);
-    const auto tl0 = Clock::now();
-    if (!srv.pipe.is_loaded() || !load_options_equal(srv.loaded_opt, load_opt)) {
-      srv.pipe.unload();
-      srv.pipe.load(load_opt);
-      srv.loaded_opt = load_opt;
+  if (!request_id.empty()) {
+    std::lock_guard<std::mutex> hl(srv.health_mu);
+    srv.active_request_id = request_id;
+  }
+  bool req_ok = false;
+  try {
+    {
+      std::lock_guard<std::mutex> lock(srv.mu);
+      const auto tl0 = Clock::now();
+      if (!srv.pipe.is_loaded() || !load_options_equal(srv.loaded_opt, load_opt)) {
+        srv.pipe.unload();
+        srv.pipe.load(load_opt);
+        srv.loaded_opt = load_opt;
+      }
+      load_ms = ms_since(tl0);
+      res = srv.pipe.generate(req);
+      st = srv.pipe.stats();
+      {
+        std::lock_guard<std::mutex> hl(srv.health_mu);
+        srv.cached_stats = st;
+        srv.cached_dit = srv.loaded_opt.dit_path.string();
+        srv.cached_gemma = srv.loaded_opt.gemma_path.string();
+      }
+      srv.renders.fetch_add(1, std::memory_order_relaxed);
     }
-    load_ms = ms_since(tl0);
-    res = srv.pipe.generate(req);
-    st = srv.pipe.stats();
-    srv.renders.fetch_add(1, std::memory_order_relaxed);
+    ltx23::Ltx23Pipeline::write_result_media(res, out_path, out_wav_path, write_root_paths);
+    req_ok = true;
+  } catch (...) {
+    if (!request_id.empty()) {
+      std::lock_guard<std::mutex> hl(srv.health_mu);
+      srv.active_request_id.clear();
+      srv.last_finished_request_id = request_id;
+      srv.last_finished_ok = false;
+    }
+    throw;
   }
-
-  if (out_path.has_parent_path()) {
-    fs::create_directories(out_path.parent_path());
-    // Re-verify parent & target path did not become symlinks before writing.
-    (void)validate_path_in_roots(out_path.string(), write_roots, "out", false, {".mp4", ".png", ".jpg", ".webp"});
+  if (!request_id.empty()) {
+    std::lock_guard<std::mutex> hl(srv.health_mu);
+    srv.active_request_id.clear();
+    srv.last_finished_request_id = request_id;
+    srv.last_finished_ok = req_ok;
   }
-  if (!out_wav_path.empty() && out_wav_path.has_parent_path()) {
-    fs::create_directories(out_wav_path.parent_path());
-    (void)validate_path_in_roots(out_wav_path.string(), write_roots, "out_wav", false, {".wav", ".mp3", ".flac"});
-  }
-  ltx23::Ltx23Pipeline::write_result_media(res, out_path, out_wav_path);
 
   const auto [free_mb, total_mb] = query_vram_mb(device);
   return {
