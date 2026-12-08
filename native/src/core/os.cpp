@@ -1234,7 +1234,7 @@ void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& d
   const fs::path full_dst = safe_dst_parent / dst.filename();
   std::vector<std::byte> buf(1u << 20);  // 1 MiB bounded streaming copy (supports 0-byte and >1 GiB files, #13).
 #ifdef _WIN32
-  HANDLE h_in = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+  HANDLE h_in = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ,
                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (h_in == INVALID_HANDLE_VALUE) {
     throw std::runtime_error("cannot open source for streaming backup: " + src.string());
@@ -1246,6 +1246,10 @@ void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& d
         (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
       throw std::runtime_error("backup source is not a regular non-reparse file: " + src.string());
     }
+    LARGE_INTEGER expected_sz{};
+    if (!GetFileSizeEx(h_in, &expected_sz) || expected_sz.QuadPart < 0) {
+      throw std::runtime_error("GetFileSizeEx failed during streaming backup: " + src.string());
+    }
     verify_handle_within_roots(final_path_from_handle(h_in), roots);
     h_out = CreateFileW(full_dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -1253,6 +1257,7 @@ void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& d
       throw std::runtime_error("cannot create exclusive backup file: " + full_dst.string());
     }
     verify_handle_within_roots(final_path_from_handle(h_out), roots);
+    std::uint64_t total_copied = 0;
     for (;;) {
       DWORD got = 0;
       if (!ReadFile(h_in, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
@@ -1267,6 +1272,10 @@ void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& d
         }
         off += wrote;
       }
+      total_copied += got;
+    }
+    if (total_copied != static_cast<std::uint64_t>(expected_sz.QuadPart)) {
+      throw std::runtime_error("streaming backup truncated/size mismatch: " + src.string());
     }
     CloseHandle(h_out);
     CloseHandle(h_in);
@@ -1284,13 +1293,15 @@ void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& d
   int out_fd = -1;
   try {
     struct stat st{};
-    if (::fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
       throw std::runtime_error("backup source is not a regular file: " + src.string());
     }
+    const std::uint64_t expected_sz = static_cast<std::uint64_t>(st.st_size);
     verify_handle_within_roots(final_path_from_fd(in_fd), roots);
     out_fd = ::open(full_dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (out_fd < 0) throw std::runtime_error("cannot create exclusive backup file: " + full_dst.string());
     verify_handle_within_roots(final_path_from_fd(out_fd), roots);
+    std::uint64_t total_copied = 0;
     for (;;) {
       const ssize_t n = ::read(in_fd, buf.data(), buf.size());
       if (n == 0) break;
@@ -1305,6 +1316,12 @@ void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& d
         else if (w < 0 && errno == EINTR) continue;
         else throw std::runtime_error("write failed during streaming backup: " + full_dst.string());
       }
+      total_copied += static_cast<std::uint64_t>(n);
+    }
+    struct stat st_after{};
+    if (total_copied != expected_sz || ::fstat(in_fd, &st_after) != 0 ||
+        static_cast<std::uint64_t>(st_after.st_size) != expected_sz || st_after.st_mtime != st.st_mtime) {
+      throw std::runtime_error("streaming backup truncated or source modified concurrently: " + src.string());
     }
     ::close(out_fd);
     ::close(in_fd);
