@@ -1319,8 +1319,15 @@ void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& d
       total_copied += static_cast<std::uint64_t>(n);
     }
     struct stat st_after{};
+    const auto mtime_changed = [](const struct stat& a, const struct stat& b) -> bool {
+#ifdef __APPLE__
+      return a.st_mtimespec.tv_sec != b.st_mtimespec.tv_sec || a.st_mtimespec.tv_nsec != b.st_mtimespec.tv_nsec;
+#else
+      return a.st_mtim.tv_sec != b.st_mtim.tv_sec || a.st_mtim.tv_nsec != b.st_mtim.tv_nsec;
+#endif
+    };
     if (total_copied != expected_sz || ::fstat(in_fd, &st_after) != 0 ||
-        static_cast<std::uint64_t>(st_after.st_size) != expected_sz || st_after.st_mtime != st.st_mtime) {
+        static_cast<std::uint64_t>(st_after.st_size) != expected_sz || mtime_changed(st, st_after)) {
       throw std::runtime_error("streaming backup truncated or source modified concurrently: " + src.string());
     }
     ::close(out_fd);
