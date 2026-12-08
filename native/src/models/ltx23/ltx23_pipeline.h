@@ -66,6 +66,7 @@ struct Ltx23GenerateRequest {
   bool upsample_spatial = true;
   bool upsample_temporal = false;
   bool generate_audio = true;
+  std::vector<std::filesystem::path> allowed_read_roots;  // Server-enforced handle-bound read roots (empty in CLI mode)
 };
 
 struct Ltx23StageTiming {

@@ -4,6 +4,7 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -281,21 +282,37 @@ AudioBuffer normalize_stereo_48k(const AudioBuffer& in) {
   return out;
 }
 
-AudioBuffer read_audio(const std::filesystem::path& path) {
-  if (!std::filesystem::exists(path)) {
-    throw std::runtime_error("audio_io: file does not exist: " + path.string());
-  }
-  if (ascii_lower(path.extension().string()) == ".wav") {
-    return read_wav_native(path);
+AudioBuffer read_audio(const std::filesystem::path& path,
+                       const std::vector<std::filesystem::path>& allowed_roots) {
+  constexpr std::size_t kMaxAudioFileBytes = std::size_t(512) << 20;
+  constexpr std::size_t kMaxDecodedPcmBytes = std::size_t(256) << 20;
+  // Handle-bound read inside allowed_roots so decoders never reopen user pathnames (#2).
+  const std::vector<std::byte> raw = os::read_regular_file_bounded(path, kMaxAudioFileBytes, allowed_roots);
+  const std::string ext = ascii_lower(path.extension().string());
+  const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+  const std::string uniq = std::to_string(os::process_id()) + "_" +
+                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path staged = tmp_dir / ("tela_aud_in_" + uniq + (ext.empty() ? ".bin" : ext));
+  os::write_exclusive_file_in_roots(staged, {tmp_dir}, raw.data(), raw.size());
+  struct StagedGuard {
+    std::filesystem::path p;
+    ~StagedGuard() {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+    }
+  } guard{staged};
+
+  if (ext == ".wav") {
+    return read_wav_native(staged);
   }
 
-  // Probe native channels & sample rate via ffprobe, then decode raw f32le via ffmpeg.
+  // Probe native channels & sample rate via ffprobe, then decode raw f32le via ffmpeg with strict bounds (#3).
   os::Process probe(
       {"ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels,sample_rate",
-       "-of", "default=noprint_wrappers=1", path.string()},
+       "-of", "default=noprint_wrappers=1", staged.string()},
       false, true, false);
-  const auto probe_bytes = probe.read_all();
-  if (probe.finish() != 0) {
+  const auto probe_bytes = probe.read_all_bounded(16u << 10, 30000);
+  if (probe.finish(10000) != 0) {
     throw std::runtime_error("audio_io: ffprobe failed on " + path.string());
   }
   const std::string probe_str(reinterpret_cast<const char*>(probe_bytes.data()), probe_bytes.size());
@@ -309,17 +326,17 @@ AudioBuffer read_audio(const std::filesystem::path& path) {
       if (line.starts_with("channels=")) channels = std::atoi(line.c_str() + 9);
       else if (line.starts_with("sample_rate=")) sample_rate = std::atoi(line.c_str() + 12);
     }
-    if (channels <= 0 || sample_rate <= 0) {
+    if (channels <= 0 || channels > 8 || sample_rate <= 0 || sample_rate > 192000) {
       throw std::runtime_error("audio_io: invalid ffprobe output '" + probe_str + "' for " + path.string());
     }
   }
 
   os::Process dec(
-      {"ffmpeg", "-v", "error", "-i", path.string(), "-f", "f32le", "-ac", std::to_string(channels),
+      {"ffmpeg", "-v", "error", "-i", staged.string(), "-f", "f32le", "-ac", std::to_string(channels),
        "-ar", std::to_string(sample_rate), "pipe:1"},
       false, true, false);
-  const auto pcm_bytes = dec.read_all();
-  if (dec.finish() != 0) {
+  const auto pcm_bytes = dec.read_all_bounded(kMaxDecodedPcmBytes, 60000);
+  if (dec.finish(10000) != 0) {
     throw std::runtime_error("audio_io: ffmpeg failed decoding " + path.string());
   }
   const std::size_t frame_bytes = std::size_t(channels) * sizeof(float);

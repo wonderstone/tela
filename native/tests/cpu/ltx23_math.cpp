@@ -283,5 +283,27 @@ int main() {
       caught_ms_cap = true;
     }
     check::require(caught_ms_cap, "manual_sigmas exceeding 201 entries must be rejected");
+
+    // Combined target + appended guide tokens exceeding 65536 must fail closed before allocation (#3).
+    Ltx23GenerateRequest huge_guides = bad_req;
+    huge_guides.sampler.manual_sigmas.clear();
+    huge_guides.width = 1024;
+    huge_guides.height = 1024;
+    huge_guides.frames = 121;  // 16 * 32 * 32 = 16384 base tokens
+    for (int i = 0; i < 4; ++i) {
+      GuideSpec g;
+      g.media_path = "guide.mp4";
+      g.strength = 1.0f;
+      g.inplace = false;
+      g.max_frames = 121;  // 16384 each -> 16384 + 4*16384 = 81920 > 65536
+      huge_guides.guides.push_back(g);
+    }
+    bool caught_guide_budget = false;
+    try {
+      Ltx23Pipeline::validate_request(huge_guides, "out.mp4");
+    } catch (const std::invalid_argument&) {
+      caught_guide_budget = true;
+    }
+    check::require(caught_guide_budget, "combined target + guide tokens > 65536 must be rejected");
   });
 }

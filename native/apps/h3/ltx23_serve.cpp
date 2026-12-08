@@ -9,11 +9,14 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -233,7 +236,9 @@ struct Ltx23Server {
   ltx23::PipelineRuntimeStats cached_stats{};
   std::string cached_dit;
   std::string cached_gemma;
-  std::string active_request_id;
+  std::unordered_set<std::string> active_request_ids;
+  std::deque<std::string> finished_order;
+  std::unordered_map<std::string, bool> finished_request_ok;
   std::string last_finished_request_id;
   bool last_finished_ok = false;
 };
@@ -267,13 +272,17 @@ nlohmann::json ltx23_health(Ltx23Server& srv, int device, const std::string& gpu
   const auto [free_mb, total_mb] = query_vram_mb(device);
   ltx23::PipelineRuntimeStats st{};
   std::string dit, gemma, active_req, last_req;
+  std::vector<std::string> active_ids;
+  nlohmann::json finished_map = nlohmann::json::object();
   bool last_ok = false;
   {
     std::lock_guard<std::mutex> hl(srv.health_mu);
     st = srv.cached_stats;
     dit = srv.cached_dit;
     gemma = srv.cached_gemma;
-    active_req = srv.active_request_id;
+    active_ids.assign(srv.active_request_ids.begin(), srv.active_request_ids.end());
+    if (!active_ids.empty()) active_req = active_ids.front();
+    for (const auto& [rid, okv] : srv.finished_request_ok) finished_map[rid] = okv;
     last_req = srv.last_finished_request_id;
     last_ok = srv.last_finished_ok;
   }
@@ -283,8 +292,10 @@ nlohmann::json ltx23_health(Ltx23Server& srv, int device, const std::string& gpu
       {"mode", "ltx23"},
       {"pid", os::process_id()},
       {"instance_token", os::env_var("LTX23_INSTANCE_TOKEN")},
-      {"busy", !active_req.empty()},
+      {"busy", !active_ids.empty()},
       {"active_request_id", active_req},
+      {"active_request_ids", active_ids},
+      {"finished_requests", finished_map},
       {"last_finished_request_id", last_req},
       {"last_finished_ok", last_ok},
       {"gpu", gpu_name},
@@ -492,15 +503,32 @@ nlohmann::json ltx23_generate(Ltx23Server& srv, const std::string& body_json, in
     throw std::invalid_argument("ltx23 generate: 'dit' and 'gemma' must be set");
   }
 
+  req.allowed_read_roots = resolve_root_paths(srv.cfg.allowed_roots);
   const std::string request_id =
       (j.contains("request_id") && j["request_id"].is_string()) ? j["request_id"].get<std::string>() : std::string();
   const std::vector<fs::path> write_root_paths = resolve_root_paths(write_roots);
   ltx23::Ltx23Result res;
   double load_ms = 0.0;
   ltx23::PipelineRuntimeStats st;
+  auto record_finish = [&](bool ok_flag) {
+    if (request_id.empty()) return;
+    std::lock_guard<std::mutex> hl(srv.health_mu);
+    srv.active_request_ids.erase(request_id);
+    if (srv.finished_request_ok.find(request_id) == srv.finished_request_ok.end()) {
+      srv.finished_order.push_back(request_id);
+      if (srv.finished_order.size() > 64) {
+        srv.finished_request_ok.erase(srv.finished_order.front());
+        srv.finished_order.pop_front();
+      }
+    }
+    srv.finished_request_ok[request_id] = ok_flag;
+    srv.last_finished_request_id = request_id;
+    srv.last_finished_ok = ok_flag;
+  };
   if (!request_id.empty()) {
     std::lock_guard<std::mutex> hl(srv.health_mu);
-    srv.active_request_id = request_id;
+    srv.active_request_ids.insert(request_id);
+    srv.finished_request_ok.erase(request_id);
   }
   bool req_ok = false;
   try {
@@ -526,20 +554,10 @@ nlohmann::json ltx23_generate(Ltx23Server& srv, const std::string& body_json, in
     ltx23::Ltx23Pipeline::write_result_media(res, out_path, out_wav_path, write_root_paths);
     req_ok = true;
   } catch (...) {
-    if (!request_id.empty()) {
-      std::lock_guard<std::mutex> hl(srv.health_mu);
-      srv.active_request_id.clear();
-      srv.last_finished_request_id = request_id;
-      srv.last_finished_ok = false;
-    }
+    record_finish(false);
     throw;
   }
-  if (!request_id.empty()) {
-    std::lock_guard<std::mutex> hl(srv.health_mu);
-    srv.active_request_id.clear();
-    srv.last_finished_request_id = request_id;
-    srv.last_finished_ok = req_ok;
-  }
+  record_finish(req_ok);
 
   const auto [free_mb, total_mb] = query_vram_mb(device);
   return {

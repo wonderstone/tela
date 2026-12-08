@@ -216,11 +216,14 @@ int run_ltx23(const std::vector<std::string>& args) {
     if (g.downscale_factor == 0) g.downscale_factor = guide_downscale;
   }
 
+  if (!out_path.empty() && !out_path.is_absolute()) out_path = fs::absolute(out_path);
+  if (!out_wav_path.empty() && !out_wav_path.is_absolute()) out_wav_path = fs::absolute(out_wav_path);
   ltx23::Ltx23Pipeline::validate_request(req, out_path);
   ltx23::Ltx23Pipeline pipe;
   pipe.load(load_opt);
   const auto res = pipe.generate(req);
   if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
+  if (!out_wav_path.empty() && out_wav_path.has_parent_path()) fs::create_directories(out_wav_path.parent_path());
   ltx23::Ltx23Pipeline::write_result_media(res, out_path, out_wav_path);
 
   const auto st = pipe.stats();

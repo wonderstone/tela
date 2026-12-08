@@ -35,7 +35,7 @@ std::vector<std::uint8_t> capture_proc_bounded(const std::vector<std::string>& a
                                              int timeout_ms = 120000) {
   os::Process proc(args, false, true, false);
   std::vector<std::uint8_t> data = proc.read_all_bounded(max_bytes, timeout_ms);
-  const int rc = proc.finish();
+  const int rc = proc.finish(10000);
   if (rc != 0) throw std::runtime_error("ltx23 media: command failed (" + args.front() + ")");
   return data;
 }
@@ -45,7 +45,7 @@ double probe_media_duration_s(const std::filesystem::path& path) {
     const std::vector<std::uint8_t> txt = capture_proc_bounded(
         {"ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1",
          path.string()},
-        4096u);
+        4096u, 30000);
     const std::string s(txt.begin(), txt.end());
     const double dur = std::strtod(s.c_str(), nullptr);
     return (std::isfinite(dur) && dur > 0.0) ? dur : 0.0;
@@ -54,13 +54,36 @@ double probe_media_duration_s(const std::filesystem::path& path) {
   }
 }
 
+struct ScopedStagedInput {
+  std::filesystem::path path;
+  ~ScopedStagedInput() {
+    if (!path.empty()) {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
+  }
+};
+
+ScopedStagedInput stage_authorized_input(const std::filesystem::path& src,
+                                         const std::vector<std::filesystem::path>& allowed_read_roots,
+                                         std::size_t max_bytes = std::size_t(512) << 20) {
+  // Handle-bound read inside allowed_read_roots so ffmpeg/ffprobe never reopen user pathnames (#2).
+  const std::vector<std::byte> raw = os::read_regular_file_bounded(src, max_bytes, allowed_read_roots);
+  const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+  std::random_device rd;
+  const std::string ext = parse::ascii_lower(src.extension().string());
+  const std::string safe_ext = (!ext.empty() && ext.size() <= 8) ? ext : ".bin";
+  const std::filesystem::path staged =
+      tmp_dir / ("ltx23_in_" + std::to_string(os::process_id()) + "_" + std::to_string(rd()) + safe_ext);
+  os::write_exclusive_file_in_roots(staged, {tmp_dir}, raw.data(), raw.size());
+  return ScopedStagedInput{staged};
+}
+
 std::vector<std::uint8_t> load_media_resized_rgb24(const std::filesystem::path& path, int target_w, int target_h,
                                                    float fps, int max_frames, bool from_tail, int crf,
-                                                   int default_cap_frames = 481) {
-  if (!std::filesystem::exists(path)) {
-    throw std::runtime_error("ltx23 media: file not found: " + path.string());
-  }
-  os::verify_regular_file_in_roots(path, {});
+                                                   int default_cap_frames = 481,
+                                                   const std::vector<std::filesystem::path>& allowed_read_roots = {}) {
+  const ScopedStagedInput staged = stage_authorized_input(path, allowed_read_roots);
   const int eff_cap = (max_frames > 0) ? max_frames : std::max(1, default_cap_frames);
   const std::string ext = parse::ascii_lower(path.extension().string());
   const bool is_img = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp");
@@ -72,13 +95,13 @@ std::vector<std::uint8_t> load_media_resized_rgb24(const std::filesystem::path& 
 
   std::vector<std::string> args = {"ffmpeg", "-v", "error", "-nostdin"};
   if (!is_img && from_tail && max_frames > 0) {
-    const double dur = probe_media_duration_s(path);
+    const double dur = probe_media_duration_s(staged.path);
     const double need_sec = (static_cast<double>(max_frames) / std::max(1.0f, fps)) + 4.0;
     if (dur > need_sec) {
       args.insert(args.end(), {"-ss", std::to_string(dur - need_sec)});
     }
   }
-  args.insert(args.end(), {"-i", path.string(), "-vf", vf});
+  args.insert(args.end(), {"-i", staged.path.string(), "-vf", vf});
   if (is_img) {
     args.insert(args.end(), {"-frames:v", "1"});
   } else if (!from_tail) {
@@ -134,13 +157,11 @@ std::vector<std::uint8_t> load_media_resized_rgb24(const std::filesystem::path& 
   return rgb;
 }
 
-std::vector<float> load_mask_resized_f32(const std::filesystem::path& path, int h_lat, int w_lat) {
-  if (!std::filesystem::exists(path)) {
-    throw std::runtime_error("ltx23 media: mask file not found: " + path.string());
-  }
-  os::verify_regular_file_in_roots(path, {});
+std::vector<float> load_mask_resized_f32(const std::filesystem::path& path, int h_lat, int w_lat,
+                                         const std::vector<std::filesystem::path>& allowed_read_roots = {}) {
+  const ScopedStagedInput staged = stage_authorized_input(path, allowed_read_roots, std::size_t(64) << 20);
   const std::vector<std::uint8_t> gray = capture_proc_bounded(
-      {"ffmpeg", "-v", "error", "-nostdin", "-i", path.string(),
+      {"ffmpeg", "-v", "error", "-nostdin", "-i", staged.path.string(),
        "-vf", "scale=" + std::to_string(w_lat) + ":" + std::to_string(h_lat) + ":flags=bilinear",
        "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"},
       std::size_t(h_lat) * w_lat + 64u);
@@ -306,16 +327,17 @@ struct Ltx23Pipeline::Impl {
 
   void apply_loras(const std::vector<LoraSpec>& specs, cudaStream_t stream) {
     if (loras_equal(specs, active_loras)) return;
+    std::vector<LoraSpec> next_specs = specs;  // Prepare key before commit so swap is strictly noexcept (#9).
     auto next_host = std::make_unique<LoraHostStack>();
     auto next_dev = std::make_unique<LoraDeviceStack>();
-    if (!specs.empty()) {
-      next_host->load(specs, cfg.dit.num_layers);
+    if (!next_specs.empty()) {
+      next_host->load(next_specs, cfg.dit.num_layers);
       dit_m.validate_lora_stack(*next_host);
       next_dev->upload(*next_host, stream);
     }
-    lora_dev = std::move(next_dev);
-    lora_host = std::move(next_host);
-    active_loras = specs;
+    lora_dev.swap(next_dev);
+    lora_host.swap(next_host);
+    active_loras.swap(next_specs);
   }
 
   // Injects inplace I2VA / FL2VA / Multi-Keyframe and prepares extra AddGuide tokens.
@@ -324,7 +346,8 @@ struct Ltx23Pipeline::Impl {
                       std::vector<float>& extra_v_tok, std::vector<double>& ex_cs_t, std::vector<double>& ex_cs_h,
                       std::vector<double>& ex_cs_w, std::vector<double>& ex_ce_t, std::vector<double>& ex_ce_h,
                       std::vector<double>& ex_ce_w, std::vector<float>& ex_mask_v, int& out_guide_start,
-                      std::vector<float>& out_guide_log_w, cudaStream_t stream) {
+                      std::vector<float>& out_guide_log_w, cudaStream_t stream,
+                      const std::vector<std::filesystem::path>& allowed_read_roots = {}) {
     const int default_ds = lora_host->reference_downscale_factor();
     const int base_vox = t_lat * h_lat * w_lat;
     const int pix_frames = 1 + 8 * (t_lat - 1);
@@ -335,7 +358,8 @@ struct Ltx23Pipeline::Impl {
       if (g.inplace) {
         const int max_src = (g.max_frames > 0) ? g.max_frames : 1;
         const std::vector<std::uint8_t> rgb =
-            load_media_resized_rgb24(g.media_path, pix_w, pix_h, fps, max_src, g.from_tail, g.crf, pix_frames);
+            load_media_resized_rgb24(g.media_path, pix_w, pix_h, fps, max_src, g.from_tail, g.crf, pix_frames,
+                                     allowed_read_roots);
         const int raw_f = static_cast<int>(rgb.size() / (std::size_t(pix_w) * pix_h * 3u));
         // Trim video guide to valid T = 1 + 8*k pixel frames for causal VAE.
         const int enc_f = (raw_f <= 1) ? 1 : (1 + ((raw_f - 1) / 8) * 8);
@@ -344,7 +368,7 @@ struct Ltx23Pipeline::Impl {
         const int lat_t0 = compute_inplace_guide_start_latent(g.frame_idx, g.end_anchored, g.from_tail, g_lat.t,
                                                               pix_frames, t_lat);
         std::vector<float> sp_mask;
-        if (!g.mask_path.empty()) sp_mask = load_mask_resized_f32(g.mask_path, h_lat, w_lat);
+        if (!g.mask_path.empty()) sp_mask = load_mask_resized_f32(g.mask_path, h_lat, w_lat, allowed_read_roots);
 
         const int vox_g = g_lat.t * h_lat * w_lat;
         const std::vector<float> g_tok = video_lat_to_tokens(g_lat);
@@ -379,7 +403,7 @@ struct Ltx23Pipeline::Impl {
       const int g_pix_w = std::max(32, pix_w / eff_ds);
       const int g_pix_h = std::max(32, pix_h / eff_ds);
       std::vector<std::uint8_t> rgb = load_media_resized_rgb24(g.media_path, g_pix_w, g_pix_h, fps, g.max_frames,
-                                                               g.from_tail, g.crf, pix_frames);
+                                                               g.from_tail, g.crf, pix_frames, allowed_read_roots);
       int raw_f = static_cast<int>(rgb.size() / (std::size_t(g_pix_w) * g_pix_h * 3u));
       const int norm_idx = normalize_frame_index(g.frame_idx, pix_frames);
       const bool use_causal_fix = (norm_idx != 0 && raw_f > 1);
@@ -405,7 +429,7 @@ struct Ltx23Pipeline::Impl {
       build_video_coords(keep_t, g_lat.h, g_lat.w, f_offset, eff_ds, fps, start_lat == 0, ex_cs_t, ex_cs_h, ex_cs_w,
                          ex_ce_t, ex_ce_h, ex_ce_w);
       std::vector<float> sp_mask;
-      if (!g.mask_path.empty()) sp_mask = load_mask_resized_f32(g.mask_path, g_lat.h, g_lat.w);
+      if (!g.mask_path.empty()) sp_mask = load_mask_resized_f32(g.mask_path, g_lat.h, g_lat.w, allowed_read_roots);
 
       const int in_vox = g_lat.t * g_lat.h * g_lat.w;
       for (int lt = start_lat; lt < g_lat.t; ++lt) {
@@ -679,8 +703,18 @@ void Ltx23Pipeline::validate_request(const Ltx23GenerateRequest& req, const std:
   const std::int64_t h_lat_budget = req.height / 32;
   const std::int64_t w_lat_budget = req.width / 32;
   const std::int64_t base_v_budget = t_lat_budget * h_lat_budget * w_lat_budget;
-  if (base_v_budget <= 0 || base_v_budget > 65536LL) {
-    throw std::invalid_argument("ltx23: target latent token count exceeds 65536 budget");
+  std::int64_t appended_v_budget = 0;
+  for (const GuideSpec& g : req.guides) {
+    if (g.media_path.empty() || g.strength <= 0.0f || g.inplace) continue;
+    const int ds = (g.downscale_factor > 0) ? g.downscale_factor : 1;
+    const std::int64_t gh = std::max<std::int64_t>(1, (req.height / ds) / 32);
+    const std::int64_t gw = std::max<std::int64_t>(1, (req.width / ds) / 32);
+    const int g_frames = (g.max_frames > 0) ? g.max_frames : 1;
+    const std::int64_t gt = (g_frames - 1) / 8 + 1;
+    appended_v_budget += gt * gh * gw;
+  }
+  if (base_v_budget <= 0 || base_v_budget + appended_v_budget > 65536LL) {
+    throw std::invalid_argument("ltx23: combined target + guide latent token count exceeds 65536 budget");
   }
   const double audio_sec_budget = static_cast<double>(req.frames) / static_cast<double>(req.fps);
   if (audio_sec_budget > 60.0) {
@@ -782,12 +816,15 @@ Ltx23Result Ltx23Pipeline::generate(const Ltx23GenerateRequest& req,
   }
   impl_->prepare_guides(stage1_guides, t_lat1, h_lat1, w_lat1, w1, h1, fps1, sigma0, v_lat1_tok, v_mask1,
                         extra_v_tok, ex_cs_t, ex_cs_h, ex_cs_w, ex_ce_t, ex_ce_h, ex_ce_w, ex_mask_v, guide_start,
-                        guide_log_w, stream);
+                        guide_log_w, stream, req.allowed_read_roots);
+  if (static_cast<std::int64_t>(base_v1) + static_cast<std::int64_t>(ex_cs_t.size()) > 65536LL) {
+    throw std::invalid_argument("ltx23: combined target + appended guide tokens exceed 65536 budget");
+  }
 
   std::vector<float> a_lat1_tok = sample_standard_normal(std::size_t(a_tok1) * 128u, req.sampler.seed, 2u);
   std::vector<float> a_mask1(static_cast<std::size_t>(a_tok1), 1.0f);
   if (!req.cond_audio_path.empty() && req.cond_audio_strength > 0.0f) {
-    const audio_codec::AudioBuffer cond_buf = audio_codec::read_audio(req.cond_audio_path);
+    const audio_codec::AudioBuffer cond_buf = audio_codec::read_audio(req.cond_audio_path, req.allowed_read_roots);
     const AudioLatent a_cond = impl_->vae_a.encode(cond_buf, a_tok1, stream);
     const std::vector<float> cond_tok = audio_lat_to_tokens(a_cond);
     const float str = std::clamp(req.cond_audio_strength, 0.0f, 1.0f);
@@ -807,9 +844,12 @@ Ltx23Result Ltx23Pipeline::generate(const Ltx23GenerateRequest& req,
   std::vector<float> ref_a_tok;
   int ref_a_len = 0;
   if (!req.ref_audio_path.empty() && req.ref_audio_strength > 0.0f) {
-    const audio_codec::AudioBuffer ref_buf = audio_codec::read_audio(req.ref_audio_path);
+    const audio_codec::AudioBuffer ref_buf = audio_codec::read_audio(req.ref_audio_path, req.allowed_read_roots);
     const AudioLatent a_ref = impl_->vae_a.encode(ref_buf, 0, stream);
     ref_a_len = a_ref.t;
+    if (a_tok1 + ref_a_len > 4096) {
+      throw std::invalid_argument("ltx23: combined target + ref_audio tokens exceed 4096 budget");
+    }
     ref_a_tok = audio_lat_to_tokens(a_ref);
   }
 
@@ -865,7 +905,8 @@ Ltx23Result Ltx23Pipeline::generate(const Ltx23GenerateRequest& req,
     int g2_start = base_v2;
     if (!inplace_guides.empty()) {
       impl_->prepare_guides(inplace_guides, t2, h2, w2, w2 * 32, h2 * 32, req.fps, s2_sig0, cur_v2, v_mask2,
-                            ex2_tok, e2_ct, e2_ch, e2_cw, e2_et, e2_eh, e2_ew, ex2_mask, g2_start, ex2_logw, stream);
+                            ex2_tok, e2_ct, e2_ch, e2_cw, e2_et, e2_eh, e2_ew, ex2_mask, g2_start, ex2_logw, stream,
+                            req.allowed_read_roots);
     }
 
     // Refine with CFG=1.0, no STG (distilled 3-step refine).
@@ -1019,22 +1060,26 @@ void Ltx23Pipeline::write_result_media(const Ltx23Result& res, const std::filesy
   const auto tick = static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
   const std::string uniq = std::to_string(os::process_id()) + "_" + std::to_string(seq) + "_" + std::to_string(tick);
 
-  std::filesystem::path out_dir = output_path.parent_path();
-  std::filesystem::path wav_dir = optional_wav_path.parent_path();
+  const std::filesystem::path abs_out = output_path.is_absolute() ? output_path : std::filesystem::absolute(output_path);
+  const std::filesystem::path abs_wav =
+      optional_wav_path.empty() ? std::filesystem::path()
+                                : (optional_wav_path.is_absolute() ? optional_wav_path
+                                                                   : std::filesystem::absolute(optional_wav_path));
+  std::filesystem::path out_dir = abs_out.parent_path();
+  std::filesystem::path wav_dir = abs_wav.parent_path();
   std::vector<std::filesystem::path> eff_roots = writable_roots;
   if (eff_roots.empty()) {
-    if (!out_dir.empty()) eff_roots.push_back(out_dir);
-    else eff_roots.push_back(std::filesystem::current_path());
+    eff_roots.push_back(out_dir.empty() ? std::filesystem::current_path() : out_dir);
     if (!wav_dir.empty()) eff_roots.push_back(wav_dir);
   }
   const std::filesystem::path safe_out_dir =
       os::ensure_dir_in_roots(out_dir.empty() ? std::filesystem::current_path() : out_dir, eff_roots);
-  const std::filesystem::path resolved_out = safe_out_dir / output_path.filename();
+  const std::filesystem::path resolved_out = safe_out_dir / abs_out.filename();
   std::filesystem::path resolved_wav;
-  if (!optional_wav_path.empty()) {
+  if (!abs_wav.empty()) {
     const std::filesystem::path safe_wav_dir =
         os::ensure_dir_in_roots(wav_dir.empty() ? std::filesystem::current_path() : wav_dir, eff_roots);
-    resolved_wav = safe_wav_dir / optional_wav_path.filename();
+    resolved_wav = safe_wav_dir / abs_wav.filename();
   }
 
   std::error_code ec;
@@ -1069,8 +1114,11 @@ void Ltx23Pipeline::write_result_media(const Ltx23Result& res, const std::filesy
       ho.height = res.height;
       engine::write_image(ho, tmp_img);
       os::verify_regular_file_in_roots(tmp_img, eff_roots);
-      os::publish_file_in_roots(tmp_img, resolved_out, eff_roots);
-      if (want_wav) os::publish_file_in_roots(tmp_wav, resolved_wav, eff_roots);
+      if (want_wav) {
+        os::publish_file_pair_in_roots(tmp_img, resolved_out, tmp_wav, resolved_wav, eff_roots);
+      } else {
+        os::publish_file_in_roots(tmp_img, resolved_out, eff_roots);
+      }
     } catch (...) {
       std::filesystem::remove(tmp_img, ec);
       if (!tmp_wav.empty()) std::filesystem::remove(tmp_wav, ec);
@@ -1128,8 +1176,11 @@ void Ltx23Pipeline::write_result_media(const Ltx23Result& res, const std::filesy
       throw std::runtime_error("ltx23: muxed video frame count (" + cnt_str +
                                ") disagreed with generated frames (" + std::to_string(res.frames) + ")");
     }
-    os::publish_file_in_roots(tmp_mp4, resolved_out, eff_roots);
-    if (want_wav) os::publish_file_in_roots(tmp_wav, resolved_wav, eff_roots);
+    if (want_wav) {
+      os::publish_file_pair_in_roots(tmp_mp4, resolved_out, tmp_wav, resolved_wav, eff_roots);
+    } else {
+      os::publish_file_in_roots(tmp_mp4, resolved_out, eff_roots);
+    }
   } catch (...) {
     if (has_audio) std::filesystem::remove(tmp_pcm, ec);
     std::filesystem::remove(tmp_mp4, ec);

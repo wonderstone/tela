@@ -7,7 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -457,6 +459,12 @@ std::vector<std::uint8_t> Process::read_all_bounded(std::size_t max_bytes, int t
   std::uint8_t chunk[1 << 16];
   using Clock = std::chrono::steady_clock;
   const auto start = Clock::now();
+  if (timeout_ms > 0) {
+    has_deadline_ = true;
+    deadline_ns_ =
+        std::chrono::duration_cast<std::chrono::nanoseconds>((start + std::chrono::milliseconds(timeout_ms)).time_since_epoch())
+            .count();
+  }
   const auto abort_child = [&]() {
 #ifdef _WIN32
     if (process_) {
@@ -559,11 +567,27 @@ std::vector<std::uint8_t> Process::read_all_bounded(std::size_t max_bytes, int t
   return out;
 }
 
-int Process::finish() {
+int Process::finish(int timeout_ms) {
+  using Clock = std::chrono::steady_clock;
+  int eff_ms = timeout_ms;
+  if (eff_ms <= 0 && has_deadline_) {
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    const std::int64_t rem_ms = (deadline_ns_ - now_ns) / 1000000LL;
+    eff_ms = (rem_ms > 0) ? static_cast<int>(std::min<std::int64_t>(rem_ms, INT_MAX)) : 1;
+  }
 #ifdef _WIN32
   if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
   if (!process_) return -1;
-  WaitForSingleObject(static_cast<HANDLE>(process_), INFINITE);
+  const DWORD wait_arg = (eff_ms > 0) ? static_cast<DWORD>(eff_ms) : INFINITE;
+  const DWORD wr = WaitForSingleObject(static_cast<HANDLE>(process_), wait_arg);
+  if (wr == WAIT_TIMEOUT) {
+    TerminateProcess(static_cast<HANDLE>(process_), 1);
+    WaitForSingleObject(static_cast<HANDLE>(process_), 2000);
+    CloseHandle(static_cast<HANDLE>(process_));
+    process_ = nullptr;
+    if (out_) CloseHandle(static_cast<HANDLE>(out_)), out_ = nullptr;
+    throw std::runtime_error(name_ + " timed out waiting for process exit");
+  }
   DWORD code = 1;
   GetExitCodeProcess(static_cast<HANDLE>(process_), &code);
   CloseHandle(static_cast<HANDLE>(process_));
@@ -575,9 +599,28 @@ int Process::finish() {
   if (pid_ <= 0) return -1;
   int status = 0;
   pid_t rc = -1;
-  do {
-    rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
-  } while (rc < 0 && errno == EINTR);
+  if (eff_ms > 0) {
+    const auto end_tp = Clock::now() + std::chrono::milliseconds(eff_ms);
+    for (;;) {
+      rc = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
+      if (rc != 0) {
+        if (rc < 0 && errno == EINTR) continue;
+        break;
+      }
+      if (Clock::now() >= end_tp) {
+        ::kill(static_cast<pid_t>(pid_), SIGKILL);
+        while (::waitpid(static_cast<pid_t>(pid_), nullptr, 0) < 0 && errno == EINTR) {}
+        pid_ = 0;
+        if (out_ >= 0) ::close(out_), out_ = -1;
+        throw std::runtime_error(name_ + " timed out waiting for process exit");
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  } else {
+    do {
+      rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+    } while (rc < 0 && errno == EINTR);
+  }
   pid_ = 0;
   if (out_ >= 0) ::close(out_), out_ = -1;
   if (rc < 0) return -1;
@@ -1083,21 +1126,130 @@ void write_exclusive_file_in_roots(const fs::path& path, const std::vector<fs::p
 #endif
 }
 
-void publish_file_in_roots(const fs::path& src_tmp, const fs::path& dst_final, const std::vector<fs::path>& roots) {
+namespace {
+
+std::mutex g_publish_mu;
+
+void publish_file_handle_bound_unlocked(const fs::path& src_tmp, const fs::path& dst_final,
+                                        const std::vector<fs::path>& roots) {
   const fs::path safe_parent = ensure_dir_in_roots(dst_final.parent_path(), roots);
   const fs::path dst = safe_parent / dst_final.filename();
-  verify_regular_file_in_roots(src_tmp, roots);
-  std::error_code ec;
-  if (fs::is_symlink(dst, ec)) {
-    throw std::runtime_error("refusing to publish onto symlink destination: " + dst.string());
-  }
 #ifdef _WIN32
-  if (!MoveFileExW(src_tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-    throw std::runtime_error("MoveFileExW failed publishing: " + dst.string());
+  HANDLE h_src = CreateFileW(src_tmp.c_str(), DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h_src == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("cannot open source file for handle-bound publish: " + src_tmp.string());
+  }
+  try {
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(h_src, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      throw std::runtime_error("source is not a regular non-reparse file: " + src_tmp.string());
+    }
+    verify_handle_within_roots(final_path_from_handle(h_src), roots);
+    const DWORD dst_attr = GetFileAttributesW(dst.c_str());
+    if (dst_attr != INVALID_FILE_ATTRIBUTES &&
+        ((dst_attr & FILE_ATTRIBUTE_REPARSE_POINT) || (dst_attr & FILE_ATTRIBUTE_DIRECTORY))) {
+      throw std::runtime_error("refusing to publish onto symlink/directory destination: " + dst.string());
+    }
+    const std::wstring dst_w = dst.wstring();
+    const std::size_t buf_sz = sizeof(FILE_RENAME_INFO) + (dst_w.size() + 1u) * sizeof(wchar_t);
+    std::vector<std::byte> buf(buf_sz, std::byte{0});
+    auto* ri = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+    ri->ReplaceIfExists = TRUE;
+    ri->RootDirectory = nullptr;
+    ri->FileNameLength = static_cast<DWORD>(dst_w.size() * sizeof(wchar_t));
+    std::memcpy(ri->FileName, dst_w.c_str(), (dst_w.size() + 1u) * sizeof(wchar_t));
+    if (!SetFileInformationByHandle(h_src, FileRenameInfo, ri, static_cast<DWORD>(buf_sz))) {
+      throw std::runtime_error("SetFileInformationByHandle(FileRenameInfo) failed publishing: " + dst.string());
+    }
+    CloseHandle(h_src);
+  } catch (...) {
+    CloseHandle(h_src);
+    throw;
   }
 #else
-  fs::rename(src_tmp, dst);
+  const int src_dir_fd = ::open(src_tmp.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (src_dir_fd < 0) throw std::runtime_error("cannot open source parent dir: " + src_tmp.string());
+  const int dst_dir_fd = ::open(safe_parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dst_dir_fd < 0) {
+    ::close(src_dir_fd);
+    throw std::runtime_error("cannot open destination parent dir: " + safe_parent.string());
+  }
+  try {
+    verify_handle_within_roots(final_path_from_fd(src_dir_fd), roots);
+    verify_handle_within_roots(final_path_from_fd(dst_dir_fd), roots);
+    struct stat st{};
+    const std::string src_name = src_tmp.filename().string();
+    const std::string dst_name = dst.filename().string();
+    if (::fstatat(src_dir_fd, src_name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+      throw std::runtime_error("source is not a regular file: " + src_tmp.string());
+    }
+    struct stat dst_st{};
+    if (::fstatat(dst_dir_fd, dst_name.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) == 0 && !S_ISREG(dst_st.st_mode)) {
+      throw std::runtime_error("refusing to publish onto symlink/non-regular destination: " + dst.string());
+    }
+    if (::renameat(src_dir_fd, src_name.c_str(), dst_dir_fd, dst_name.c_str()) != 0) {
+      throw std::runtime_error("renameat failed publishing: " + dst.string());
+    }
+    ::close(dst_dir_fd);
+    ::close(src_dir_fd);
+  } catch (...) {
+    ::close(dst_dir_fd);
+    ::close(src_dir_fd);
+    throw;
+  }
 #endif
+}
+
+}  // namespace
+
+void publish_file_in_roots(const fs::path& src_tmp, const fs::path& dst_final, const std::vector<fs::path>& roots) {
+  std::lock_guard<std::mutex> lk(g_publish_mu);
+  publish_file_handle_bound_unlocked(src_tmp, dst_final, roots);
+}
+
+void publish_file_pair_in_roots(const fs::path& src1, const fs::path& dst1, const fs::path& src2,
+                                const fs::path& dst2, const std::vector<fs::path>& roots) {
+  std::lock_guard<std::mutex> lk(g_publish_mu);
+  const fs::path p1 = ensure_dir_in_roots(dst1.parent_path(), roots);
+  const fs::path final1 = p1 / dst1.filename();
+  std::error_code ec;
+  fs::path bak1;
+  bool backed_up = false;
+  if (fs::exists(final1, ec) && !ec) {
+    std::random_device rd;
+    bak1 = p1 / (".bak_" + std::to_string(process_id()) + "_" + std::to_string(rd()) + "_" + dst1.filename().string());
+    publish_file_handle_bound_unlocked(final1, bak1, roots);
+    backed_up = true;
+  }
+  try {
+    publish_file_handle_bound_unlocked(src1, dst1, roots);
+    try {
+      publish_file_handle_bound_unlocked(src2, dst2, roots);
+    } catch (...) {
+      // Roll back dst1 so a failed second publication never leaves a mixed pair.
+      try {
+        if (backed_up) {
+          publish_file_handle_bound_unlocked(bak1, dst1, roots);
+        } else {
+          fs::remove(final1, ec);
+        }
+      } catch (...) {
+      }
+      throw;
+    }
+    if (backed_up) fs::remove(bak1, ec);
+  } catch (...) {
+    if (backed_up && !fs::exists(final1, ec)) {
+      try {
+        publish_file_handle_bound_unlocked(bak1, dst1, roots);
+      } catch (...) {
+      }
+    }
+    throw;
+  }
 }
 
 }

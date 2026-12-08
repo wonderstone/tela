@@ -49,10 +49,12 @@ class Process {
   void write_all(const void* data, std::size_t bytes) const;
   std::vector<std::uint8_t> read_all() const;
   std::vector<std::uint8_t> read_all_bounded(std::size_t max_bytes, int timeout_ms = 0);
-  int finish();
+  int finish(int timeout_ms = 0);
 
  private:
   std::string name_;
+  bool has_deadline_ = false;
+  std::int64_t deadline_ns_ = 0;
 #ifdef _WIN32
   void* process_ = nullptr;
   void* in_ = nullptr;
@@ -96,6 +98,9 @@ void write_exclusive_file_in_roots(const std::filesystem::path& path,
                                    std::size_t bytes);
 void publish_file_in_roots(const std::filesystem::path& src_tmp, const std::filesystem::path& dst_final,
                            const std::vector<std::filesystem::path>& roots);
+void publish_file_pair_in_roots(const std::filesystem::path& src1, const std::filesystem::path& dst1,
+                                const std::filesystem::path& src2, const std::filesystem::path& dst2,
+                                const std::vector<std::filesystem::path>& roots);
 
 }
 

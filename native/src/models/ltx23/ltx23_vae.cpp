@@ -1112,6 +1112,10 @@ struct AudioVaeVocoder::Impl {
       if (file.has(dp + ".downsample.conv.weight") || file.has(dp + ".downsample.weight")) {
         el.has_down = true;
         el.downsample = load_conv2d_host(file, dp + ".downsample");
+        if (el.downsample.k_h != 3 || el.downsample.k_w != 3 ||
+            el.downsample.w.size() != std::size_t(el.downsample.out_c) * el.downsample.in_c * 9u) {
+          throw std::runtime_error("ltx23 audio_vae: downsample conv must be 3x3");
+        }
       }
       enc_down.push_back(std::move(el));
     }
@@ -1135,6 +1139,10 @@ struct AudioVaeVocoder::Impl {
         dl.has_up = true;
         dl.upsample = load_conv2d_host(
             file, file.has(up + ".upsample.conv.conv.weight") ? (up + ".upsample.conv.conv") : (up + ".upsample.conv"));
+        if (dl.upsample.k_h != 3 || dl.upsample.k_w != 3 ||
+            dl.upsample.w.size() != std::size_t(dl.upsample.out_c) * dl.upsample.in_c * 9u) {
+          throw std::runtime_error("ltx23 audio_vae: upsample conv must be 3x3");
+        }
       }
     }
 
@@ -1252,6 +1260,10 @@ AudioLatent AudioVaeVocoder::encode(const audio_codec::AudioBuffer& audio, int t
       c = rbd.c1.out_c;
     }
     if (lvl.has_down) {
+      if (lvl.downsample.k_h != 3 || lvl.downsample.k_w != 3 ||
+          lvl.downsample.w.size() != std::size_t(lvl.downsample.out_c) * lvl.downsample.in_c * 9u) {
+        throw std::runtime_error("ltx23 audio_vae: downsample conv kernel must be 3x3");
+      }
       const Conv2dDev ds = upload_conv2d(lvl.downsample, m, stream);
       // CausalityAxis.HEIGHT downsample uses PyTorch pad=(0, 1, 2, 0): pad_t=2, pad_b=0, pad_l=0, pad_r=1.
       conv::run_conv2d_f32(d_a, 1, h, w, conv::Conv2dDesc{ds.w, ds.b, ds.in_c, ds.out_c, 3, 3, 2, 2, 2, 0, 0, 1}, d_b,
@@ -1472,6 +1484,10 @@ audio_codec::AudioBuffer AudioVaeVocoder::decode(const AudioLatent& lat, cudaStr
       c = rbd.c1.out_c;
     }
     if (lvl.has_up) {
+      if (lvl.upsample.k_h != 3 || lvl.upsample.k_w != 3 ||
+          lvl.upsample.w.size() != std::size_t(lvl.upsample.out_c) * lvl.upsample.in_c * 9u) {
+        throw std::runtime_error("ltx23 audio_vae: upsample conv kernel must be 3x3");
+      }
       conv::upsample_nearest2d_f32(d_a, 1, c, h, w, 2, false, d_b, stream);
       const int h_up = h * 2;
       const int w_up = w * 2;
