@@ -1228,6 +1228,97 @@ void publish_file_in_roots(const fs::path& src_tmp, const fs::path& dst_final, c
   publish_file_handle_bound_unlocked(src_tmp, dst_final, roots);
 }
 
+void copy_regular_file_streaming_in_roots(const fs::path& src, const fs::path& dst,
+                                          const std::vector<fs::path>& roots) {
+  const fs::path safe_dst_parent = ensure_dir_in_roots(dst.parent_path(), roots);
+  const fs::path full_dst = safe_dst_parent / dst.filename();
+  std::vector<std::byte> buf(1u << 20);  // 1 MiB bounded streaming copy (supports 0-byte and >1 GiB files, #13).
+#ifdef _WIN32
+  HANDLE h_in = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h_in == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("cannot open source for streaming backup: " + src.string());
+  }
+  HANDLE h_out = INVALID_HANDLE_VALUE;
+  try {
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(h_in, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      throw std::runtime_error("backup source is not a regular non-reparse file: " + src.string());
+    }
+    verify_handle_within_roots(final_path_from_handle(h_in), roots);
+    h_out = CreateFileW(full_dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h_out == INVALID_HANDLE_VALUE) {
+      throw std::runtime_error("cannot create exclusive backup file: " + full_dst.string());
+    }
+    verify_handle_within_roots(final_path_from_handle(h_out), roots);
+    for (;;) {
+      DWORD got = 0;
+      if (!ReadFile(h_in, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
+        throw std::runtime_error("ReadFile failed during streaming backup: " + src.string());
+      }
+      if (got == 0) break;
+      DWORD off = 0;
+      while (off < got) {
+        DWORD wrote = 0;
+        if (!WriteFile(h_out, buf.data() + off, got - off, &wrote, nullptr) || wrote == 0) {
+          throw std::runtime_error("WriteFile failed during streaming backup: " + full_dst.string());
+        }
+        off += wrote;
+      }
+    }
+    CloseHandle(h_out);
+    CloseHandle(h_in);
+  } catch (...) {
+    if (h_out != INVALID_HANDLE_VALUE) {
+      CloseHandle(h_out);
+      DeleteFileW(full_dst.c_str());
+    }
+    CloseHandle(h_in);
+    throw;
+  }
+#else
+  const int in_fd = ::open(src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (in_fd < 0) throw std::runtime_error("cannot open source for streaming backup: " + src.string());
+  int out_fd = -1;
+  try {
+    struct stat st{};
+    if (::fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      throw std::runtime_error("backup source is not a regular file: " + src.string());
+    }
+    verify_handle_within_roots(final_path_from_fd(in_fd), roots);
+    out_fd = ::open(full_dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out_fd < 0) throw std::runtime_error("cannot create exclusive backup file: " + full_dst.string());
+    verify_handle_within_roots(final_path_from_fd(out_fd), roots);
+    for (;;) {
+      const ssize_t n = ::read(in_fd, buf.data(), buf.size());
+      if (n == 0) break;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        throw std::runtime_error("read failed during streaming backup: " + src.string());
+      }
+      std::size_t off = 0;
+      while (off < static_cast<std::size_t>(n)) {
+        const ssize_t w = ::write(out_fd, buf.data() + off, static_cast<std::size_t>(n) - off);
+        if (w > 0) off += static_cast<std::size_t>(w);
+        else if (w < 0 && errno == EINTR) continue;
+        else throw std::runtime_error("write failed during streaming backup: " + full_dst.string());
+      }
+    }
+    ::close(out_fd);
+    ::close(in_fd);
+  } catch (...) {
+    if (out_fd >= 0) {
+      ::close(out_fd);
+      ::unlink(full_dst.c_str());
+    }
+    ::close(in_fd);
+    throw;
+  }
+#endif
+}
+
 void publish_file_pair_in_roots(const fs::path& src1, const fs::path& dst1, const fs::path& src2,
                                 const fs::path& dst2, const std::vector<fs::path>& roots) {
   std::lock_guard<std::mutex> lk(g_publish_mu);
@@ -1236,15 +1327,14 @@ void publish_file_pair_in_roots(const fs::path& src1, const fs::path& dst1, cons
   std::error_code ec;
   fs::path bak1;
   bool backed_up = false;
-  // Copy-backup existing dst1 without moving it away so final1 is never absent before replacement (#13).
+  // Streaming copy-backup preserves final1 continuously and handles 0-byte and >1 GiB regular files (#13).
   if (fs::exists(final1, ec) && !ec) {
     if (fs::is_symlink(final1, ec) || !fs::is_regular_file(final1, ec)) {
       throw std::runtime_error("refusing to replace non-regular primary destination: " + final1.string());
     }
-    const std::vector<std::byte> old_bytes = read_regular_file_bounded(final1, std::size_t(1) << 30, roots);
     std::random_device rd;
     bak1 = p1 / (".bak_" + std::to_string(process_id()) + "_" + std::to_string(rd()) + "_" + dst1.filename().string());
-    write_exclusive_file_in_roots(bak1, roots, old_bytes.data(), old_bytes.size());
+    copy_regular_file_streaming_in_roots(final1, bak1, roots);
     backed_up = true;
   }
   try {

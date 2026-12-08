@@ -714,8 +714,8 @@ void Ltx23Pipeline::validate_request(const Ltx23GenerateRequest& req, const std:
     const int ds = (g.downscale_factor > 0) ? g.downscale_factor : 1;
     const std::int64_t gh = std::max<std::int64_t>(1, (h1_b / ds) / 32);
     const std::int64_t gw = std::max<std::int64_t>(1, (w1_b / ds) / 32);
-    // max_frames == 0 means decode up to full Stage-1 target frame count f1_b (#3).
-    const int g_frames = (g.max_frames > 0) ? std::min(g.max_frames, f1_b) : f1_b;
+    // Explicit max_frames > 0 is honored directly by decode; max_frames == 0 defaults to Stage-1 target f1_b (#3).
+    const int g_frames = (g.max_frames > 0) ? g.max_frames : f1_b;
     const std::int64_t gt = (g_frames - 1) / 8 + 1;
     appended_v1_budget += gt * gh * gw;
   }
@@ -852,14 +852,18 @@ Ltx23Result Ltx23Pipeline::generate(const Ltx23GenerateRequest& req,
   int ref_a_len = 0;
   if (!req.ref_audio_path.empty() && req.ref_audio_strength > 0.0f) {
     const audio_codec::AudioBuffer ref_buf = audio_codec::read_audio(req.ref_audio_path, req.allowed_read_roots);
-    // Check combined audio + ref_audio token budget BEFORE Audio VAE workspace allocation (#3).
-    const double ref_sec = (ref_buf.sample_rate > 0)
-                               ? (static_cast<double>(ref_buf.frames) / static_cast<double>(ref_buf.sample_rate))
-                               : 0.0;
-    const double est_samples_16k = ref_sec * static_cast<double>(impl_->cfg.audio_vae.sample_rate);
-    const double est_mel = est_samples_16k / static_cast<double>(impl_->cfg.audio_vae.hop_length) + 1.0;
-    const int est_ref_lat = static_cast<int>(std::ceil(est_mel / 4.0));
-    if (a_tok1 + est_ref_lat > 4096) {
+    // Match AudioVaeVocoder::encode exact integer resampling + STFT + 2x causal downsample sizing BEFORE GPU alloc (#3).
+    const std::int64_t sr_in = std::max(1, ref_buf.sample_rate);
+    const std::int64_t sr_vae = impl_->cfg.audio_vae.sample_rate;
+    const std::int64_t samples_16k =
+        (sr_in == sr_vae) ? static_cast<std::int64_t>(ref_buf.frames)
+                          : ((sr_vae * static_cast<std::int64_t>(ref_buf.frames) + sr_in - 1) / sr_in);
+    const int pad = impl_->cfg.audio_vae.n_fft / 2;
+    int h_est = static_cast<int>((samples_16k + 2 * pad - impl_->cfg.audio_vae.n_fft) / impl_->cfg.audio_vae.hop_length + 1);
+    for (int ds_lvl = 0; ds_lvl < 2; ++ds_lvl) {
+      h_est = (h_est + 2 - 3) / 2 + 1;
+    }
+    if (a_tok1 + std::max(0, h_est) > 4096) {
       throw std::invalid_argument("ltx23: combined target + ref_audio tokens exceed 4096 budget");
     }
     const AudioLatent a_ref = impl_->vae_a.encode(ref_buf, 0, stream);
