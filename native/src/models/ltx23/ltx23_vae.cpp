@@ -510,7 +510,6 @@ int run_vocoder_stage_f32(const float* d_in_128_t, int t_in, const VocoderStageH
 // -------------------- VideoVae --------------------
 
 struct VideoVae::Impl {
-  Safetensors file;
   VideoVaeConfig cfg;
   std::vector<float> mean;
   std::vector<float> std_dev;
@@ -534,7 +533,8 @@ struct VideoVae::Impl {
   };
   std::vector<DecBlock> dec_blocks;
 
-  Impl(const std::filesystem::path& path, const VideoVaeConfig& c) : file(path), cfg(c) {
+  Impl(const std::filesystem::path& path, const VideoVaeConfig& c) : cfg(c) {
+    Safetensors file(path);
     mean = read_st_f32(file, "vae.per_channel_statistics.mean-of-means");
     std_dev = read_st_f32(file, "vae.per_channel_statistics.std-of-means");
 
@@ -582,6 +582,7 @@ struct VideoVae::Impl {
       }
       dec_blocks.push_back(std::move(db));
     }
+    file.advise_dontneed();
   }
 };
 
@@ -961,7 +962,6 @@ std::vector<std::uint8_t> VideoVae::decode(const VideoLatent& lat, cudaStream_t 
 // -------------------- AudioVaeVocoder --------------------
 
 struct AudioVaeVocoder::Impl {
-  Safetensors file;
   AudioVaeConfig av_cfg;
   VocoderConfig voc_cfg;
   std::vector<float> mean, std_dev;
@@ -1000,7 +1000,8 @@ struct AudioVaeVocoder::Impl {
   }
 
   Impl(const std::filesystem::path& path, const AudioVaeConfig& av, const VocoderConfig& voc)
-      : file(path), av_cfg(av), voc_cfg(voc) {
+      : av_cfg(av), voc_cfg(voc) {
+    Safetensors file(path);
     mean = read_st_f32(file, "audio_vae.per_channel_statistics.mean-of-means");
     std_dev = read_st_f32(file, "audio_vae.per_channel_statistics.std-of-means");
 
@@ -1050,6 +1051,7 @@ struct AudioVaeVocoder::Impl {
     } else {
       voc_cfg.has_bwe = false;
     }
+    file.advise_dontneed();
   }
 };
 
@@ -1416,7 +1418,6 @@ audio_codec::AudioBuffer AudioVaeVocoder::decode(const AudioLatent& lat, cudaStr
 // -------------------- LatentUpsampler --------------------
 
 struct LatentUpsampler::Impl {
-  Safetensors file;
   LatentUpsamplerConfig cfg;
   Conv3dHost conv_in, conv_out;
   std::vector<float> norm_in_w, norm_in_b;
@@ -1424,7 +1425,8 @@ struct LatentUpsampler::Impl {
   std::vector<float> up0_w, up0_b;
   std::vector<int> up0_shape;
 
-  explicit Impl(const std::filesystem::path& path) : file(path) {
+  explicit Impl(const std::filesystem::path& path) {
+    Safetensors file(path);
     cfg = file.metadata().count("config") ? parse_upsampler_config_json(file.metadata().at("config"))
                                           : LatentUpsamplerConfig{};
     auto load_res = [&](const std::string& pfx) {
@@ -1457,6 +1459,7 @@ struct LatentUpsampler::Impl {
       cfg.spatial_upsample = false;
       cfg.temporal_upsample = true;
     }
+    file.advise_dontneed();
   }
 };
 

@@ -16,6 +16,7 @@
 #  endif
 #  include <windows.h>
 #  include <io.h>
+#  include <psapi.h>
 #else
 #  include <cerrno>
 #  include <csignal>
@@ -256,8 +257,10 @@ void MappedFile::advise_sequential() const noexcept {
 
 void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const noexcept {
 #ifdef _WIN32
-  (void)offset;
-  (void)bytes;
+  if (data_ && size_ > 0 && offset == 0 && bytes == 0) {
+    // Reclaim clean MapViewOfFile working-set pages back to Standby so GlobalMemoryStatusEx reflects free RAM.
+    K32EmptyWorkingSet(GetCurrentProcess());
+  }
 #else
   if (!data_ || size_ == 0 || offset >= size_) return;
   const std::size_t pg = os_page_size();

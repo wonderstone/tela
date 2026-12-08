@@ -256,6 +256,10 @@ class WeightReader {
     for (std::size_t i = 0; i < vec.size(); ++i) d16[i] = __float2bfloat16_rn(vec[i]);
   }
 
+  void advise_dontneed() const noexcept {
+    if (st_) st_->advise_dontneed();
+  }
+
  private:
   bool has_raw(const std::string& key) const { return st_ ? st_->has(key) : gf_->has_tensor(key); }
 
@@ -545,6 +549,7 @@ struct AvDitModel::Impl {
     stream_pieces.copies.clear();
     stream_pieces.slot_bytes = 0;
     if (streamed_count > 0) {
+      wr.advise_dontneed();
       stream_pieces.slot_bytes = max_blk_bytes;
       const std::size_t total_pinned = max_blk_bytes * static_cast<std::size_t>(streamed_count);
       const std::size_t host_avail = os::host_mem_available_bytes();

@@ -606,6 +606,8 @@ struct Gemma3TextEncoder::Impl {
 
     *d_proj_v_out = d_pv_out;
     *d_proj_a_out = d_pa_out;
+    gemma_st->advise_dontneed();
+    aux_st->advise_dontneed();
   }
 };
 
@@ -638,6 +640,8 @@ void Gemma3TextEncoder::load(const std::filesystem::path& gemma_safetensors,
   imp->audio_conn = load_connector_host(*imp->aux_st, "audio_embeddings_connector", cfg_.connector.num_layers,
                                         cfg_.connector.gated_attention);
   imp->build_layer_cache(cfg_.gemma);
+  imp->gemma_st->advise_dontneed();
+  imp->aux_st->advise_dontneed();
   impl_ = std::move(imp);
 }
 

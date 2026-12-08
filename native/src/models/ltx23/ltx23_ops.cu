@@ -2,10 +2,12 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 
@@ -1069,6 +1071,30 @@ std::size_t attention_scratch_bytes(int q_rows, int kv_rows, int q_heads, int he
 void run_attention_bf16(const AttentionArgs& a, cudaStream_t stream) {
   if (a.q_rows <= 0 || a.kv_rows <= 0) return;
   if (a.q_heads % a.kv_heads != 0) throw std::invalid_argument("ltx23 attn: q_heads not divisible by kv_heads");
+  auto is_aligned16 = [](const void* p) noexcept { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u; };
+  if (!a.causal && a.sliding_window <= 0 && a.key_mask == nullptr && a.guide.log_weights == nullptr &&
+      (a.head_dim == 64 || a.head_dim == 72 || a.head_dim == 128) && (a.q_heads * a.head_dim) % 8 == 0 &&
+      (a.kv_heads * a.head_dim) % 8 == 0 && is_aligned16(a.q) && is_aligned16(a.k) && is_aligned16(a.v) &&
+      is_aligned16(a.out)) {
+    flash::Args fa;
+    fa.q = const_cast<__nv_bfloat16*>(a.q);
+    fa.k = const_cast<__nv_bfloat16*>(a.k);
+    fa.v = a.v;
+    fa.row_stride = static_cast<long long>(a.q_heads) * a.head_dim;
+    fa.head_stride = a.head_dim;
+    fa.rows = a.q_rows;
+    fa.q_heads = a.q_heads;
+    fa.kv_heads = a.kv_heads;
+    fa.head_dim = a.head_dim;
+    fa.kv_rows = a.kv_rows;
+    fa.kv_row_stride = static_cast<long long>(a.kv_heads) * a.head_dim;
+    fa.kv_head_stride = a.head_dim;
+    fa.norm = flash::Norm::none;
+    fa.mask = flash::Mask::full;
+    fa.out = a.out;
+    flash::attend(fa, stream);
+    return;
+  }
   const std::size_t needed = attention_scratch_bytes(a.q_rows, a.kv_rows, a.q_heads, a.head_dim);
   if (a.scratch_bytes < needed) {
     throw std::invalid_argument("ltx23 attn: scratch_bytes too small");
