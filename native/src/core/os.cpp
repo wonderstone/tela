@@ -1168,17 +1168,21 @@ void publish_file_handle_bound_unlocked(const fs::path& src_tmp, const fs::path&
         ((dst_attr & FILE_ATTRIBUTE_REPARSE_POINT) || (dst_attr & FILE_ATTRIBUTE_DIRECTORY))) {
       throw std::runtime_error("refusing to publish onto symlink/directory destination: " + dst.string());
     }
-    // Bind rename directly to verified destination directory handle (RootDirectory = h_dst_dir) with relative filename (#2).
-    const std::wstring dst_name = dst_final.filename().wstring();
-    const std::size_t buf_sz = sizeof(FILE_RENAME_INFO) + (dst_name.size() + 1u) * sizeof(wchar_t);
+    // Win32 SetFileInformationByHandle(FileRenameInfo) rejects non-NULL RootDirectory with ERROR_INVALID_PARAMETER (87).
+    // Both h_dst_dir and h_src are already opened with FILE_FLAG_OPEN_REPARSE_POINT and verified inside roots above;
+    // build the full path from the verified destination directory handle and pass RootDirectory = nullptr.
+    const std::wstring dst_full = (final_path_from_handle(h_dst_dir) / dst_final.filename()).wstring();
+    const std::size_t buf_sz = sizeof(FILE_RENAME_INFO) + (dst_full.size() + 1u) * sizeof(wchar_t);
     std::vector<std::byte> buf(buf_sz, std::byte{0});
     auto* ri = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
     ri->ReplaceIfExists = TRUE;
-    ri->RootDirectory = h_dst_dir;
-    ri->FileNameLength = static_cast<DWORD>(dst_name.size() * sizeof(wchar_t));
-    std::memcpy(ri->FileName, dst_name.c_str(), (dst_name.size() + 1u) * sizeof(wchar_t));
+    ri->RootDirectory = nullptr;
+    ri->FileNameLength = static_cast<DWORD>(dst_full.size() * sizeof(wchar_t));
+    std::memcpy(ri->FileName, dst_full.c_str(), (dst_full.size() + 1u) * sizeof(wchar_t));
     if (!SetFileInformationByHandle(h_src, FileRenameInfo, ri, static_cast<DWORD>(buf_sz))) {
-      throw std::runtime_error("SetFileInformationByHandle(FileRenameInfo) failed publishing: " + dst.string());
+      const DWORD err = GetLastError();
+      throw std::runtime_error("SetFileInformationByHandle(FileRenameInfo) failed (win32=" + std::to_string(err) +
+                               ") publishing: " + dst.string());
     }
     CloseHandle(h_src);
     CloseHandle(h_dst_dir);
