@@ -165,6 +165,7 @@ struct ServerState {
   std::unique_ptr<AceStepServer, AceStepServerDeleter> acestep_srv;
   std::unique_ptr<Music3Server, Music3ServerDeleter> music3_srv;
   std::unique_ptr<YuE2Server, YuE2ServerDeleter> yue2_srv;
+  std::unique_ptr<Ltx23Server, Ltx23ServerDeleter> ltx23_srv;
 };
 
 std::pair<std::uint64_t, std::uint64_t> vram_mb(int device) {
@@ -423,6 +424,25 @@ void handle_client(Socket client_fd, ServerState& st) {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown yue2 endpoint"}});
       }
       return;
+    } else if (st.ltx23_srv) {
+      if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/ltx23/health")) {
+        send_json(client_fd, 200, "OK", ltx23_health(*st.ltx23_srv, st.device, st.gpu_name));
+      } else if (req.method == "POST" && (req.path == "/free" || req.path == "/v1/ltx23/unload")) {
+        send_json(client_fd, 200, "OK", ltx23_unload(*st.ltx23_srv, st.device));
+      } else if (req.method == "POST" && req.path == "/v1/ltx23/load") {
+        try { send_json(client_fd, 200, "OK", ltx23_load(*st.ltx23_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && req.path == "/v1/ltx23/generate") {
+        try { send_json(client_fd, 200, "OK", ltx23_generate(*st.ltx23_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else {
+        send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown ltx23 endpoint"}});
+      }
+      return;
     }
     if (req.method == "GET" && req.path == "/health") {
       const auto [free_mb, total_mb] = vram_mb(st.device);
@@ -558,6 +578,8 @@ int run_serve(const ServeConfig& cfg) {
     st.music3_srv = create_music3_server(cfg.music3, cfg.device);
   } else if (cfg.yue2.enabled) {
     st.yue2_srv = create_yue2_server(cfg.yue2, cfg.device);
+  } else if (cfg.ltx23.enabled) {
+    st.ltx23_srv = create_ltx23_server(cfg.ltx23, cfg.device);
   } else {
     std::vector<const char*> ptrs;
     ptrs.reserve(st.base_options.size());

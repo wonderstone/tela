@@ -253,7 +253,27 @@ int main() {
                      "unaligned Q8_0 inner dim was not rejected");
     }
 
+    // 6. Q5_K round-trip dequant check (synthetic 256-elem block)
+    {
+      std::vector<std::uint8_t> blk(176, 0);
+      const std::uint16_t d = f32_to_fp16(0.5f), dm = f32_to_fp16(0.25f);
+      std::memcpy(blk.data(), &d, 2);
+      std::memcpy(blk.data() + 2, &dm, 2);
+      // scales[0..3] = 2 (d1=1.0), scales[4..7] = 1 (dm1=0.25)
+      blk[4] = 2; blk[5] = 2; blk[6] = 2; blk[7] = 2;
+      blk[8] = 1; blk[9] = 1; blk[10] = 1; blk[11] = 1;
+      blk[16] = 0x01;       // qh[0] bit0 = 1 -> element 0 gets +16
+      blk[48] = 0x23;       // qs[0] low=3 (elem 0 -> 19), high=2 (elem 32 -> 2)
+      const auto p_q5 = tmp_dir / "q5k_test.gguf";
+      write_synth_gguf(p_q5, "ltxv", {{"blk.q5k.weight", {256ULL, 1ULL}, std::uint32_t(TensorType::q5_k), blk}});
+      const GgufFile f_q5(p_q5);
+      const auto got = f_q5.read_f32("blk.q5k.weight");
+      check::require(got.size() == 256, "Q5_K decoded size mismatch");
+      check::require(std::fabs(got[0] - (1.0f * 19.0f - 0.25f)) < 1e-4f, "Q5_K elem 0 mismatch");
+      check::require(std::fabs(got[32] - (1.0f * 2.0f - 0.25f)) < 1e-4f, "Q5_K elem 32 mismatch");
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
-    std::printf("core_gguf: H256, Q8_0/Q4_K/Q6_K, arch gate, bounds checks, and ConvRot safetensors cache all passed\n");
+    std::printf("core_gguf: H256, Q8_0/Q4_K/Q5_K/Q6_K, arch gate, bounds checks, and ConvRot safetensors cache all passed\n");
   });
 }

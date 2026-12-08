@@ -1,0 +1,860 @@
+#include "models/ltx23/ltx23_pipeline.h"
+
+#include "core/check.h"
+#include "core/gguf.h"
+#include "core/os.h"
+#include "core/parse.h"
+#include "core/safetensors.h"
+#include "engine/media.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace h3::ltx23 {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double elapsed_ms(Clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+std::vector<std::uint8_t> capture_proc(const std::vector<std::string>& args) {
+  os::Process proc(args, false, true, false);
+  std::vector<std::uint8_t> data = proc.read_all();
+  const int rc = proc.finish();
+  if (rc != 0) throw std::runtime_error("ltx23 media: command failed (" + args.front() + ")");
+  return data;
+}
+
+std::vector<std::uint8_t> load_media_resized_rgb24(const std::filesystem::path& path, int target_w, int target_h,
+                                                   float fps, int max_frames, bool from_tail, int crf) {
+  if (!std::filesystem::exists(path)) {
+    throw std::runtime_error("ltx23 media: file not found: " + path.string());
+  }
+  const std::string ext = parse::ascii_lower(path.extension().string());
+  const bool is_img = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp");
+
+  std::string vf = "scale=" + std::to_string(target_w) + ":" + std::to_string(target_h) + ":flags=lanczos";
+  if (!is_img) {
+    vf = "fps=" + std::to_string(fps) + "," + vf;
+  }
+
+  std::vector<std::string> args = {"ffmpeg", "-v", "error", "-nostdin", "-i", path.string(), "-vf", vf};
+  if (is_img) {
+    args.insert(args.end(), {"-frames:v", "1"});
+  } else if (max_frames > 0 && !from_tail) {
+    args.insert(args.end(), {"-frames:v", std::to_string(max_frames)});
+  }
+  args.insert(args.end(), {"-f", "rawvideo", "-pix_fmt", "rgb24", "-"});
+  std::vector<std::uint8_t> rgb = capture_proc(args);
+
+  const std::size_t frame_bytes = std::size_t(target_w) * target_h * 3u;
+  if (rgb.empty() || (rgb.size() % frame_bytes) != 0) {
+    throw std::runtime_error("ltx23 media: invalid decoded frame bytes for " + path.string());
+  }
+  int n_frames = static_cast<int>(rgb.size() / frame_bytes);
+  if (max_frames > 0 && n_frames > max_frames) {
+    if (from_tail) {
+      rgb.erase(rgb.begin(), rgb.end() - std::ptrdiff_t(max_frames) * frame_bytes);
+    } else {
+      rgb.resize(std::size_t(max_frames) * frame_bytes);
+    }
+    n_frames = max_frames;
+  }
+
+  if (crf > 0) {
+    // Optional H264 CRF compression preprocess matching ComfyUI LTXVPreprocess.
+    const std::filesystem::path tmp_mp4 =
+        std::filesystem::temp_directory_path() /
+        ("ltx23_pre_" + std::to_string(os::process_id()) + ".mp4");
+    std::vector<std::string> enc_args = {
+        "ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+        "-s", std::to_string(target_w) + "x" + std::to_string(target_h),
+        "-r", std::to_string(fps), "-i", "-",
+        "-c:v", "libx264", "-crf", std::to_string(crf), "-pix_fmt", "yuv420p", tmp_mp4.string()};
+    const int rc = os::run_subprocess_stdin(enc_args, rgb.data(), rgb.size());
+    if (rc == 0) {
+      std::vector<std::uint8_t> redec = capture_proc(
+          {"ffmpeg", "-v", "error", "-nostdin", "-i", tmp_mp4.string(), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"});
+      std::error_code ec;
+      std::filesystem::remove(tmp_mp4, ec);
+      if (redec.size() == rgb.size()) rgb = std::move(redec);
+    } else {
+      std::error_code ec;
+      std::filesystem::remove(tmp_mp4, ec);
+    }
+  }
+  return rgb;
+}
+
+std::vector<float> load_mask_resized_f32(const std::filesystem::path& path, int h_lat, int w_lat) {
+  if (!std::filesystem::exists(path)) {
+    throw std::runtime_error("ltx23 media: mask file not found: " + path.string());
+  }
+  const std::vector<std::uint8_t> gray = capture_proc(
+      {"ffmpeg", "-v", "error", "-nostdin", "-i", path.string(),
+       "-vf", "scale=" + std::to_string(w_lat) + ":" + std::to_string(h_lat) + ":flags=bilinear",
+       "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"});
+  if (gray.size() != std::size_t(h_lat) * w_lat) {
+    throw std::runtime_error("ltx23 media: mask resize byte count mismatch");
+  }
+  std::vector<float> out(gray.size());
+  for (std::size_t i = 0; i < gray.size(); ++i) out[i] = static_cast<float>(gray[i]) / 255.0f;
+  return out;
+}
+
+std::vector<float> sample_standard_normal(std::size_t n, std::uint64_t seed, std::uint64_t stream_tag) {
+  std::vector<float> out(n);
+  auto next_u32 = [](std::uint64_t s) -> std::uint32_t {
+    s += 0x9E3779B97F4A7C15ull;
+    s = (s ^ (s >> 30)) * 0xBF58476D1CE4E5B9ull;
+    s = (s ^ (s >> 27)) * 0x94D049BB133111EBull;
+    s ^= (s >> 31);
+    return static_cast<std::uint32_t>(s >> 32);
+  };
+  constexpr float k_two_pi = 6.28318530717958647692f;
+  for (std::size_t i = 0; i < n; i += 2) {
+    const std::uint64_t key = seed ^ (stream_tag * 0x9E3779B97F4A7C15ull) ^ (i * 0xD2B74407B1CE6E93ull);
+    const float u1 = std::max((static_cast<float>(next_u32(key)) + 0.5f) * (1.0f / 4294967296.0f), 1e-7f);
+    const float u2 = (static_cast<float>(next_u32(key ^ 0xA5A5A5A55A5A5A5Aull)) + 0.5f) * (1.0f / 4294967296.0f);
+    const float mag = std::sqrt(-2.0f * std::log(u1));
+    out[i] = mag * std::cos(k_two_pi * u2);
+    if (i + 1 < n) out[i + 1] = mag * std::sin(k_two_pi * u2);
+  }
+  return out;
+}
+
+std::vector<float> video_lat_to_tokens(const VideoLatent& lat) {
+  const int vox = lat.t * lat.h * lat.w;
+  std::vector<float> tok(lat.data.size());
+  for (int v = 0; v < vox; ++v) {
+    for (int c = 0; c < lat.channels; ++c) {
+      tok[std::size_t(v) * lat.channels + c] = lat.data[std::size_t(c) * vox + v];
+    }
+  }
+  return tok;
+}
+
+VideoLatent tokens_to_video_lat(const float* tokens, int t, int h, int w, int channels = 128) {
+  VideoLatent lat;
+  lat.channels = channels;
+  lat.t = t;
+  lat.h = h;
+  lat.w = w;
+  const int vox = t * h * w;
+  lat.data.resize(std::size_t(channels) * vox);
+  for (int v = 0; v < vox; ++v) {
+    for (int c = 0; c < channels; ++c) {
+      lat.data[std::size_t(c) * vox + v] = tokens[std::size_t(v) * channels + c];
+    }
+  }
+  return lat;
+}
+
+std::vector<float> audio_lat_to_tokens(const AudioLatent& lat) {
+  std::vector<float> tok(lat.data.size());
+  for (int t = 0; t < lat.t; ++t) {
+    for (int c = 0; c < lat.channels; ++c) {
+      tok[std::size_t(t) * lat.channels + c] = lat.data[std::size_t(c) * lat.t + t];
+    }
+  }
+  return tok;
+}
+
+AudioLatent tokens_to_audio_lat(const float* tokens, int t, int channels = 128) {
+  AudioLatent lat;
+  lat.channels = channels;
+  lat.t = t;
+  lat.data.resize(std::size_t(channels) * t);
+  for (int tt = 0; tt < t; ++tt) {
+    for (int c = 0; c < channels; ++c) {
+      lat.data[std::size_t(c) * t + tt] = tokens[std::size_t(tt) * channels + c];
+    }
+  }
+  return lat;
+}
+
+void build_video_coords(int t_lat, int h_lat, int w_lat, int t_offset_pix, int downscale_factor, float fps,
+                        std::vector<double>& cs_t, std::vector<double>& cs_h, std::vector<double>& cs_w,
+                        std::vector<double>& ce_t, std::vector<double>& ce_h, std::vector<double>& ce_w) {
+  const int vox = t_lat * h_lat * w_lat;
+  const double step_s = static_cast<double>(32 * downscale_factor);
+  const double inv_fps = 1.0 / static_cast<double>(fps);
+  cs_t.reserve(cs_t.size() + vox);
+  cs_h.reserve(cs_h.size() + vox);
+  cs_w.reserve(cs_w.size() + vox);
+  ce_t.reserve(ce_t.size() + vox);
+  ce_h.reserve(ce_h.size() + vox);
+  ce_w.reserve(ce_w.size() + vox);
+
+  for (int lt = 0; lt < t_lat; ++lt) {
+    const int p0 = (lt == 0) ? t_offset_pix : (t_offset_pix + 8 * lt - 7);
+    const int p1 = (lt == 0) ? (t_offset_pix + 1) : (t_offset_pix + 8 * lt + 1);
+    const double t0 = std::max(0.0, static_cast<double>(p0)) * inv_fps;
+    const double t1 = std::max(t0, static_cast<double>(p1) * inv_fps);
+    for (int lh = 0; lh < h_lat; ++lh) {
+      const double h0 = lh * step_s;
+      const double h1 = (lh + 1) * step_s;
+      for (int lw = 0; lw < w_lat; ++lw) {
+        const double w0 = lw * step_s;
+        const double w1 = (lw + 1) * step_s;
+        cs_t.push_back(t0);
+        cs_h.push_back(h0);
+        cs_w.push_back(w0);
+        ce_t.push_back(t1);
+        ce_h.push_back(h1);
+        ce_w.push_back(w1);
+      }
+    }
+  }
+}
+
+void build_audio_coords(int t_start_idx, int a_tok, int sample_rate, int hop_len, int downsample,
+                        std::vector<double>& cs, std::vector<double>& ce) {
+  const double hop_sec = static_cast<double>(hop_len) / static_cast<double>(sample_rate);
+  cs.reserve(cs.size() + a_tok);
+  ce.reserve(ce.size() + a_tok);
+  for (int i = 0; i < a_tok; ++i) {
+    const int idx = t_start_idx + i;
+    const double s0 = (idx * downsample - (downsample - 1)) * hop_sec;
+    const double s1 = (idx * downsample + 1) * hop_sec;
+    cs.push_back(idx >= 0 ? std::max(0.0, s0) : s0);
+    ce.push_back(idx >= 0 ? std::max(0.0, s1) : s1);
+  }
+}
+
+void euler_combine_and_step(std::vector<float>& x, const std::vector<float>& v_cond,
+                            const std::vector<float>& v_uncond, float cfg, const std::vector<float>& v_stg,
+                            float stg_scale, const std::vector<float>& v_mod, float mod_scale, float sigma,
+                            float sigma_next, const std::vector<float>& denoise_mask, int n_tokens, int channels,
+                            float eta, std::uint64_t step_seed) {
+  const float dt = sigma_next - sigma;
+  for (int t = 0; t < n_tokens; ++t) {
+    const float m = denoise_mask[static_cast<std::size_t>(t)];
+    if (m <= 0.0f) continue;
+    for (int c = 0; c < channels; ++c) {
+      const std::size_t i = std::size_t(t) * channels + c;
+      const float xi = x[i];
+      const float x0_c = xi - sigma * v_cond[i];
+      float den = x0_c;
+      if (!v_uncond.empty() && cfg != 1.0f) {
+        const float x0_u = xi - sigma * v_uncond[i];
+        den += (cfg - 1.0f) * (x0_c - x0_u);
+      }
+      if (!v_stg.empty() && stg_scale != 0.0f) {
+        const float x0_s = xi - sigma * v_stg[i];
+        den += stg_scale * (x0_c - x0_s);
+      }
+      if (!v_mod.empty() && mod_scale > 1.0f) {
+        const float x0_m = xi - sigma * v_mod[i];
+        den += (mod_scale - 1.0f) * (x0_c - x0_m);
+      }
+      const float v_comb = (sigma > 0.0f) ? ((xi - den) / sigma) : v_cond[i];
+      x[i] = xi + v_comb * dt * m;
+    }
+  }
+  if (eta > 0.0f && sigma_next > 0.0f) {
+    const std::vector<float> eps = sample_standard_normal(x.size(), step_seed, 0x777u);
+    const float noise_scale = eta * std::sqrt(std::max(0.0f, sigma_next * sigma_next));
+    for (int t = 0; t < n_tokens; ++t) {
+      const float m = denoise_mask[static_cast<std::size_t>(t)];
+      for (int c = 0; c < channels; ++c) {
+        const std::size_t i = std::size_t(t) * channels + c;
+        x[i] = x[i] + noise_scale * m * eps[i];
+      }
+    }
+  }
+}
+
+bool loras_equal(const std::vector<LoraSpec>& a, const std::vector<LoraSpec>& b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].path != b[i].path || std::abs(a[i].strength - b[i].strength) > 1e-6f) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+struct Ltx23Pipeline::Impl {
+  PipelineLoadOptions opt;
+  Ltx23ModelConfig cfg;
+  Gemma3TextEncoder text_enc;
+  VideoVae vae_v;
+  AudioVaeVocoder vae_a;
+  AvDitModel dit_m;
+  std::unique_ptr<LatentUpsampler> up_spatial;
+  std::unique_ptr<LatentUpsampler> up_temporal;
+
+  LoraHostStack lora_host;
+  LoraDeviceStack lora_dev;
+  std::vector<LoraSpec> active_loras;
+
+  void apply_loras(const std::vector<LoraSpec>& specs, cudaStream_t stream) {
+    if (loras_equal(specs, active_loras)) return;
+    lora_dev.clear();
+    lora_host.clear();
+    active_loras = specs;
+    if (!specs.empty()) {
+      lora_host.load(specs, cfg.dit.num_layers);
+      lora_dev.upload(lora_host, stream);
+    }
+  }
+
+  // Injects inplace I2VA / FL2VA / Multi-Keyframe and prepares extra AddGuide tokens.
+  void prepare_guides(const std::vector<GuideSpec>& guides, int t_lat, int h_lat, int w_lat, int pix_w, int pix_h,
+                      float fps, float sigma0, std::vector<float>& base_v_tok, std::vector<float>& mask_v,
+                      std::vector<float>& extra_v_tok, std::vector<double>& ex_cs_t, std::vector<double>& ex_cs_h,
+                      std::vector<double>& ex_cs_w, std::vector<double>& ex_ce_t, std::vector<double>& ex_ce_h,
+                      std::vector<double>& ex_ce_w, std::vector<float>& ex_mask_v, int& out_guide_start,
+                      std::vector<float>& out_guide_log_w, cudaStream_t stream) {
+    const int default_ds = lora_host.reference_downscale_factor();
+    const int base_vox = t_lat * h_lat * w_lat;
+    out_guide_start = base_vox;
+
+    for (const GuideSpec& g : guides) {
+      if (g.media_path.empty() || g.strength <= 0.0f) continue;
+      if (g.inplace) {
+        const int max_src = (g.max_frames > 0) ? g.max_frames : 1;
+        const std::vector<std::uint8_t> rgb =
+            load_media_resized_rgb24(g.media_path, pix_w, pix_h, fps, max_src, g.from_tail, g.crf);
+        const int raw_f = static_cast<int>(rgb.size() / (std::size_t(pix_w) * pix_h * 3u));
+        // Trim video guide to valid T = 1 + 8*k pixel frames for causal VAE.
+        const int enc_f = (raw_f <= 1) ? 1 : (1 + ((raw_f - 1) / 8) * 8);
+        VideoLatent g_lat = vae_v.encode(rgb.data(), enc_f, pix_h, pix_w, stream);
+
+        int lat_t0 = (g.frame_idx < 0) ? std::max(0, t_lat - g_lat.t) : (g.frame_idx / 8);
+        lat_t0 = std::clamp(lat_t0, 0, std::max(0, t_lat - g_lat.t));
+        std::vector<float> sp_mask;
+        if (!g.mask_path.empty()) sp_mask = load_mask_resized_f32(g.mask_path, h_lat, w_lat);
+
+        const int vox_g = g_lat.t * h_lat * w_lat;
+        const std::vector<float> g_tok = video_lat_to_tokens(g_lat);
+        for (int lt = 0; lt < g_lat.t; ++lt) {
+          const int dst_lt = lat_t0 + lt;
+          if (dst_lt < 0 || dst_lt >= t_lat) continue;
+          for (int lh = 0; lh < h_lat; ++lh) {
+            for (int lw = 0; lw < w_lat; ++lw) {
+              const float mval = sp_mask.empty() ? 1.0f : sp_mask[std::size_t(lh) * w_lat + lw];
+              const float w_str = std::clamp(g.strength * mval, 0.0f, 1.0f);
+              const int src_v = (lt * h_lat + lh) * w_lat + lw;
+              const int dst_v = (dst_lt * h_lat + lh) * w_lat + lw;
+              const float target_m = 1.0f - w_str;
+              mask_v[static_cast<std::size_t>(dst_v)] = std::min(mask_v[static_cast<std::size_t>(dst_v)], target_m);
+              for (int c = 0; c < 128; ++c) {
+                const float noise_val = base_v_tok[std::size_t(dst_v) * 128u + c];
+                const float clean_val = g_tok[std::size_t(src_v) * 128u + c];
+                // Rectified flow mix at starting sigma0: clean when m=0, clean*(1-sigma0)+noise*sigma0 when m=1.
+                const float blended = clean_val * (1.0f - sigma0 * target_m) + noise_val * (sigma0 * target_m);
+                base_v_tok[std::size_t(dst_v) * 128u + c] =
+                    w_str * blended + (1.0f - w_str) * noise_val;
+              }
+            }
+          }
+        }
+        (void)vox_g;
+        continue;
+      }
+
+      // LTXVAddGuide: dilated spatial size w_g/h_g + optional causal throwaway frame + GuideAttentionMask.
+      const int eff_ds = (g.downscale_factor > 0) ? g.downscale_factor : default_ds;
+      const int g_pix_w = std::max(32, pix_w / eff_ds);
+      const int g_pix_h = std::max(32, pix_h / eff_ds);
+      std::vector<std::uint8_t> rgb =
+          load_media_resized_rgb24(g.media_path, g_pix_w, g_pix_h, fps, g.max_frames, g.from_tail, g.crf);
+      int raw_f = static_cast<int>(rgb.size() / (std::size_t(g_pix_w) * g_pix_h * 3u));
+      const bool use_causal_fix = (g.frame_idx != 0 && raw_f > 1);
+      if (use_causal_fix) {
+        // Prepend 1 copy of frame 0 matching ComfyUI LTXVAddGuide causal latent frame shift, then slice latent frame 0.
+        const std::size_t fbytes = std::size_t(g_pix_w) * g_pix_h * 3u;
+        std::vector<std::uint8_t> padded(fbytes + rgb.size());
+        std::memcpy(padded.data(), rgb.data(), fbytes);
+        std::memcpy(padded.data() + fbytes, rgb.data(), rgb.size());
+        rgb = std::move(padded);
+        raw_f += 1;
+      }
+      const int enc_f = (raw_f <= 1) ? 1 : (1 + ((raw_f - 1) / 8) * 8);
+      VideoLatent g_lat = vae_v.encode(rgb.data(), enc_f, g_pix_h, g_pix_w, stream);
+      int start_lat = 0;
+      if (use_causal_fix && g_lat.t > 1) start_lat = 1;
+
+      const int keep_t = g_lat.t - start_lat;
+      const int g_vox = keep_t * g_lat.h * g_lat.w;
+      const int f_offset = (g.frame_idx < 0) ? std::max(0, (t_lat - 1) * 8 + 1 - keep_t * 8) : g.frame_idx;
+
+      build_video_coords(keep_t, g_lat.h, g_lat.w, f_offset, eff_ds, fps, ex_cs_t, ex_cs_h, ex_cs_w, ex_ce_t,
+                         ex_ce_h, ex_ce_w);
+      std::vector<float> sp_mask;
+      if (!g.mask_path.empty()) sp_mask = load_mask_resized_f32(g.mask_path, g_lat.h, g_lat.w);
+
+      const int in_vox = g_lat.t * g_lat.h * g_lat.w;
+      for (int lt = start_lat; lt < g_lat.t; ++lt) {
+        for (int lh = 0; lh < g_lat.h; ++lh) {
+          for (int lw = 0; lw < g_lat.w; ++lw) {
+            const float mval = sp_mask.empty() ? 1.0f : sp_mask[std::size_t(lh) * g_lat.w + lw];
+            const float eff_str = std::clamp(g.strength * mval, 0.0f, 1.0f);
+            ex_mask_v.push_back(1.0f - eff_str);
+            out_guide_log_w.push_back((eff_str >= 0.9999f) ? 0.0f : std::log(std::max(eff_str, 1e-4f)));
+            const int v = (lt * g_lat.h + lh) * g_lat.w + lw;
+            for (int c = 0; c < 128; ++c) {
+              extra_v_tok.push_back(g_lat.data[std::size_t(c) * in_vox + v]);
+            }
+          }
+        }
+      }
+      (void)g_vox;
+    }
+  }
+
+  void run_sampling_stage(std::vector<float>& v_lat_tok, int t_lat, int h_lat, int w_lat, float fps,
+                          const std::vector<float>& v_mask_base, const std::vector<float>& extra_v_tok,
+                          const std::vector<double>& ex_cs_t, const std::vector<double>& ex_cs_h,
+                          const std::vector<double>& ex_cs_w, const std::vector<double>& ex_ce_t,
+                          const std::vector<double>& ex_ce_h, const std::vector<double>& ex_ce_w,
+                          const std::vector<float>& ex_mask_v, int guide_start,
+                          const std::vector<float>& guide_log_w, std::vector<float>& a_lat_tok, int a_tok_base,
+                          const std::vector<float>& a_mask_base, const std::vector<float>& ref_a_tok, int ref_a_len,
+                          const EncodedPrompt& pos_ctx, const EncodedPrompt& neg_ctx,
+                          const std::vector<float>& sigmas, const SamplerSpec& samp, int stage_idx,
+                          const std::function<void(int, int, std::string_view)>& progress, cudaStream_t stream) {
+    // Build combined video + guide sequence coords and audio + ref_audio sequence coords.
+    std::vector<double> cs_t, cs_h, cs_w, ce_t, ce_h, ce_w;
+    build_video_coords(t_lat, h_lat, w_lat, 0, 1, fps, cs_t, cs_h, cs_w, ce_t, ce_h, ce_w);
+    const int base_v = static_cast<int>(cs_t.size());
+    cs_t.insert(cs_t.end(), ex_cs_t.begin(), ex_cs_t.end());
+    cs_h.insert(cs_h.end(), ex_cs_h.begin(), ex_cs_h.end());
+    cs_w.insert(cs_w.end(), ex_cs_w.begin(), ex_cs_w.end());
+    ce_t.insert(ce_t.end(), ex_ce_t.begin(), ex_ce_t.end());
+    ce_h.insert(ce_h.end(), ex_ce_h.begin(), ex_ce_h.end());
+    ce_w.insert(ce_w.end(), ex_ce_w.begin(), ex_ce_w.end());
+
+    const int tot_v = static_cast<int>(cs_t.size());
+    std::vector<double> v_coords_start(std::size_t(3) * tot_v);
+    std::vector<double> v_coords_end(std::size_t(3) * tot_v);
+    std::memcpy(v_coords_start.data(), cs_t.data(), std::size_t(tot_v) * sizeof(double));
+    std::memcpy(v_coords_start.data() + tot_v, cs_h.data(), std::size_t(tot_v) * sizeof(double));
+    std::memcpy(v_coords_start.data() + 2 * tot_v, cs_w.data(), std::size_t(tot_v) * sizeof(double));
+    std::memcpy(v_coords_end.data(), ce_t.data(), std::size_t(tot_v) * sizeof(double));
+    std::memcpy(v_coords_end.data() + tot_v, ce_h.data(), std::size_t(tot_v) * sizeof(double));
+    std::memcpy(v_coords_end.data() + 2 * tot_v, ce_w.data(), std::size_t(tot_v) * sizeof(double));
+
+    std::vector<float> cur_v(std::size_t(tot_v) * 128u);
+    std::memcpy(cur_v.data(), v_lat_tok.data(), v_lat_tok.size() * sizeof(float));
+    if (!extra_v_tok.empty()) {
+      std::memcpy(cur_v.data() + std::size_t(base_v) * 128u, extra_v_tok.data(), extra_v_tok.size() * sizeof(float));
+    }
+    std::vector<float> tot_v_mask = v_mask_base;
+    tot_v_mask.insert(tot_v_mask.end(), ex_mask_v.begin(), ex_mask_v.end());
+
+    // Audio sequence: [ref_audio negative time tokens] followed by [target audio tokens]
+    std::vector<double> a_cs, a_ce;
+    if (ref_a_len > 0) {
+      build_audio_coords(-ref_a_len, ref_a_len, cfg.audio_vae.sample_rate, cfg.audio_vae.hop_length,
+                         cfg.audio_vae.ch_mult.size() > 1 ? 4 : 1, a_cs, a_ce);
+    }
+    build_audio_coords(0, a_tok_base, cfg.audio_vae.sample_rate, cfg.audio_vae.hop_length, 4, a_cs, a_ce);
+    const int tot_a = static_cast<int>(a_cs.size());
+    std::vector<float> cur_a(std::size_t(tot_a) * 128u, 0.0f);
+    std::vector<float> tot_a_mask(static_cast<std::size_t>(tot_a), 0.0f);
+    if (ref_a_len > 0) {
+      std::memcpy(cur_a.data(), ref_a_tok.data(), ref_a_tok.size() * sizeof(float));
+    }
+    std::memcpy(cur_a.data() + std::size_t(ref_a_len) * 128u, a_lat_tok.data(), a_lat_tok.size() * sizeof(float));
+    std::memcpy(tot_a_mask.data() + ref_a_len, a_mask_base.data(), a_mask_base.size() * sizeof(float));
+
+    const int n_steps = static_cast<int>(sigmas.size()) - 1;
+    std::vector<float> t_v(static_cast<std::size_t>(tot_v));
+    std::vector<float> t_a(static_cast<std::size_t>(tot_a));
+    const LoraDeviceStack* l_ptr = lora_dev.empty() ? nullptr : &lora_dev;
+
+    for (int step = 0; step < n_steps; ++step) {
+      const float sigma = sigmas[static_cast<std::size_t>(step)];
+      const float sigma_next = sigmas[static_cast<std::size_t>(step + 1)];
+      if (progress) progress(step, n_steps, stage_idx == 1 ? "dit_stage1" : "dit_stage2");
+
+      for (int i = 0; i < tot_v; ++i) t_v[static_cast<std::size_t>(i)] = sigma * tot_v_mask[static_cast<std::size_t>(i)];
+      for (int i = 0; i < tot_a; ++i) t_a[static_cast<std::size_t>(i)] = sigma * tot_a_mask[static_cast<std::size_t>(i)];
+
+      auto make_inp = [&](const EncodedPrompt& ctx, bool a2v, std::span<const int> stg) -> DitForwardInput {
+        DitForwardInput di;
+        di.video_latents_f32 = cur_v.data();
+        di.video_coords_start = v_coords_start.data();
+        di.video_coords_end = v_coords_end.data();
+        di.video_timesteps = t_v.data();
+        di.v_tokens = tot_v;
+        di.video_context_bf16 = ctx.video_context_bf16.data();
+        di.v_context_len = ctx.seq_len;
+        di.audio_latents_f32 = cur_a.data();
+        di.audio_coords_start = a_cs.data();
+        di.audio_coords_end = a_ce.data();
+        di.audio_timesteps = t_a.data();
+        di.a_tokens = tot_a;
+        di.audio_context_bf16 = ctx.audio_context_bf16.data();
+        di.a_context_len = ctx.seq_len;
+        di.v_guide_start = guide_start;
+        di.v_guide_log_weights = guide_log_w;
+        di.run_a2v_cross_attn = a2v;
+        di.skip_stg_blocks = stg;
+        return di;
+      };
+
+      const DitForwardOutput cond = dit_m.forward(make_inp(pos_ctx, true, {}), l_ptr, stream);
+
+      DitForwardOutput uncond, stg_out, mod_out;
+      if (samp.video_cfg > 1.0f || samp.audio_cfg > 1.0f) {
+        uncond = dit_m.forward(make_inp(neg_ctx, true, {}), l_ptr, stream);
+      }
+      if (samp.stg_scale > 0.0f && !samp.stg_blocks.empty()) {
+        stg_out = dit_m.forward(make_inp(pos_ctx, true, samp.stg_blocks), l_ptr, stream);
+      }
+      if (samp.modality_scale > 1.0f) {
+        mod_out = dit_m.forward(make_inp(pos_ctx, false, {}), l_ptr, stream);
+      }
+
+      euler_combine_and_step(cur_v, cond.video_vel_f32, uncond.video_vel_f32, samp.video_cfg, stg_out.video_vel_f32,
+                             samp.stg_scale, mod_out.video_vel_f32, samp.modality_scale, sigma, sigma_next, tot_v_mask,
+                             tot_v, 128, samp.eta, samp.seed + static_cast<std::uint64_t>(step * 17 + 1));
+      euler_combine_and_step(cur_a, cond.audio_vel_f32, uncond.audio_vel_f32, samp.audio_cfg, stg_out.audio_vel_f32,
+                             samp.stg_scale, mod_out.audio_vel_f32, samp.modality_scale, sigma, sigma_next, tot_a_mask,
+                             tot_a, 128, samp.eta, samp.seed + static_cast<std::uint64_t>(step * 17 + 2));
+    }
+    if (progress) progress(n_steps, n_steps, stage_idx == 1 ? "dit_stage1" : "dit_stage2");
+
+    std::memcpy(v_lat_tok.data(), cur_v.data(), v_lat_tok.size() * sizeof(float));
+    std::memcpy(a_lat_tok.data(), cur_a.data() + std::size_t(ref_a_len) * 128u, a_lat_tok.size() * sizeof(float));
+  }
+};
+
+Ltx23Pipeline::Ltx23Pipeline() = default;
+Ltx23Pipeline::~Ltx23Pipeline() = default;
+
+void Ltx23Pipeline::load(const PipelineLoadOptions& opt) {
+  auto imp = std::make_unique<Impl>();
+  imp->opt = opt;
+  const std::filesystem::path& aux_path =
+      opt.aux_safetensors_path.empty() ? opt.dit_path : opt.aux_safetensors_path;
+
+  {
+    Safetensors st_aux(aux_path);
+    const auto& meta = st_aux.metadata();
+    imp->cfg = meta.count("config") ? parse_ltx23_config_json(meta.at("config")) : default_ltx23_config();
+  }
+
+  imp->text_enc.load(opt.gemma_path, aux_path, opt.tokenizer_path, imp->cfg, opt.vram_budget_bytes);
+  imp->vae_v.load(aux_path, imp->cfg.video_vae);
+  imp->vae_a.load(aux_path, imp->cfg.audio_vae, imp->cfg.vocoder);
+  if (!opt.spatial_upscaler_path.empty()) {
+    imp->up_spatial = std::make_unique<LatentUpsampler>();
+    imp->up_spatial->load(opt.spatial_upscaler_path);
+  }
+  if (!opt.temporal_upscaler_path.empty()) {
+    imp->up_temporal = std::make_unique<LatentUpsampler>();
+    imp->up_temporal->load(opt.temporal_upscaler_path);
+  }
+  imp->dit_m.load(opt.dit_path, imp->cfg, opt.precision, opt.vram_budget_bytes);
+  impl_ = std::move(imp);
+}
+
+void Ltx23Pipeline::unload() {
+  if (!impl_) return;
+  impl_->lora_dev.clear();
+  impl_->lora_host.clear();
+  impl_->dit_m.release();
+  impl_->text_enc.release_all();
+  impl_->vae_v.release();
+  impl_->vae_a.release();
+  if (impl_->up_spatial) impl_->up_spatial->release();
+  if (impl_->up_temporal) impl_->up_temporal->release();
+  impl_.reset();
+}
+
+bool Ltx23Pipeline::is_loaded() const noexcept { return impl_ != nullptr; }
+
+PipelineRuntimeStats Ltx23Pipeline::stats() const noexcept {
+  PipelineRuntimeStats s;
+  if (!impl_) return s;
+  s.loaded = true;
+  s.precision = impl_->dit_m.active_precision();
+  s.resident_blocks = impl_->dit_m.resident_block_count();
+  s.streamed_blocks = impl_->dit_m.streamed_block_count();
+  s.resident_vram_bytes = impl_->dit_m.resident_vram_bytes();
+  s.has_spatial_upscaler = (impl_->up_spatial != nullptr && impl_->up_spatial->is_loaded());
+  s.has_temporal_upscaler = (impl_->up_temporal != nullptr && impl_->up_temporal->is_loaded());
+  return s;
+}
+
+const Ltx23ModelConfig& Ltx23Pipeline::config() const {
+  if (!impl_) throw std::runtime_error("ltx23 pipeline: not loaded");
+  return impl_->cfg;
+}
+
+Gemma3TextEncoder& Ltx23Pipeline::text_encoder() { return impl_->text_enc; }
+VideoVae& Ltx23Pipeline::video_vae() { return impl_->vae_v; }
+AudioVaeVocoder& Ltx23Pipeline::audio_vae() { return impl_->vae_a; }
+AvDitModel& Ltx23Pipeline::dit() { return impl_->dit_m; }
+LatentUpsampler* Ltx23Pipeline::spatial_upsampler() { return impl_->up_spatial.get(); }
+LatentUpsampler* Ltx23Pipeline::temporal_upsampler() { return impl_->up_temporal.get(); }
+
+Ltx23Result Ltx23Pipeline::generate(const Ltx23GenerateRequest& req,
+                                    std::function<void(int, int, std::string_view)> progress) {
+  if (!impl_) throw std::runtime_error("ltx23 pipeline: not loaded");
+  if ((req.width % 32) != 0 || (req.height % 32) != 0 || req.frames < 1 || ((req.frames - 1) % 8 != 0)) {
+    throw std::invalid_argument("ltx23: width/height must be divisible by 32 and frames == 1 + 8*k");
+  }
+
+  const auto t_start = Clock::now();
+  Ltx23Result out;
+  out.fps = req.fps;
+
+  const bool do_sp_up = req.two_stage_upsample && req.upsample_spatial && impl_->up_spatial;
+  const bool do_tm_up = req.two_stage_upsample && req.upsample_temporal && impl_->up_temporal;
+  if (do_sp_up && ((req.width % 64) != 0 || (req.height % 64) != 0)) {
+    throw std::invalid_argument("ltx23: two_stage spatial upsample requires target width/height divisible by 64");
+  }
+  if (do_tm_up && req.frames > 1 && ((req.frames - 1) % 16 != 0)) {
+    throw std::invalid_argument("ltx23: two_stage temporal upsample requires frames == 1 + 16*k");
+  }
+  const int w1 = do_sp_up ? (req.width / 2) : req.width;
+  const int h1 = do_sp_up ? (req.height / 2) : req.height;
+  const int f1 = (do_tm_up && req.frames > 1) ? (1 + (req.frames - 1) / 2) : req.frames;
+  const float fps1 = (do_tm_up && req.frames > 1) ? (req.fps * 0.5f) : req.fps;
+
+  const int t_lat1 = (f1 - 1) / 8 + 1;
+  const int h_lat1 = h1 / 32;
+  const int w_lat1 = w1 / 32;
+  const int base_v1 = t_lat1 * h_lat1 * w_lat1;
+  const int a_tok1 = audio_latent_frames_for_video(req.frames, req.fps, impl_->cfg.audio_vae.sample_rate,
+                                                   impl_->cfg.audio_vae.hop_length, 4);
+
+  cudaStream_t stream = nullptr;
+
+  // 1. Encode prompts (uncond skipped when CFG == 1.0 across both video and audio).
+  const auto t_enc0 = Clock::now();
+  const EncodedPrompt pos_ctx = impl_->text_enc.encode(req.prompt, true, stream);
+  EncodedPrompt neg_ctx;
+  if (req.sampler.video_cfg > 1.0f || req.sampler.audio_cfg > 1.0f) {
+    neg_ctx = impl_->text_enc.encode(req.negative_prompt, true, stream);
+  } else {
+    neg_ctx = pos_ctx;
+  }
+  out.timing.text_encode_ms = elapsed_ms(t_enc0);
+
+  // 2. Apply Stage-1 LoRAs (hot-swapped zero-reload).
+  impl_->apply_loras(req.loras, stream);
+
+  // 3. Determine Stage-1 sigma schedule & initialize latents.
+  std::vector<float> sigmas1 = req.sampler.manual_sigmas;
+  if (sigmas1.empty()) {
+    sigmas1 = req.sampler.distilled
+                  ? distilled_stage1_sigmas()
+                  : compute_ltxv_sigmas(req.sampler.steps, base_v1, req.sampler.max_shift, req.sampler.base_shift,
+                                        req.sampler.stretch, req.sampler.terminal);
+  }
+  const float sigma0 = sigmas1.empty() ? 1.0f : sigmas1[0];
+
+  std::vector<float> v_lat1_tok = sample_standard_normal(std::size_t(base_v1) * 128u, req.sampler.seed, 1u);
+  std::vector<float> v_mask1(static_cast<std::size_t>(base_v1), 1.0f);
+  std::vector<float> extra_v_tok, ex_mask_v, guide_log_w;
+  std::vector<double> ex_cs_t, ex_cs_h, ex_cs_w, ex_ce_t, ex_ce_h, ex_ce_w;
+  int guide_start = base_v1;
+  impl_->prepare_guides(req.guides, t_lat1, h_lat1, w_lat1, w1, h1, fps1, sigma0, v_lat1_tok, v_mask1, extra_v_tok,
+                        ex_cs_t, ex_cs_h, ex_cs_w, ex_ce_t, ex_ce_h, ex_ce_w, ex_mask_v, guide_start, guide_log_w,
+                        stream);
+
+  std::vector<float> a_lat1_tok = sample_standard_normal(std::size_t(a_tok1) * 128u, req.sampler.seed, 2u);
+  std::vector<float> a_mask1(static_cast<std::size_t>(a_tok1), 1.0f);
+  if (!req.cond_audio_path.empty() && req.cond_audio_strength > 0.0f) {
+    const audio_codec::AudioBuffer cond_buf = audio_codec::read_audio(req.cond_audio_path);
+    const AudioLatent a_cond = impl_->vae_a.encode(cond_buf, a_tok1, stream);
+    const std::vector<float> cond_tok = audio_lat_to_tokens(a_cond);
+    const float str = std::clamp(req.cond_audio_strength, 0.0f, 1.0f);
+    const float target_m = 1.0f - str;
+    for (int t = 0; t < a_tok1; ++t) {
+      a_mask1[static_cast<std::size_t>(t)] = target_m;
+      for (int c = 0; c < 128; ++c) {
+        const std::size_t idx = std::size_t(t) * 128u + c;
+        const float n_v = a_lat1_tok[idx];
+        const float c_v = cond_tok[idx];
+        const float b_v = c_v * (1.0f - sigma0 * target_m) + n_v * (sigma0 * target_m);
+        a_lat1_tok[idx] = str * b_v + (1.0f - str) * n_v;
+      }
+    }
+  }
+
+  std::vector<float> ref_a_tok;
+  int ref_a_len = 0;
+  if (!req.ref_audio_path.empty() && req.ref_audio_strength > 0.0f) {
+    const audio_codec::AudioBuffer ref_buf = audio_codec::read_audio(req.ref_audio_path);
+    const AudioLatent a_ref = impl_->vae_a.encode(ref_buf, 0, stream);
+    ref_a_len = a_ref.t;
+    ref_a_tok = audio_lat_to_tokens(a_ref);
+  }
+
+  // 4. Run Stage-1 AV DiT denoising loop.
+  const auto t_s1 = Clock::now();
+  impl_->run_sampling_stage(v_lat1_tok, t_lat1, h_lat1, w_lat1, fps1, v_mask1, extra_v_tok, ex_cs_t, ex_cs_h,
+                            ex_cs_w, ex_ce_t, ex_ce_h, ex_ce_w, ex_mask_v, guide_start, guide_log_w, a_lat1_tok, a_tok1,
+                            a_mask1, ref_a_tok, ref_a_len, pos_ctx, neg_ctx, sigmas1, req.sampler, 1, progress, stream);
+  out.timing.dit_stage1_ms = elapsed_ms(t_s1);
+
+  VideoLatent final_v_lat = tokens_to_video_lat(v_lat1_tok.data(), t_lat1, h_lat1, w_lat1);
+  AudioLatent final_a_lat = tokens_to_audio_lat(a_lat1_tok.data(), a_tok1);
+
+  // 5. Optional Two-Stage Latent Upsampler + Stage-2 Distilled Refinement.
+  if (do_sp_up || do_tm_up) {
+    const auto t_up0 = Clock::now();
+    if (do_sp_up) {
+      final_v_lat = impl_->up_spatial->upsample(final_v_lat, impl_->vae_v.mean(), impl_->vae_v.std_dev(), stream);
+    }
+    if (do_tm_up) {
+      final_v_lat = impl_->up_temporal->upsample(final_v_lat, impl_->vae_v.mean(), impl_->vae_v.std_dev(), stream);
+    }
+    out.timing.upsample_ms = elapsed_ms(t_up0);
+
+    const auto t_s2 = Clock::now();
+    if (!req.stage2_loras.empty()) {
+      impl_->apply_loras(req.stage2_loras, stream);
+    }
+
+    const int t2 = final_v_lat.t;
+    const int h2 = final_v_lat.h;
+    const int w2 = final_v_lat.w;
+    const int base_v2 = t2 * h2 * w2;
+    const std::vector<float> sigmas2 = distilled_stage2_sigmas();
+    const float s2_sig0 = sigmas2[0];
+
+    // Add initial rectified-flow noise for Stage-2 refinement: x = (1 - sigma0) * clean + sigma0 * noise.
+    const std::vector<float> clean_v2 = video_lat_to_tokens(final_v_lat);
+    const std::vector<float> noise_v2 = sample_standard_normal(clean_v2.size(), req.sampler.seed + 1001u, 3u);
+    std::vector<float> cur_v2(clean_v2.size());
+    for (std::size_t i = 0; i < cur_v2.size(); ++i) {
+      cur_v2[i] = clean_v2[i] * (1.0f - s2_sig0) + noise_v2[i] * s2_sig0;
+    }
+    std::vector<float> v_mask2(static_cast<std::size_t>(base_v2), 1.0f);
+
+    // Re-inject inplace guides at upscaled Stage-2 pixel resolution if provided.
+    std::vector<GuideSpec> inplace_guides;
+    for (const GuideSpec& g : req.guides) {
+      if (g.inplace) inplace_guides.push_back(g);
+    }
+    std::vector<float> ex2_tok, ex2_mask, ex2_logw;
+    std::vector<double> e2_ct, e2_ch, e2_cw, e2_et, e2_eh, e2_ew;
+    int g2_start = base_v2;
+    if (!inplace_guides.empty()) {
+      impl_->prepare_guides(inplace_guides, t2, h2, w2, w2 * 32, h2 * 32, req.fps, s2_sig0, cur_v2, v_mask2,
+                            ex2_tok, e2_ct, e2_ch, e2_cw, e2_et, e2_eh, e2_ew, ex2_mask, g2_start, ex2_logw, stream);
+    }
+
+    // Refine with CFG=1.0, no STG (distilled 3-step refine).
+    SamplerSpec s2_samp = req.sampler;
+    s2_samp.video_cfg = 1.0f;
+    s2_samp.audio_cfg = 1.0f;
+    s2_samp.stg_scale = 0.0f;
+    s2_samp.modality_scale = 1.0f;
+
+    std::vector<float> cur_a2 = audio_lat_to_tokens(final_a_lat);
+    const std::vector<float> noise_a2 = sample_standard_normal(cur_a2.size(), req.sampler.seed + 1002u, 4u);
+    for (std::size_t i = 0; i < cur_a2.size(); ++i) {
+      cur_a2[i] = cur_a2[i] * (1.0f - s2_sig0) + noise_a2[i] * s2_sig0;
+    }
+    std::vector<float> a_mask2 = a_mask1;
+
+    impl_->run_sampling_stage(cur_v2, t2, h2, w2, req.fps, v_mask2, ex2_tok, e2_ct, e2_ch, e2_cw, e2_et, e2_eh, e2_ew,
+                              ex2_mask, g2_start, ex2_logw, cur_a2, a_tok1, a_mask2, ref_a_tok, ref_a_len, pos_ctx,
+                              neg_ctx, sigmas2, s2_samp, 2, progress, stream);
+    final_v_lat = tokens_to_video_lat(cur_v2.data(), t2, h2, w2);
+    final_a_lat = tokens_to_audio_lat(cur_a2.data(), a_tok1);
+    out.timing.dit_stage2_ms = elapsed_ms(t_s2);
+  }
+
+  // 6. Decode Video VAE -> RGB24 and Audio VAE + VocoderWithBWE -> 48 kHz Stereo PCM.
+  const auto t_vv = Clock::now();
+  out.rgb24 = impl_->vae_v.decode(final_v_lat, stream);
+  out.frames = 1 + 8 * (final_v_lat.t - 1);
+  out.width = final_v_lat.w * 32;
+  out.height = final_v_lat.h * 32;
+  out.timing.video_vae_ms = elapsed_ms(t_vv);
+
+  if (req.generate_audio && final_a_lat.t > 0) {
+    const auto t_va = Clock::now();
+    out.audio = impl_->vae_a.decode(final_a_lat, stream);
+    out.timing.audio_vae_vocoder_ms = elapsed_ms(t_va);
+  }
+  out.timing.total_ms = elapsed_ms(t_start);
+  return out;
+}
+
+void Ltx23Pipeline::write_result_media(const Ltx23Result& res, const std::filesystem::path& output_path,
+                                       const std::filesystem::path& optional_wav_path) {
+  if (!optional_wav_path.empty() && !res.audio.planar.empty()) {
+    audio_codec::write_audio(optional_wav_path, res.audio);
+  }
+  if (res.frames == 1) {
+    h3_outputs ho{};
+    ho.frames = res.rgb24.data();
+    ho.frame_count = 1;
+    ho.width = res.width;
+    ho.height = res.height;
+    engine::write_image(ho, output_path);
+    return;
+  }
+
+  std::vector<float> interleaved_pcm;
+  const bool has_audio = (res.audio.frames > 0 && !res.audio.planar.empty());
+  const std::filesystem::path tmp_pcm = std::filesystem::path(output_path).concat(".tmp_a.f32");
+  if (has_audio) {
+    interleaved_pcm.resize(std::size_t(res.audio.frames) * res.audio.channels);
+    for (int t = 0; t < res.audio.frames; ++t) {
+      for (int c = 0; c < res.audio.channels; ++c) {
+        interleaved_pcm[std::size_t(t) * res.audio.channels + c] =
+            res.audio.planar[std::size_t(c) * res.audio.frames + t];
+      }
+    }
+    std::ofstream pf(tmp_pcm, std::ios::binary);
+    if (!pf || !pf.write(reinterpret_cast<const char*>(interleaved_pcm.data()),
+                         static_cast<std::streamsize>(interleaved_pcm.size() * sizeof(float)))) {
+      pf.close();
+      std::error_code ec;
+      std::filesystem::remove(tmp_pcm, ec);
+      throw std::runtime_error("ltx23: failed writing temp audio file " + tmp_pcm.string());
+    }
+  }
+
+  std::vector<std::string> args = {
+      "ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+      "-s", std::to_string(res.width) + "x" + std::to_string(res.height),
+      "-r", std::to_string(res.fps), "-i", "-"};
+  if (has_audio) {
+    args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(res.audio.sample_rate),
+                             "-ac", std::to_string(res.audio.channels), "-i", tmp_pcm.string(),
+                             "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k", "-shortest"});
+  }
+  args.insert(args.end(), {"-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+                           output_path.string()});
+  try {
+    const int rc = os::run_subprocess_stdin(args, res.rgb24.data(), res.rgb24.size());
+    if (has_audio) {
+      std::error_code ec;
+      std::filesystem::remove(tmp_pcm, ec);
+    }
+    if (rc != 0) throw std::runtime_error("ltx23: ffmpeg failed writing " + output_path.string());
+  } catch (...) {
+    if (has_audio) {
+      std::error_code ec;
+      std::filesystem::remove(tmp_pcm, ec);
+    }
+    throw;
+  }
+}
+
+}  // namespace h3::ltx23

@@ -19,9 +19,9 @@ struct DtypeInfo {
   const char* name;
   std::size_t size;
 };
-constexpr std::array<DtypeInfo, 8> kDtypes{{{Dtype::f32, "F32", 4}, {Dtype::f16, "F16", 2}, {Dtype::bf16, "BF16", 2},
+constexpr std::array<DtypeInfo, 9> kDtypes{{{Dtype::f32, "F32", 4}, {Dtype::f16, "F16", 2}, {Dtype::bf16, "BF16", 2},
                                             {Dtype::i8, "I8", 1},   {Dtype::u8, "U8", 1},   {Dtype::i32, "I32", 4},
-                                            {Dtype::i64, "I64", 8}, {Dtype::f64, "F64", 8}}};
+                                            {Dtype::i64, "I64", 8}, {Dtype::f64, "F64", 8}, {Dtype::f8_e4m3, "F8_E4M3", 1}}};
 
 const DtypeInfo& info(Dtype dtype) {
   return *std::find_if(kDtypes.begin(), kDtypes.end(), [&](const DtypeInfo& d) { return d.dtype == dtype; });
@@ -107,6 +107,34 @@ Safetensors::~Safetensors() {
 
 const char* dtype_name(Dtype dtype) { return info(dtype).name; }
 
+float f8_e4m3_to_f32(std::uint8_t bits) noexcept {
+  const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x80u) << 24;
+  const std::uint32_t exp = (bits >> 3) & 0x0Fu;
+  const std::uint32_t mant = bits & 0x07u;
+  std::uint32_t out_bits = 0;
+  if (exp == 0u) {
+    if (mant == 0u) {
+      out_bits = sign;
+    } else {
+      // Subnormal FP8 E4M3FN: (-1)^s * mant * 2^-9
+      std::uint32_t e = 127u - 6u - 3u;
+      std::uint32_t m = mant;
+      while ((m & 0x08u) == 0u) {
+        m <<= 1;
+        --e;
+      }
+      out_bits = sign | (e << 23) | ((m & 0x07u) << 20);
+    }
+  } else if (exp == 15u && mant == 7u) {
+    out_bits = sign | 0x7FC00000u;
+  } else {
+    out_bits = sign | ((exp + 120u) << 23) | (mant << 20);
+  }
+  float f = 0.f;
+  std::memcpy(&f, &out_bits, sizeof(f));
+  return f;
+}
+
 Safetensors::Safetensors(Safetensors&& other) noexcept
     : file_(std::move(other.file_)), map_(other.map_), map_bytes_(other.map_bytes_), names_(std::move(other.names_)),
       tensors_(std::move(other.tensors_)), metadata_(std::move(other.metadata_)) {
@@ -187,6 +215,10 @@ void read_into(const Safetensors& file, std::string_view name, float* dst, std::
     require_elems(file, name, count, 2);
     const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
     for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(src[i]);
+  } else if (v.dtype == Dtype::f8_e4m3) {
+    require_elems(file, name, count, 1);
+    const auto* src = reinterpret_cast<const std::uint8_t*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = f8_e4m3_to_f32(src[i]);
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for float read");
   }
@@ -223,6 +255,10 @@ void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* ds
     require_elems(file, name, count, 2);
     const auto* src = reinterpret_cast<const __half*>(v.data);
     for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(src[i]));
+  } else if (v.dtype == Dtype::f8_e4m3) {
+    require_elems(file, name, count, 1);
+    const auto* src = reinterpret_cast<const std::uint8_t*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(f8_e4m3_to_f32(src[i]));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for bf16 read");
   }
@@ -249,6 +285,10 @@ void read_view_into(const TensorView& v, std::string_view name, float* dst, std:
     if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
     const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
     for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(src[i]);
+  } else if (v.dtype == Dtype::f8_e4m3) {
+    if (v.bytes != count) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const std::uint8_t*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = f8_e4m3_to_f32(src[i]);
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for float read");
   }
@@ -283,6 +323,10 @@ void read_view_into(const TensorView& v, std::string_view name, __nv_bfloat16* d
     if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
     const auto* src = reinterpret_cast<const __half*>(v.data);
     for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(src[i]));
+  } else if (v.dtype == Dtype::f8_e4m3) {
+    if (v.bytes != count) throw std::runtime_error(std::string(name) + ": byte count mismatch");
+    const auto* src = reinterpret_cast<const std::uint8_t*>(v.data);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(f8_e4m3_to_f32(src[i]));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for bf16 read");
   }

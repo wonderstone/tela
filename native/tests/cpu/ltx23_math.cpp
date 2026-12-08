@@ -1,0 +1,182 @@
+#include "check.h"
+#include "models/ltx23/ltx23_config.h"
+#include "models/ltx23/ltx23_lora.h"
+#include "models/ltx23/ltx23_ops.cuh"
+#include "models/ltx23/ltx23_tokenizer.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+void append_varint(std::vector<std::byte>& buf, std::uint64_t v) {
+  do {
+    std::uint8_t b = static_cast<std::uint8_t>(v & 0x7Fu);
+    v >>= 7;
+    if (v != 0) b |= 0x80u;
+    buf.push_back(std::byte(b));
+  } while (v != 0);
+}
+
+void append_bytes_field(std::vector<std::byte>& buf, std::uint32_t field, const std::string& val) {
+  append_varint(buf, (std::uint64_t(field) << 3) | 2u);
+  append_varint(buf, val.size());
+  for (char c : val) buf.push_back(std::byte(static_cast<unsigned char>(c)));
+}
+
+void append_float_field(std::vector<std::byte>& buf, std::uint32_t field, float val) {
+  append_varint(buf, (std::uint64_t(field) << 3) | 5u);
+  std::uint8_t b[4];
+  std::memcpy(b, &val, 4);
+  for (int i = 0; i < 4; ++i) buf.push_back(std::byte(b[i]));
+}
+
+void append_piece(std::vector<std::byte>& model_proto, const std::string& piece, float score, std::uint32_t type) {
+  std::vector<std::byte> sub;
+  append_bytes_field(sub, 1, piece);
+  append_float_field(sub, 2, score);
+  if (type != 1u) {
+    append_varint(sub, (std::uint64_t(3) << 3) | 0u);
+    append_varint(sub, type);
+  }
+  append_varint(model_proto, (std::uint64_t(1) << 3) | 2u);
+  append_varint(model_proto, sub.size());
+  model_proto.insert(model_proto.end(), sub.begin(), sub.end());
+}
+
+void write_u64_le(std::ofstream& out, std::uint64_t v) {
+  std::uint8_t b[8];
+  for (int i = 0; i < 8; ++i) b[i] = static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu);
+  out.write(reinterpret_cast<const char*>(b), 8);
+}
+
+void write_minimal_safetensors(const fs::path& path, const std::string& metadata_json,
+                               const std::vector<std::tuple<std::string, std::vector<std::int64_t>, std::vector<float>>>& tensors) {
+  std::string hdr = "{";
+  if (!metadata_json.empty()) {
+    hdr += "\"__metadata__\":" + metadata_json;
+    if (!tensors.empty()) hdr += ",";
+  }
+  std::size_t off = 0;
+  for (std::size_t i = 0; i < tensors.size(); ++i) {
+    const auto& [name, shape, vals] = tensors[i];
+    if (i > 0) hdr += ",";
+    const std::size_t bytes = vals.size() * sizeof(float);
+    hdr += "\"" + name + "\":{\"dtype\":\"F32\",\"shape\":[";
+    for (std::size_t s = 0; s < shape.size(); ++s) {
+      if (s > 0) hdr += ",";
+      hdr += std::to_string(shape[s]);
+    }
+    hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+    off += bytes;
+  }
+  hdr += "}";
+
+  std::ofstream out(path, std::ios::binary);
+  check::require(bool(out), "failed opening synthetic safetensors " + path.string());
+  write_u64_le(out, hdr.size());
+  out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+  for (const auto& [name, shape, vals] : tensors) {
+    (void)name;
+    (void)shape;
+    out.write(reinterpret_cast<const char*>(vals.data()), static_cast<std::streamsize>(vals.size() * sizeof(float)));
+  }
+}
+
+}  // namespace
+
+int main() {
+  return check::run("ltx23_math", [] {
+    using namespace h3::ltx23;
+
+    // 1. Default LTX-2.3 config + scheduler sigmas + audio frame math.
+    const Ltx23ModelConfig cfg = default_ltx23_config();
+    check::require(cfg.dit.num_layers == 48, "expected 48 DiT layers");
+    check::require(cfg.dit.video_dim == 4096 && cfg.dit.audio_dim == 2048, "unexpected video/audio dim");
+    check::require(cfg.video_vae.decoder_blocks.size() == 9, "expected 9 video decoder block specs");
+
+    const std::vector<float> s1 = distilled_stage1_sigmas();
+    check::require(s1.size() == 9 && std::fabs(s1.front() - 1.0f) < 1e-6f && s1.back() == 0.0f,
+                   "stage1 distilled sigmas mismatch");
+    const std::vector<float> s2 = distilled_stage2_sigmas();
+    check::require(s2.size() == 4 && std::fabs(s2[0] - 0.85f) < 1e-6f && s2[3] == 0.0f,
+                   "stage2 distilled sigmas mismatch");
+
+    const std::vector<float> sched = compute_ltxv_sigmas(20, 4096);
+    check::require(sched.size() == 21 && sched.front() > 0.99f && sched.back() == 0.0f, "LTXVScheduler range error");
+    for (std::size_t i = 0; i + 1 < sched.size(); ++i) {
+      check::require(sched[i] > sched[i + 1], "LTXVScheduler must be strictly decreasing");
+    }
+
+    // 121 frames @ 24 fps -> 5.04167 s -> round(5.04167 * 16000 / 160 / 4) = 126 audio latent steps
+    const int a_frames = audio_latent_frames_for_video(121, 24.0f);
+    check::require(a_frames == 126, "expected 126 audio latent frames for 121f@24fps, got " + std::to_string(a_frames));
+
+    // 2. Chat template & synthetic Gemma-3 SentencePiece BPE test.
+    const std::string formatted = format_gemma3_prompt("A cat walks");
+    check::require(formatted.find("<start_of_turn>user") != std::string::npos &&
+                       formatted.find("<start_of_turn>model") != std::string::npos,
+                   "chat template formatting mismatch");
+
+    std::vector<std::byte> proto;
+    append_piece(proto, "<pad>", 0.0f, 3);
+    append_piece(proto, "<eos>", 0.0f, 3);
+    append_piece(proto, "<bos>", 0.0f, 3);
+    append_piece(proto, "<unk>", 0.0f, 2);
+    append_piece(proto, "<start_of_turn>", 0.0f, 4);
+    append_piece(proto, "<end_of_turn>", 0.0f, 4);
+    append_piece(proto, "<0x41>", 0.0f, 6);
+    append_piece(proto, "\xE2\x96\x81", -1.0f, 1);         // '▁'
+    append_piece(proto, "c", -2.0f, 1);
+    append_piece(proto, "a", -2.0f, 1);
+    append_piece(proto, "t", -2.0f, 1);
+    append_piece(proto, "ca", -0.5f, 1);
+    append_piece(proto, "cat", -0.1f, 1);
+    Gemma3Config gcfg;
+    gcfg.min_tokens = 16;
+    const Gemma3Tokenizer tok = Gemma3Tokenizer::from_model_bytes(proto, gcfg);
+    const TokenizedPrompt tp = tok.encode_prompt("<start_of_turn>cat A", false, {}, 16);
+    check::require(tp.ids.size() == 16 && tp.attention_mask.size() == 16, "padded sequence length mismatch");
+    check::require(tp.valid_tokens == 5, "expected <bos>, <start_of_turn>, cat, ▁, <0x41>, got valid=" + std::to_string(tp.valid_tokens));
+    check::require(tp.attention_mask[10] == 0 && tp.attention_mask[11] == 1, "left-pad mask alignment mismatch");
+    check::require(tp.ids[11] == 2 && tp.ids[12] == 4 && tp.ids[15] == 6, "tokenized ids mismatch");
+
+    // 3. Synthetic Float64 RoPE math check.
+    const double cs[3] = {0.5, 16.0, 16.0};
+    const double max_p[3] = {20.0, 2048.0, 2048.0};
+    const ops::RopeTables rtbl = ops::build_ltx_rope(3, 1, cs, nullptr, max_p, 128, 10000.0, true, false);
+    check::require(rtbl.tokens == 1 && rtbl.half_dim == 64, "RoPE table dims mismatch");
+    // Padding slots at start of half_dim must be identity (cos=1, sin=0).
+    check::require(std::fabs(__bfloat162float(rtbl.cos_half[0]) - 1.0f) < 1e-3f &&
+                       std::fabs(__bfloat162float(rtbl.sin_half[0])) < 1e-3f,
+                   "RoPE front pad must be cos=1 sin=0");
+
+    // 4. LoRA Kohya underscore + IC-LoRA metadata parsing test.
+    const fs::path lora_path = check::scratch("ltx23_synth_lora.safetensors");
+    std::error_code ec;
+    fs::remove(lora_path, ec);
+    const std::string meta = "{\"reference_downscale_factor\":\"2\",\"lora_alpha\":\"32\"}";
+    write_minimal_safetensors(
+        lora_path, meta,
+        {
+            {"lora_unet_transformer_blocks_0_audio_to_video_attn_to_q.lora_down.weight", {4, 16}, std::vector<float>(64, 0.5f)},
+            {"lora_unet_transformer_blocks_0_audio_to_video_attn_to_q.lora_up.weight", {8, 4}, std::vector<float>(32, 0.25f)},
+            {"diffusion_model.transformer_blocks.1.ff.net.0.proj.lora_A.weight", {2, 8}, std::vector<float>(16, 1.0f)},
+            {"diffusion_model.transformer_blocks.1.ff.net.0.proj.lora_B.weight", {32, 2}, std::vector<float>(64, 1.0f)},
+            {"diffusion_model.transformer_blocks.1.ff.net.0.proj.alpha", {1}, std::vector<float>{8.0f}},
+        });
+    LoraHostStack lstack;
+    LoraSpec lspec{lora_path, 0.75f};
+    lstack.load({&lspec, 1}, 48);
+    check::require(lstack.matched_tensor_count() == 2, "expected 2 normalized LoRA tensors");
+    check::require(lstack.reference_downscale_factor() == 2, "expected IC-LoRA downscale=2");
+    fs::remove(lora_path, ec);
+  });
+}

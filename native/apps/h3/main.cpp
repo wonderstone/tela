@@ -7,6 +7,7 @@
 #include "acestep_cli.h"
 #include "music3_cli.h"
 #include "yue2_cli.h"
+#include "ltx23_cli.h"
 #include "qwen3_tts_cli.h"
 #include "preview.h"
 #include "serve.h"
@@ -334,6 +335,44 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "yue2-no-preload") {
       cfg.yue2.enabled = true;
       cfg.yue2.preload = false;
+    } else if (key == "ltx23") {
+      cfg.ltx23.enabled = true;
+    } else if (key == "ltx23-dit") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.dit = cur.need(key, eq);
+    } else if (key == "ltx23-aux" || key == "ltx23-vae") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.aux_safetensors = cur.need(key, eq);
+    } else if (key == "ltx23-gemma" || key == "ltx23-te") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.gemma = cur.need(key, eq);
+    } else if (key == "ltx23-tokenizer") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.tokenizer = cur.need(key, eq);
+    } else if (key == "ltx23-spatial-up" || key == "ltx23-spatial-upscaler") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.spatial_upscaler = cur.need(key, eq);
+    } else if (key == "ltx23-temporal-up" || key == "ltx23-temporal-upscaler") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.temporal_upscaler = cur.need(key, eq);
+    } else if (key == "ltx23-precision") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.precision = cur.need(key, eq);
+    } else if (key == "ltx23-vram-budget") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.vram_budget_bytes = std::strtoull(cur.need(key, eq).c_str(), nullptr, 10);
+    } else if (key == "ltx23-allow-root") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "ltx23-write-root") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.writable_output_roots.push_back(cur.need(key, eq));
+    } else if (key == "ltx23-preload") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.preload = true;
+    } else if (key == "ltx23-no-preload") {
+      cfg.ltx23.enabled = true;
+      cfg.ltx23.preload = false;
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   return cfg;
@@ -623,7 +662,8 @@ int main(int argc, char** argv) {
     if (cmd == "acestep") return cli::run_acestep(rest);
     if (cmd == "music3") return cli::run_music3(rest);
     if (cmd == "yue2") return cli::run_yue2(rest);
-    usage("the command is `render`, `serve`, `doctor`, `quantize`, `longcat`, `qwen3-tts`, or `acestep`");
+    if (cmd == "ltx23") return cli::run_ltx23(rest);
+    usage("the command is `render`, `serve`, `doctor`, `quantize`, `longcat`, `qwen3-tts`, `acestep`, `music3`, `yue2`, or `ltx23`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

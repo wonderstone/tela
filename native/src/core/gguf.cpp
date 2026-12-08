@@ -215,6 +215,46 @@ void dequant_q4_k(const std::byte* src, std::size_t numel, float* dst) {
   }
 }
 
+void dequant_q5_k(const std::byte* src, std::size_t numel, float* dst) {
+  constexpr std::size_t qk = 256;
+  constexpr std::size_t bbytes = 176;  // 2(d) + 2(dmin) + 12(scales) + 32(qh) + 128(qs)
+  const std::size_t nb = numel / qk;
+  for (std::size_t b = 0; b < nb; ++b) {
+    const std::byte* blk = src + b * bbytes;
+    std::uint16_t d_bits = 0, dmin_bits = 0;
+    std::memcpy(&d_bits, blk, 2);
+    std::memcpy(&dmin_bits, blk + 2, 2);
+    const float d = fp16_to_f32(d_bits);
+    const float min_val = fp16_to_f32(dmin_bits);
+    const auto* scales = reinterpret_cast<const std::uint8_t*>(blk + 4);
+    const auto* qh = reinterpret_cast<const std::uint8_t*>(blk + 16);
+    const auto* q = reinterpret_cast<const std::uint8_t*>(blk + 48);
+    float* y = dst + b * qk;
+
+    int is = 0;
+    std::uint8_t u1 = 1u, u2 = 2u;
+    for (int j = 0; j < 256; j += 64) {
+      std::uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+      get_scale_min_k4(is + 0, scales, sc1, m1);
+      get_scale_min_k4(is + 1, scales, sc2, m2);
+      const float d1 = d * float(sc1), dm1 = min_val * float(m1);
+      const float d2 = d * float(sc2), dm2 = min_val * float(m2);
+      for (int l = 0; l < 32; ++l) {
+        const std::uint8_t ql = (q[l] & 0x0Fu) | ((qh[l] & u1) ? 16u : 0u);
+        y[j + l] = d1 * float(ql) - dm1;
+      }
+      for (int l = 0; l < 32; ++l) {
+        const std::uint8_t qh_hi = (q[l] >> 4) | ((qh[l] & u2) ? 16u : 0u);
+        y[j + 32 + l] = d2 * float(qh_hi) - dm2;
+      }
+      q += 32;
+      is += 2;
+      u1 <<= 2;
+      u2 <<= 2;
+    }
+  }
+}
+
 void dequant_q6_k(const std::byte* src, std::size_t numel, float* dst) {
   constexpr std::size_t qk = 256;
   constexpr std::size_t bbytes = 210;  // 128(ql) + 64(qh) + 16(scales) + 2(d)
@@ -262,6 +302,7 @@ bool is_supported_type(std::uint32_t raw_type) {
     case std::uint32_t(TensorType::bf16):
     case std::uint32_t(TensorType::q8_0):
     case std::uint32_t(TensorType::q4_k):
+    case std::uint32_t(TensorType::q5_k):
     case std::uint32_t(TensorType::q6_k):
       return true;
     default:
@@ -272,6 +313,7 @@ bool is_supported_type(std::uint32_t raw_type) {
 bool is_quantized_type(std::uint32_t raw_type) {
   return raw_type == std::uint32_t(TensorType::q8_0) ||
          raw_type == std::uint32_t(TensorType::q4_k) ||
+         raw_type == std::uint32_t(TensorType::q5_k) ||
          raw_type == std::uint32_t(TensorType::q6_k);
 }
 
@@ -299,6 +341,7 @@ std::string_view tensor_type_name(std::uint32_t raw_type) {
     case std::uint32_t(TensorType::f16): return "F16";
     case std::uint32_t(TensorType::q8_0): return "Q8_0";
     case std::uint32_t(TensorType::q4_k): return "Q4_K";
+    case std::uint32_t(TensorType::q5_k): return "Q5_K";
     case std::uint32_t(TensorType::q6_k): return "Q6_K";
     case std::uint32_t(TensorType::bf16): return "BF16";
     default: return "UNKNOWN";
@@ -312,6 +355,7 @@ std::size_t block_size_for_type(std::uint32_t raw_type) {
     case std::uint32_t(TensorType::bf16): return 1;
     case std::uint32_t(TensorType::q8_0): return 32;
     case std::uint32_t(TensorType::q4_k):
+    case std::uint32_t(TensorType::q5_k):
     case std::uint32_t(TensorType::q6_k): return 256;
     default:
       throw std::runtime_error("gguf: unsupported GGML tensor type " + std::to_string(raw_type));
@@ -325,6 +369,7 @@ std::size_t type_size_for_type(std::uint32_t raw_type) {
     case std::uint32_t(TensorType::bf16): return 2;
     case std::uint32_t(TensorType::q8_0): return 34;
     case std::uint32_t(TensorType::q4_k): return 144;
+    case std::uint32_t(TensorType::q5_k): return 176;
     case std::uint32_t(TensorType::q6_k): return 210;
     default:
       throw std::runtime_error("gguf: unsupported GGML tensor type " + std::to_string(raw_type));
@@ -377,6 +422,10 @@ void dequantize_to_f32(std::uint32_t raw_type, const std::byte* src, std::size_t
     case std::uint32_t(TensorType::q4_k):
       if (numel % 256 != 0) throw std::invalid_argument("gguf: Q4_K numel must be multiple of 256");
       dequant_q4_k(src, numel, dst);
+      return;
+    case std::uint32_t(TensorType::q5_k):
+      if (numel % 256 != 0) throw std::invalid_argument("gguf: Q5_K numel must be multiple of 256");
+      dequant_q5_k(src, numel, dst);
       return;
     case std::uint32_t(TensorType::q6_k):
       if (numel % 256 != 0) throw std::invalid_argument("gguf: Q6_K numel must be multiple of 256");

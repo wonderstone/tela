@@ -15,8 +15,9 @@
 
 namespace h3 {
 
-enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64 };
+enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64, f8_e4m3 };
 const char* dtype_name(Dtype dtype);
+float f8_e4m3_to_f32(std::uint8_t bits) noexcept;
 
 struct TensorView {
   Dtype dtype;

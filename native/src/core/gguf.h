@@ -19,6 +19,7 @@ enum class TensorType : std::uint32_t {
   f16 = 1,
   q8_0 = 8,
   q4_k = 12,
+  q5_k = 13,
   q6_k = 14,
   bf16 = 30,
 };
@@ -55,7 +56,7 @@ std::size_t block_size_for_type(std::uint32_t raw_type);
 std::size_t type_size_for_type(std::uint32_t raw_type);
 std::size_t tensor_nbytes(std::uint32_t raw_type, const std::vector<std::int64_t>& ggml_dims);
 
-// Dequantize a contiguous tensor (or row slice) to FP32. Supports F32, F16, BF16, Q8_0, Q4_K, Q6_K.
+// Dequantize a contiguous tensor (or row slice) to FP32. Supports F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K.
 void dequantize_to_f32(std::uint32_t raw_type, const std::byte* src, std::size_t numel, float* dst);
 
 class GgufFile {
