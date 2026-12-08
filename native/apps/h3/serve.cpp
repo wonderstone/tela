@@ -499,12 +499,26 @@ void install_serve_signals() {
 #endif
 }
 
-Socket open_listen_socket(const std::string& host, int port, std::string& bind_host) {
+Socket open_listen_socket(const std::string& host, int port, std::string& bind_host, bool exclusive_win = false) {
   const Socket listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd == k_invalid_sock) throw std::runtime_error("serve: socket() failed: " + sock_err());
   SocketGuard fd_guard{listen_fd};
+#ifdef _WIN32
+  if (exclusive_win) {
+    int excl = 1;
+    if (::setsockopt(listen_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&excl), sizeof(excl)) !=
+        0) {
+      throw std::runtime_error("serve: SO_EXCLUSIVEADDRUSE failed: " + sock_err());
+    }
+  } else {
+    int reuse = 1;
+    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+  }
+#else
+  (void)exclusive_win;
   int reuse = 1;
   ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
 
   bind_host = (ascii_lower(host) == "localhost") ? std::string("127.0.0.1") : host;
   sockaddr_in addr{};
@@ -554,6 +568,16 @@ int run_serve(const ServeConfig& cfg) {
 #endif
   install_serve_signals();
 
+  if (cfg.ltx23.enabled) {
+    sockaddr_in probe_addr{};
+    const std::string ltx_host = (ascii_lower(cfg.host) == "localhost") ? std::string("127.0.0.1") : cfg.host;
+    if (::inet_pton(AF_INET, ltx_host.c_str(), &probe_addr.sin_addr) != 1 ||
+        (ntohl(probe_addr.sin_addr.s_addr) >> 24) != 127u) {
+      throw std::invalid_argument("ltx23 serve: --listen must be IPv4 loopback (127.0.0.0/8 or localhost), got '" +
+                                  cfg.host + "'");
+    }
+  }
+
   const auto start = Clock::now();
   ServerState st;
   st.device = cfg.device;
@@ -592,7 +616,7 @@ int run_serve(const ServeConfig& cfg) {
   st.gpu_name = (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) ? parse::clean_gpu_name(props.name) : "CUDA GPU";
 
   std::string bind_host;
-  const Socket listen_fd = open_listen_socket(cfg.host, cfg.port, bind_host);
+  const Socket listen_fd = open_listen_socket(cfg.host, cfg.port, bind_host, cfg.ltx23.enabled);
   SocketGuard fd_guard{listen_fd};
 
   std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s ready_s=%.2f\n", bind_host.c_str(), cfg.port,

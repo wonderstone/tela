@@ -174,8 +174,12 @@ int run_ltx23(const std::vector<std::string>& args) {
       auto [p, s] = parse_path_strength(val(), 1.0f);
       req.loras.push_back(ltx23::LoraSpec{p, s});
     } else if (k == "--stage2-lora") {
+      req.has_stage2_loras = true;
       auto [p, s] = parse_path_strength(val(), 1.0f);
       req.stage2_loras.push_back(ltx23::LoraSpec{p, s});
+    } else if (k == "--stage2-clear-loras") {
+      req.has_stage2_loras = true;
+      req.stage2_loras.clear();
     } else if (k == "--two-stage") req.two_stage_upsample = true;
     else if (k == "--spatial-upsample") {
       req.two_stage_upsample = true;
@@ -212,6 +216,7 @@ int run_ltx23(const std::vector<std::string>& args) {
     if (g.downscale_factor == 0) g.downscale_factor = guide_downscale;
   }
 
+  ltx23::Ltx23Pipeline::validate_request(req, out_path);
   ltx23::Ltx23Pipeline pipe;
   pipe.load(load_opt);
   const auto res = pipe.generate(req);

@@ -206,6 +206,7 @@ void LoraHostStack::load(std::span<const LoraSpec> specs, int num_dit_blocks) {
       }
     }
 
+    std::size_t file_matches = 0;
     for (const auto& [stem, rp] : pairs) {
       if (rp.a_key.empty() || rp.b_key.empty()) continue;
       const std::string canonical = normalize_module_stem(stem, us_map, canonical_set);
@@ -217,8 +218,8 @@ void LoraHostStack::load(std::span<const LoraSpec> specs, int num_dit_blocks) {
       const int rank = static_cast<int>(tv_a.shape[0]);
       const int cols = static_cast<int>(tv_a.shape[1]);
       const int rows = static_cast<int>(tv_b.shape[0]);
-      if (rank <= 0 || static_cast<int>(tv_b.shape[1]) != rank) {
-        throw std::runtime_error("ltx23 lora: mismatched A/B rank in " + spec.path.string() + " key " + rp.a_key);
+      if (rank <= 0 || rows <= 0 || cols <= 0 || static_cast<int>(tv_b.shape[1]) != rank) {
+        throw std::runtime_error("ltx23 lora: mismatched A/B dimensions in " + spec.path.string() + " key " + rp.a_key);
       }
 
       LoadedLoraTensor lt;
@@ -233,6 +234,10 @@ void LoraHostStack::load(std::span<const LoraSpec> specs, int num_dit_blocks) {
       max_rank_ = std::max(max_rank_, rank);
       total_bytes_ += round_up(lt.a.size() * 2u, std::size_t(256)) + round_up(lt.b.size() * 2u, std::size_t(256));
       entries_.push_back(Entry{std::move(lt), spec.strength});
+      ++file_matches;
+    }
+    if (file_matches == 0) {
+      throw std::runtime_error("ltx23 lora: zero usable transformer weight pairs in " + spec.path.string());
     }
   }
 }

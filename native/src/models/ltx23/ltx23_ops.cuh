@@ -53,7 +53,8 @@ void run_linear(const __nv_bfloat16* x_bf16, int m, const LinearWeight& w, __nv_
                 __nv_bfloat16* w_scratch_bf16, std::span<const LoraDelta> loras, __nv_bfloat16* lora_scratch,
                 void* blas_ws, std::size_t blas_ws_bytes, cudaStream_t stream,
                 float* f32_out_scratch = nullptr, std::size_t f32_out_elems = 0,
-                float* lora_f32_scratch = nullptr, std::size_t lora_f32_elems = 0);
+                float* lora_f32_scratch = nullptr, std::size_t lora_f32_elems = 0,
+                void* act_i8_scratch = nullptr, std::size_t act_i8_scratch_bytes = 0);
 
 // RMSNorm variants over contiguous rows [rows, dim].
 void rms_norm_bf16(const __nv_bfloat16* x, int rows, int dim, float eps, const __nv_bfloat16* weight,

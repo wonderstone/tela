@@ -73,7 +73,7 @@ std::vector<__nv_bfloat16> read_tensor_bf16(const Safetensors& st, const std::st
 }
 
 LayerSlotSpec::TensorLoc inspect_gemma_weight(const Safetensors& st, const std::string& weight_key,
-                                              const std::string& scale_key) {
+                                              const std::string& scale_key, int exp_rows, int exp_cols) {
   const auto& tv = st.at(weight_key);
   LayerSlotSpec::TensorLoc loc;
   if (tv.shape.size() == 2) {
@@ -82,11 +82,21 @@ LayerSlotSpec::TensorLoc inspect_gemma_weight(const Safetensors& st, const std::
   } else if (tv.shape.size() == 1) {
     loc.rows = static_cast<int>(tv.shape[0]);
     loc.cols = 1;
+  } else {
+    throw std::runtime_error("ltx23 gemma3: expected 1D or 2D tensor '" + weight_key + "'");
+  }
+  if (loc.rows != exp_rows || loc.cols != exp_cols) {
+    throw std::runtime_error("ltx23 gemma3: tensor '" + weight_key + "' shape mismatch (got " +
+                             std::to_string(loc.rows) + "x" + std::to_string(loc.cols) + ", expected " +
+                             std::to_string(exp_rows) + "x" + std::to_string(exp_cols) + ")");
   }
   if (tv.dtype == Dtype::f8_e4m3) {
     loc.format = ops::WeightFormat::f8_e4m3;
     loc.bytes = tv.bytes;
     loc.weight_scale = read_scalar_f32(st, scale_key, 1.0f);
+    if (!std::isfinite(loc.weight_scale) || loc.weight_scale <= 0.0f) {
+      throw std::runtime_error("ltx23 gemma3: invalid scale for '" + weight_key + "'");
+    }
   } else {
     loc.format = ops::WeightFormat::bf16;
     loc.bytes = tv_numel(tv) * sizeof(__nv_bfloat16);
@@ -132,35 +142,53 @@ struct ConnectorHost {
   std::vector<ConnectorLayerHost> blocks;
 };
 
+std::vector<__nv_bfloat16> read_tensor_bf16_checked(const Safetensors& st, const std::string& key, int exp_r,
+                                                    int exp_c) {
+  const auto& tv = st.at(key);
+  int r = 0, c = 1;
+  if (tv.shape.size() == 2) {
+    r = static_cast<int>(tv.shape[0]);
+    c = static_cast<int>(tv.shape[1]);
+  } else if (tv.shape.size() == 1) {
+    r = static_cast<int>(tv.shape[0]);
+  } else {
+    throw std::runtime_error("ltx23 gemma3: unexpected rank for '" + key + "'");
+  }
+  if (r != exp_r || c != exp_c) {
+    throw std::runtime_error("ltx23 gemma3: shape mismatch for '" + key + "'");
+  }
+  return read_tensor_bf16(st, key);
+}
+
 ConnectorHost load_connector_host(const Safetensors& st, const std::string& base_prefix, int num_layers,
-                                  bool gated) {
+                                  int dim, int heads, int num_registers, bool gated) {
   ConnectorHost out;
   const std::string pfx = st.has(base_prefix + ".learnable_registers")
                               ? base_prefix
                               : ("model.diffusion_model." + base_prefix);
-  out.registers = read_tensor_bf16(st, pfx + ".learnable_registers");
+  out.registers = read_tensor_bf16_checked(st, pfx + ".learnable_registers", num_registers, dim);
   out.blocks.resize(static_cast<std::size_t>(num_layers));
   for (int i = 0; i < num_layers; ++i) {
     const std::string b = pfx + ".transformer_1d_blocks." + std::to_string(i);
     auto& bl = out.blocks[static_cast<std::size_t>(i)];
-    bl.q_w = read_tensor_bf16(st, b + ".attn1.to_q.weight");
-    bl.q_b = read_tensor_bf16(st, b + ".attn1.to_q.bias");
-    bl.k_w = read_tensor_bf16(st, b + ".attn1.to_k.weight");
-    bl.k_b = read_tensor_bf16(st, b + ".attn1.to_k.bias");
-    bl.v_w = read_tensor_bf16(st, b + ".attn1.to_v.weight");
-    bl.v_b = read_tensor_bf16(st, b + ".attn1.to_v.bias");
-    bl.o_w = read_tensor_bf16(st, b + ".attn1.to_out.0.weight");
-    bl.o_b = read_tensor_bf16(st, b + ".attn1.to_out.0.bias");
-    bl.q_norm = read_tensor_bf16(st, b + ".attn1.q_norm.weight");
-    bl.k_norm = read_tensor_bf16(st, b + ".attn1.k_norm.weight");
+    bl.q_w = read_tensor_bf16_checked(st, b + ".attn1.to_q.weight", dim, dim);
+    bl.q_b = read_tensor_bf16_checked(st, b + ".attn1.to_q.bias", dim, 1);
+    bl.k_w = read_tensor_bf16_checked(st, b + ".attn1.to_k.weight", dim, dim);
+    bl.k_b = read_tensor_bf16_checked(st, b + ".attn1.to_k.bias", dim, 1);
+    bl.v_w = read_tensor_bf16_checked(st, b + ".attn1.to_v.weight", dim, dim);
+    bl.v_b = read_tensor_bf16_checked(st, b + ".attn1.to_v.bias", dim, 1);
+    bl.o_w = read_tensor_bf16_checked(st, b + ".attn1.to_out.0.weight", dim, dim);
+    bl.o_b = read_tensor_bf16_checked(st, b + ".attn1.to_out.0.bias", dim, 1);
+    bl.q_norm = read_tensor_bf16_checked(st, b + ".attn1.q_norm.weight", dim, 1);
+    bl.k_norm = read_tensor_bf16_checked(st, b + ".attn1.k_norm.weight", dim, 1);
     if (gated) {
-      bl.gate_w = read_tensor_bf16(st, b + ".attn1.to_gate_logits.weight");
-      bl.gate_b = read_tensor_bf16(st, b + ".attn1.to_gate_logits.bias");
+      bl.gate_w = read_tensor_bf16_checked(st, b + ".attn1.to_gate_logits.weight", heads, dim);
+      bl.gate_b = read_tensor_bf16_checked(st, b + ".attn1.to_gate_logits.bias", heads, 1);
     }
-    bl.ff0_w = read_tensor_bf16(st, b + ".ff.net.0.proj.weight");
-    bl.ff0_b = read_tensor_bf16(st, b + ".ff.net.0.proj.bias");
-    bl.ff2_w = read_tensor_bf16(st, b + ".ff.net.2.weight");
-    bl.ff2_b = read_tensor_bf16(st, b + ".ff.net.2.bias");
+    bl.ff0_w = read_tensor_bf16_checked(st, b + ".ff.net.0.proj.weight", dim * 4, dim);
+    bl.ff0_b = read_tensor_bf16_checked(st, b + ".ff.net.0.proj.bias", dim * 4, 1);
+    bl.ff2_w = read_tensor_bf16_checked(st, b + ".ff.net.2.weight", dim, dim * 4);
+    bl.ff2_b = read_tensor_bf16_checked(st, b + ".ff.net.2.bias", dim, 1);
   }
   return out;
 }
@@ -326,30 +354,32 @@ struct Gemma3TextEncoder::Impl {
 
   void build_layer_cache(const Gemma3Config& cfg) {
     layers.resize(static_cast<std::size_t>(cfg.num_layers));
+    const int qdim = cfg.num_heads * cfg.head_dim;
+    const int kvdim = cfg.num_kv_heads * cfg.head_dim;
     std::size_t slot_bytes = 0;
     for (int l = 0; l < cfg.num_layers; ++l) {
       const std::string p = "model.layers." + std::to_string(l);
       auto& sp = layers[static_cast<std::size_t>(l)];
       std::size_t off = 0;
-      auto plan = [&](LayerSlotSpec::TensorLoc& dst, const std::string& w_sub, const std::string& s_sub) {
-        dst = inspect_gemma_weight(*gemma_st, p + "." + w_sub, p + "." + s_sub);
+      auto plan = [&](LayerSlotSpec::TensorLoc& dst, const std::string& w_sub, const std::string& s_sub, int r, int c) {
+        dst = inspect_gemma_weight(*gemma_st, p + "." + w_sub, p + "." + s_sub, r, c);
         off = round_up(off, std::size_t(256));
         dst.offset = off;
         off += dst.bytes;
       };
-      plan(sp.in_norm, "input_layernorm.weight", "");
-      plan(sp.post_attn_norm, "post_attention_layernorm.weight", "");
-      plan(sp.pre_ff_norm, "pre_feedforward_layernorm.weight", "");
-      plan(sp.post_ff_norm, "post_feedforward_layernorm.weight", "");
-      plan(sp.q_norm, "self_attn.q_norm.weight", "");
-      plan(sp.k_norm, "self_attn.k_norm.weight", "");
-      plan(sp.q_proj, "self_attn.q_proj.weight", "self_attn.q_proj.weight_scale");
-      plan(sp.k_proj, "self_attn.k_proj.weight", "self_attn.k_proj.weight_scale");
-      plan(sp.v_proj, "self_attn.v_proj.weight", "self_attn.v_proj.weight_scale");
-      plan(sp.o_proj, "self_attn.o_proj.weight", "self_attn.o_proj.weight_scale");
-      plan(sp.gate_proj, "mlp.gate_proj.weight", "mlp.gate_proj.weight_scale");
-      plan(sp.up_proj, "mlp.up_proj.weight", "mlp.up_proj.weight_scale");
-      plan(sp.down_proj, "mlp.down_proj.weight", "mlp.down_proj.weight_scale");
+      plan(sp.in_norm, "input_layernorm.weight", "", cfg.hidden_size, 1);
+      plan(sp.post_attn_norm, "post_attention_layernorm.weight", "", cfg.hidden_size, 1);
+      plan(sp.pre_ff_norm, "pre_feedforward_layernorm.weight", "", cfg.hidden_size, 1);
+      plan(sp.post_ff_norm, "post_feedforward_layernorm.weight", "", cfg.hidden_size, 1);
+      plan(sp.q_norm, "self_attn.q_norm.weight", "", cfg.head_dim, 1);
+      plan(sp.k_norm, "self_attn.k_norm.weight", "", cfg.head_dim, 1);
+      plan(sp.q_proj, "self_attn.q_proj.weight", "self_attn.q_proj.weight_scale", qdim, cfg.hidden_size);
+      plan(sp.k_proj, "self_attn.k_proj.weight", "self_attn.k_proj.weight_scale", kvdim, cfg.hidden_size);
+      plan(sp.v_proj, "self_attn.v_proj.weight", "self_attn.v_proj.weight_scale", kvdim, cfg.hidden_size);
+      plan(sp.o_proj, "self_attn.o_proj.weight", "self_attn.o_proj.weight_scale", cfg.hidden_size, qdim);
+      plan(sp.gate_proj, "mlp.gate_proj.weight", "mlp.gate_proj.weight_scale", cfg.intermediate_size, cfg.hidden_size);
+      plan(sp.up_proj, "mlp.up_proj.weight", "mlp.up_proj.weight_scale", cfg.intermediate_size, cfg.hidden_size);
+      plan(sp.down_proj, "mlp.down_proj.weight", "mlp.down_proj.weight_scale", cfg.hidden_size, cfg.intermediate_size);
       slot_bytes = std::max(slot_bytes, round_up(off, std::size_t(256)));
     }
 
@@ -405,12 +435,13 @@ struct Gemma3TextEncoder::Impl {
     const auto& emb_tv = gemma_st->at(emb_key);
     const float emb_scale = std::sqrt(static_cast<float>(hdim));
     std::vector<__nv_bfloat16> host_x(std::size_t(seq) * hdim);
-    if (emb_tv.dtype != Dtype::bf16) {
-      throw std::runtime_error("ltx23 gemma3: expected BF16 embed_tokens.weight");
+    if (emb_tv.dtype != Dtype::bf16 || emb_tv.shape.size() != 2 || emb_tv.shape[0] <= 0 || emb_tv.shape[1] != hdim) {
+      throw std::runtime_error("ltx23 gemma3: expected 2D BF16 embed_tokens.weight [vocab, hidden_size]");
     }
+    const int max_vocab_idx = static_cast<int>(emb_tv.shape[0]) - 1;
     const auto* emb_bf16 = reinterpret_cast<const __nv_bfloat16*>(emb_tv.data);
     for (int t = 0; t < seq; ++t) {
-      const std::int32_t tok_id = std::clamp(ids[static_cast<std::size_t>(t)], 0, cfg.gemma.vocab_size - 1);
+      const std::int32_t tok_id = std::clamp(ids[static_cast<std::size_t>(t)], 0, max_vocab_idx);
       const __nv_bfloat16* row = emb_bf16 + std::size_t(tok_id) * hdim;
       __nv_bfloat16* dst = host_x.data() + std::size_t(t) * hdim;
       for (int d = 0; d < hdim; ++d) {
@@ -563,6 +594,11 @@ struct Gemma3TextEncoder::Impl {
     const int adim = cfg.connector.audio_dim;
     const auto& pv_tv = aux_st->at("text_embedding_projection.video_aggregate_embed.weight");
     const auto& pa_tv = aux_st->at("text_embedding_projection.audio_aggregate_embed.weight");
+    if (pv_tv.dtype != Dtype::bf16 || pv_tv.shape.size() != 2 || pv_tv.shape[0] != vdim ||
+        pv_tv.shape[1] != flat_dim || pa_tv.dtype != Dtype::bf16 || pa_tv.shape.size() != 2 ||
+        pa_tv.shape[0] != adim || pa_tv.shape[1] != flat_dim) {
+      throw std::runtime_error("ltx23 gemma3: DualLinearProjection weight shape/dtype mismatch");
+    }
 
     const std::size_t packed_bytes = std::size_t(valid_len) * flat_dim * 2u;
     const std::size_t pv_out_bytes = std::size_t(valid_len) * vdim * 2u;
@@ -632,13 +668,33 @@ void Gemma3TextEncoder::load(const std::filesystem::path& gemma_safetensors,
     throw std::runtime_error("ltx23 gemma3: tokenizer.model missing and spiece_model not embedded");
   }
 
-  imp->final_norm = read_tensor_bf16(*imp->gemma_st, find_key(*imp->gemma_st, "model.norm.weight", "norm.weight"));
-  imp->proj_v_bias = read_tensor_bf16(*imp->aux_st, "text_embedding_projection.video_aggregate_embed.bias");
-  imp->proj_a_bias = read_tensor_bf16(*imp->aux_st, "text_embedding_projection.audio_aggregate_embed.bias");
+  const std::string emb_k = find_key(*imp->gemma_st, "model.embed_tokens.weight", "embed_tokens.weight");
+  const auto& emb_init = imp->gemma_st->at(emb_k);
+  if (emb_init.dtype != Dtype::bf16 || emb_init.shape.size() != 2 || emb_init.shape[0] <= 0 ||
+      emb_init.shape[1] != cfg_.gemma.hidden_size) {
+    throw std::runtime_error("ltx23 gemma3: invalid embed_tokens.weight shape/dtype");
+  }
+  imp->final_norm =
+      read_tensor_bf16_checked(*imp->gemma_st, find_key(*imp->gemma_st, "model.norm.weight", "norm.weight"),
+                               cfg_.gemma.hidden_size, 1);
+  imp->proj_v_bias = read_tensor_bf16_checked(*imp->aux_st, "text_embedding_projection.video_aggregate_embed.bias",
+                                              cfg_.connector.video_dim, 1);
+  imp->proj_a_bias = read_tensor_bf16_checked(*imp->aux_st, "text_embedding_projection.audio_aggregate_embed.bias",
+                                              cfg_.connector.audio_dim, 1);
+  const int flat_dim = (cfg_.gemma.num_layers + 1) * cfg_.gemma.hidden_size;
+  const auto& pv_chk = imp->aux_st->at("text_embedding_projection.video_aggregate_embed.weight");
+  const auto& pa_chk = imp->aux_st->at("text_embedding_projection.audio_aggregate_embed.weight");
+  if (pv_chk.dtype != Dtype::bf16 || pv_chk.shape.size() != 2 || pv_chk.shape[0] != cfg_.connector.video_dim ||
+      pv_chk.shape[1] != flat_dim || pa_chk.dtype != Dtype::bf16 || pa_chk.shape.size() != 2 ||
+      pa_chk.shape[0] != cfg_.connector.audio_dim || pa_chk.shape[1] != flat_dim) {
+    throw std::runtime_error("ltx23 gemma3: projection weight shape/dtype mismatch at load");
+  }
   imp->video_conn = load_connector_host(*imp->aux_st, "video_embeddings_connector", cfg_.connector.num_layers,
-                                        cfg_.connector.gated_attention);
+                                        cfg_.connector.video_dim, cfg_.connector.video_heads,
+                                        cfg_.connector.num_registers, cfg_.connector.gated_attention);
   imp->audio_conn = load_connector_host(*imp->aux_st, "audio_embeddings_connector", cfg_.connector.num_layers,
-                                        cfg_.connector.gated_attention);
+                                        cfg_.connector.audio_dim, cfg_.connector.audio_heads,
+                                        cfg_.connector.num_registers, cfg_.connector.gated_attention);
   imp->build_layer_cache(cfg_.gemma);
   imp->gemma_st->advise_dontneed();
   imp->aux_st->advise_dontneed();

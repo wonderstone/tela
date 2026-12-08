@@ -1,7 +1,9 @@
 #include "check.h"
+#include "core/safetensors.h"
 #include "models/ltx23/ltx23_config.h"
 #include "models/ltx23/ltx23_lora.h"
 #include "models/ltx23/ltx23_ops.cuh"
+#include "models/ltx23/ltx23_pipeline.h"
 #include "models/ltx23/ltx23_tokenizer.h"
 
 #include <cmath>
@@ -178,5 +180,79 @@ int main() {
     check::require(lstack.matched_tensor_count() == 2, "expected 2 normalized LoRA tensors");
     check::require(lstack.reference_downscale_factor() == 2, "expected IC-LoRA downscale=2");
     fs::remove(lora_path, ec);
+
+    // 5. Exhaustive FP8 E4M3FN host decoder check (especially subnormals).
+    check::require(std::fabs(h3::f8_e4m3_to_f32(0x00u)) == 0.0f, "FP8 +0 mismatch");
+    check::require(std::fabs(h3::f8_e4m3_to_f32(0x01u) - std::ldexp(1.0f, -9)) < 1e-12f,
+                   "FP8 smallest positive subnormal must be 2^-9");
+    check::require(std::fabs(h3::f8_e4m3_to_f32(0x81u) + std::ldexp(1.0f, -9)) < 1e-12f,
+                   "FP8 smallest negative subnormal must be -2^-9");
+    check::require(std::fabs(h3::f8_e4m3_to_f32(0x07u) - 7.0f * std::ldexp(1.0f, -9)) < 1e-12f,
+                   "FP8 0x07 subnormal mismatch");
+    check::require(std::fabs(h3::f8_e4m3_to_f32(0x08u) - std::ldexp(1.0f, -6)) < 1e-12f,
+                   "FP8 smallest normal 2^-6 mismatch");
+    check::require(std::fabs(h3::f8_e4m3_to_f32(0x7Eu) - 448.0f) < 1e-6f, "FP8 max finite 448 mismatch");
+    check::require(std::isnan(h3::f8_e4m3_to_f32(0x7Fu)) && std::isnan(h3::f8_e4m3_to_f32(0xFFu)),
+                   "FP8 NaN bits mismatch");
+
+    // 6. Guide coordinates, signed frame normalization, half-rate Stage 1 mapping, and PCM conformance.
+    check::require(normalize_frame_index(0, 49) == 0 && normalize_frame_index(-1, 49) == 48 &&
+                       normalize_frame_index(-9, 49) == 40,
+                   "signed frame normalization mismatch");
+    check::require(pixel_frame_to_causal_latent_index(-1, 49) == 6 &&
+                       pixel_frame_to_causal_latent_index(-9, 49) == 5 &&
+                       pixel_frame_to_causal_latent_index(12, 49) == 2 &&
+                       pixel_frame_to_causal_latent_index(0, 49) == 0,
+                   "signed causal latent frame index mismatch");
+    check::require(map_frame_index_to_stage1(24, 49, 25) == 12 && map_frame_index_to_stage1(-1, 49, 25) == 24 &&
+                       map_frame_index_to_stage1(-17, 49, 25) == 16,
+                   "half-rate Stage-1 mapping mismatch");
+
+    std::vector<double> ct, ch, cw, et, eh, ew;
+    build_video_coords(2, 1, 1, 9, 1, 24.0f, false, ct, ch, cw, et, eh, ew);
+    check::require(ct.size() == 2 && std::fabs(ct[0] * 24.0 - 9.0) < 1e-6 &&
+                       std::fabs(et[0] * 24.0 - 17.0) < 1e-6 && std::fabs(ct[1] * 24.0 - 17.0) < 1e-6 &&
+                       std::fabs(et[1] * 24.0 - 25.0) < 1e-6,
+                   "AddGuide dropped-causal-warmup 8-frame spans mismatch");
+
+    h3::audio_codec::AudioBuffer ab;
+    ab.sample_rate = 48000;
+    ab.channels = 2;
+    ab.frames = 10;
+    ab.planar.assign(20, 0.25f);
+    const auto padded = conform_and_interleave_pcm(ab, 15);
+    check::require(padded.size() == 30 && std::fabs(padded[19] - 0.25f) < 1e-6f && padded[20] == 0.0f &&
+                       padded[29] == 0.0f,
+                   "PCM conformance padding mismatch");
+    const auto trimmed = conform_and_interleave_pcm(ab, 4);
+    check::require(trimmed.size() == 8 && std::fabs(trimmed[7] - 0.25f) < 1e-6f, "PCM conformance trim mismatch");
+
+    // Zero-step manual_sigmas & mismatched frame/container validation must fail closed.
+    Ltx23GenerateRequest bad_req;
+    bad_req.prompt = "test";
+    bad_req.width = 512;
+    bad_req.height = 320;
+    bad_req.frames = 17;
+    bad_req.sampler.manual_sigmas = {1.0f};
+    bool caught_sigma = false;
+    try {
+      Ltx23Pipeline::validate_request(bad_req, "out.mp4");
+    } catch (const std::invalid_argument&) {
+      caught_sigma = true;
+    }
+    check::require(caught_sigma, "single-element manual_sigmas must be rejected");
+
+    Ltx23GenerateRequest bad_cont;
+    bad_cont.prompt = "test";
+    bad_cont.width = 512;
+    bad_cont.height = 320;
+    bad_cont.frames = 1;
+    bool caught_cont = false;
+    try {
+      Ltx23Pipeline::validate_request(bad_cont, "out.mp4");
+    } catch (const std::invalid_argument&) {
+      caught_cont = true;
+    }
+    check::require(caught_cont, "1-frame .mp4 container must be rejected");
   });
 }

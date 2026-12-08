@@ -16,6 +16,15 @@
 
 namespace h3::ltx23 {
 
+int normalize_frame_index(int frame_idx, int total_frames);
+int pixel_frame_to_causal_latent_index(int frame_idx, int total_frames);
+int map_frame_index_to_stage1(int frame_idx, int full_frames, int stage1_frames);
+void build_video_coords(int t_lat, int h_lat, int w_lat, int t_offset_pix, int downscale_factor, float fps,
+                        bool first_is_single_causal_frame, std::vector<double>& cs_t, std::vector<double>& cs_h,
+                        std::vector<double>& cs_w, std::vector<double>& ce_t, std::vector<double>& ce_h,
+                        std::vector<double>& ce_w);
+std::vector<float> conform_and_interleave_pcm(const audio_codec::AudioBuffer& audio, std::size_t target_audio_frames);
+
 struct PipelineLoadOptions {
   std::filesystem::path dit_path;                // Safetensors (FP8/BF16) or GGUF (Q4_K_M/Q5_K/Q6_K/Q8_0)
   std::filesystem::path aux_safetensors_path;    // Safetensors holding VAE, AudioVAE, Vocoder, Connectors (often same as dit_path)
@@ -49,6 +58,7 @@ struct Ltx23GenerateRequest {
 
   std::vector<LoraSpec> loras;              // Runtime hot-swapped LoRAs / IC-LoRAs
   std::vector<LoraSpec> stage2_loras;       // Optional Stage-2 LoRAs (e.g. Distilled 1.1 LoRA if Stage 1 used full Dev)
+  bool has_stage2_loras = false;          // Distinguishes explicit empty [] stage2_loras from absent (inherit Stage 1)
   bool two_stage_upsample = false;          // If true: Stage 1 @ half-res/frames -> Upsampler -> Stage 2 refine
   bool upsample_spatial = true;
   bool upsample_temporal = false;
@@ -99,6 +109,8 @@ class Ltx23Pipeline {
   bool is_loaded() const noexcept;
   PipelineRuntimeStats stats() const noexcept;
   const Ltx23ModelConfig& config() const;
+
+  static void validate_request(const Ltx23GenerateRequest& req, const std::filesystem::path& output_path = {});
 
   Ltx23Result generate(const Ltx23GenerateRequest& req,
                        std::function<void(int step, int total_steps, std::string_view stage)> progress = {});

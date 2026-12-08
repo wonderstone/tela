@@ -740,7 +740,8 @@ void run_linear(const __nv_bfloat16* x_bf16, int m, const LinearWeight& w, __nv_
                 __nv_bfloat16* w_scratch_bf16, std::span<const LoraDelta> loras, __nv_bfloat16* lora_scratch,
                 void* blas_ws, std::size_t blas_ws_bytes, cudaStream_t stream,
                 float* f32_out_scratch, std::size_t f32_out_elems,
-                float* lora_f32_scratch, std::size_t lora_f32_elems) {
+                float* lora_f32_scratch, std::size_t lora_f32_elems,
+                void* act_i8_scratch, std::size_t act_i8_scratch_bytes) {
   if (m <= 0 || w.rows <= 0 || w.cols <= 0) return;
 
   bool has_active_lora = false;
@@ -757,10 +758,13 @@ void run_linear(const __nv_bfloat16* x_bf16, int m, const LinearWeight& w, __nv_
 
   bool loras_merged = false;
   if (w.format == WeightFormat::i8_convrot) {
-    if (w_scratch_bf16 == nullptr) {
-      throw std::invalid_argument("ltx23 run_linear: missing scratch for i8_convrot activations");
+    const std::size_t need = linear::int8::coded_bytes(linear::Input::plain, m, w.cols);
+    void* i8_buf = (act_i8_scratch != nullptr) ? act_i8_scratch : static_cast<void*>(w_scratch_bf16);
+    if (i8_buf == nullptr || (act_i8_scratch != nullptr && need > act_i8_scratch_bytes)) {
+      throw std::runtime_error("ltx23 run_linear: i8_convrot activation scratch insufficient (need " +
+                               std::to_string(need) + ", avail " + std::to_string(act_i8_scratch_bytes) + ")");
     }
-    const linear::Coded xc = linear::int8::quantize(linear::Input::plain, x_bf16, m, w.cols, w_scratch_bf16, stream);
+    const linear::Coded xc = linear::int8::quantize(linear::Input::plain, x_bf16, m, w.cols, i8_buf, stream);
     linear::int8::multiply(xc, w.i8_w, y_bf16, stream);
   } else {
     const __nv_bfloat16* w_bf16 = nullptr;

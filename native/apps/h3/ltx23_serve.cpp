@@ -43,29 +43,81 @@ fs::path utf8_to_path(const std::string& raw) {
   return fs::path(std::u8string(reinterpret_cast<const char8_t*>(raw.data()), raw.size()));
 }
 
+bool has_unsafe_path_chars(const std::string& s) {
+  if (s.empty() || s.find('\0') != std::string::npos) return true;
+  if (s.size() >= 2 && ((s[0] == '\\' && s[1] == '\\') || (s[0] == '/' && s[1] == '/'))) return true;
+#ifdef _WIN32
+  if (s.size() > 2 && s.find(':', 2) != std::string::npos) return true;
+  if (s.size() >= 2 && std::isalpha(static_cast<unsigned char>(s[0])) && s[1] == ':' &&
+      (s.size() == 2 || (s[2] != '\\' && s[2] != '/'))) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+bool components_contain(const fs::path& root, const fs::path& target) {
+  auto next_norm = [](auto it, auto end) {
+    while (it != end && (it->empty() || *it == ".")) ++it;
+    return it;
+  };
+  auto cmp_part = [](const fs::path& a, const fs::path& b) {
+#ifdef _WIN32
+    return to_lower_ascii(a.string()) == to_lower_ascii(b.string());
+#else
+    return a.string() == b.string();
+#endif
+  };
+  auto ri = next_norm(root.begin(), root.end());
+  auto ti = next_norm(target.begin(), target.end());
+  while (ri != root.end()) {
+    if (ti == target.end() || !cmp_part(*ri, *ti)) return false;
+    ++ri;
+    ri = next_norm(ri, root.end());
+    ++ti;
+    ti = next_norm(ti, target.end());
+  }
+  return true;
+}
+
 fs::path validate_path_in_roots(const std::string& raw, const std::vector<std::string>& roots, const char* label,
-                                bool must_exist, const std::vector<std::string>& allowed_exts = {}) {
-  if (raw.empty() || raw.find('\0') != std::string::npos) {
-    throw std::invalid_argument(std::string("ltx23: empty or NUL in ") + label + " path");
+                                bool must_exist, const std::vector<std::string>& allowed_exts = {},
+                                bool allow_dir = false) {
+  if (roots.empty()) {
+    throw std::invalid_argument(std::string("ltx23: security policy requires explicit roots for ") + label);
   }
-  if (raw.size() >= 2 && ((raw[0] == '\\' && raw[1] == '\\') || (raw[0] == '/' && raw[1] == '/'))) {
-    throw std::invalid_argument(std::string("ltx23: UNC path rejected for ") + label);
+  if (has_unsafe_path_chars(raw)) {
+    throw std::invalid_argument(std::string("ltx23: unsafe path syntax rejected for ") + label);
   }
-  if (raw.size() > 2 && raw.find(':', 2) != std::string::npos) {
-    throw std::invalid_argument(std::string("ltx23: ADS/colon path rejected for ") + label);
-  }
-  const fs::path p = utf8_to_path(raw);
-  for (const auto& part : p) {
-    if (part == "..") {
-      throw std::invalid_argument(std::string("ltx23: parent traversal '..' rejected for ") + label);
+  std::size_t seg_start = 0;
+  for (std::size_t i = 0; i <= raw.size(); ++i) {
+    if (i == raw.size() || raw[i] == '/' || raw[i] == '\\') {
+      if (raw.compare(seg_start, i - seg_start, "..") == 0) {
+        throw std::invalid_argument(std::string("ltx23: parent traversal '..' rejected for ") + label);
+      }
+      seg_start = i + 1;
     }
   }
+  const fs::path p = utf8_to_path(raw);
   std::error_code ec;
+  if (fs::is_symlink(p, ec)) {
+    throw std::invalid_argument(std::string("ltx23: symlink rejected for ") + label + ": " + raw);
+  }
   if (must_exist && !fs::exists(p, ec)) {
     throw std::invalid_argument(std::string("ltx23: missing ") + label + " path: " + raw);
   }
-  const fs::path canon = fs::weakly_canonical(p, ec);
-  if (ec) throw std::invalid_argument(std::string("ltx23: invalid ") + label + " path: " + raw);
+  const fs::path canon = must_exist ? fs::canonical(p, ec) : fs::weakly_canonical(p, ec);
+  if (ec || has_unsafe_path_chars(canon.string())) {
+    throw std::invalid_argument(std::string("ltx23: invalid ") + label + " path: " + raw);
+  }
+  if (must_exist) {
+    if (!allow_dir && !fs::is_regular_file(canon, ec)) {
+      throw std::invalid_argument(std::string("ltx23: expected regular file for ") + label);
+    }
+    if (allow_dir && !fs::is_regular_file(canon, ec) && !fs::is_directory(canon, ec)) {
+      throw std::invalid_argument(std::string("ltx23: expected file or directory for ") + label);
+    }
+  }
   const fs::path norm = canon.lexically_normal();
 
   if (!allowed_exts.empty()) {
@@ -80,24 +132,18 @@ fs::path validate_path_in_roots(const std::string& raw, const std::vector<std::s
     if (!ok_ext) throw std::invalid_argument(std::string("ltx23: unsupported extension for ") + label);
   }
 
-  if (!roots.empty()) {
-    const std::string norm_l = to_lower_ascii(norm.string());
-    bool ok = false;
-    for (const auto& raw_root : roots) {
-      std::error_code rec;
-      const auto r_canon = fs::weakly_canonical(utf8_to_path(raw_root), rec);
-      if (rec) continue;
-      std::string r_l = to_lower_ascii(r_canon.lexically_normal().string());
-      while (!r_l.empty() && (r_l.back() == '\\' || r_l.back() == '/')) r_l.pop_back();
-      if (norm_l == r_l ||
-          (norm_l.size() > r_l.size() && norm_l.compare(0, r_l.size(), r_l) == 0 &&
-           (norm_l[r_l.size()] == '\\' || norm_l[r_l.size()] == '/'))) {
-        ok = true;
-        break;
-      }
+  bool ok = false;
+  for (const auto& raw_root : roots) {
+    if (has_unsafe_path_chars(raw_root)) continue;
+    std::error_code rec;
+    const auto r_canon = fs::weakly_canonical(utf8_to_path(raw_root), rec);
+    if (rec || r_canon.empty()) continue;
+    if (components_contain(r_canon.lexically_normal(), norm)) {
+      ok = true;
+      break;
     }
-    if (!ok) throw std::invalid_argument(std::string("ltx23: path outside allowed roots for ") + label);
   }
+  if (!ok) throw std::invalid_argument(std::string("ltx23: path outside allowed roots for ") + label);
   return norm;
 }
 
@@ -113,7 +159,7 @@ ltx23::DitPrecision parse_precision(const std::string& p) {
 
 ltx23::PipelineLoadOptions build_load_options(const Ltx23ServeConfig& cfg, const nlohmann::json& j) {
   ltx23::PipelineLoadOptions opt;
-  auto pick = [&](const char* key, const std::string& def, bool req) -> fs::path {
+  auto pick = [&](const char* key, const std::string& def, bool req, bool allow_dir = false) -> fs::path {
     const std::string raw =
         (j.contains(key) && j[key].is_string() && !j[key].get<std::string>().empty()) ? j[key].get<std::string>()
                                                                                       : def;
@@ -121,12 +167,16 @@ ltx23::PipelineLoadOptions build_load_options(const Ltx23ServeConfig& cfg, const
       if (req) throw std::invalid_argument(std::string("ltx23: missing required model path '") + key + "'");
       return {};
     }
-    return validate_path_in_roots(raw, cfg.allowed_roots, key, true);
+    return validate_path_in_roots(raw, cfg.allowed_roots, key, true, {}, allow_dir);
   };
   opt.dit_path = pick("dit", cfg.dit, false);
   opt.aux_safetensors_path = pick("aux_safetensors", cfg.aux_safetensors, false);
   opt.gemma_path = pick("gemma", cfg.gemma, false);
-  opt.tokenizer_path = pick("tokenizer", cfg.tokenizer, false);
+  opt.tokenizer_path = pick("tokenizer", cfg.tokenizer, false, true);
+  if (!opt.tokenizer_path.empty() && fs::is_directory(opt.tokenizer_path)) {
+    opt.tokenizer_path =
+        validate_path_in_roots((opt.tokenizer_path / "tokenizer.model").string(), cfg.allowed_roots, "tokenizer.model", true);
+  }
   opt.spatial_upscaler_path = pick("spatial_upscaler", cfg.spatial_upscaler, false);
   opt.temporal_upscaler_path = pick("temporal_upscaler", cfg.temporal_upscaler, false);
   opt.precision = parse_precision(j.value("precision", cfg.precision));
@@ -167,6 +217,12 @@ struct Ltx23Server {
 void Ltx23ServerDeleter::operator()(Ltx23Server* p) const { delete p; }
 
 std::unique_ptr<Ltx23Server, Ltx23ServerDeleter> create_ltx23_server(const Ltx23ServeConfig& cfg, int device) {
+  if (cfg.allowed_roots.empty()) {
+    throw std::invalid_argument("ltx23 serve: --ltx23-allow-root is required");
+  }
+  if (cfg.writable_output_roots.empty()) {
+    throw std::invalid_argument("ltx23 serve: --ltx23-write-root is required");
+  }
   CUDA_CHECK(cudaSetDevice(device));
   auto srv = std::unique_ptr<Ltx23Server, Ltx23ServerDeleter>(new Ltx23Server());
   srv->cfg = cfg;
@@ -180,6 +236,7 @@ std::unique_ptr<Ltx23Server, Ltx23ServerDeleter> create_ltx23_server(const Ltx23
 }
 
 nlohmann::json ltx23_health(Ltx23Server& srv, int device, const std::string& gpu_name) {
+  CUDA_CHECK(cudaSetDevice(device));
   std::lock_guard<std::mutex> lock(srv.mu);
   const auto [free_mb, total_mb] = query_vram_mb(device);
   const auto st = srv.pipe.stats();
@@ -204,6 +261,7 @@ nlohmann::json ltx23_health(Ltx23Server& srv, int device, const std::string& gpu
 }
 
 nlohmann::json ltx23_unload(Ltx23Server& srv, int device) {
+  CUDA_CHECK(cudaSetDevice(device));
   std::lock_guard<std::mutex> lock(srv.mu);
   srv.pipe.unload();
   srv.loaded_opt = {};
@@ -212,6 +270,7 @@ nlohmann::json ltx23_unload(Ltx23Server& srv, int device) {
 }
 
 nlohmann::json ltx23_load(Ltx23Server& srv, const std::string& body_json, int device) {
+  CUDA_CHECK(cudaSetDevice(device));
   const auto j = nlohmann::json::parse(body_json);
   const auto opt = build_load_options(srv.cfg, j);
   if (opt.dit_path.empty() || opt.gemma_path.empty()) {
@@ -238,16 +297,20 @@ nlohmann::json ltx23_load(Ltx23Server& srv, const std::string& body_json, int de
 }
 
 nlohmann::json ltx23_generate(Ltx23Server& srv, const std::string& body_json, int device) {
+  CUDA_CHECK(cudaSetDevice(device));
   const auto wall_t0 = Clock::now();
   const auto j = nlohmann::json::parse(body_json);
-  const auto& write_roots =
-      srv.cfg.writable_output_roots.empty() ? srv.cfg.allowed_roots : srv.cfg.writable_output_roots;
+  const auto& write_roots = srv.cfg.writable_output_roots;
 
   if (!j.contains("out") || !j["out"].is_string() || j["out"].get<std::string>().empty()) {
     throw std::invalid_argument("ltx23: 'out' path is required");
   }
   const fs::path out_path =
       validate_path_in_roots(j["out"].get<std::string>(), write_roots, "out", false, {".mp4", ".png", ".jpg", ".webp"});
+  // Also authorize the atomic sidecar temp files derived from out_path before touching the filesystem.
+  (void)validate_path_in_roots(fs::path(out_path).concat(".tmp_a.f32").string(), write_roots, "out_tmp_audio", false);
+  (void)validate_path_in_roots((out_path.parent_path() / (".tmp_" + out_path.filename().string())).string(),
+                               write_roots, "out_tmp_media", false);
 
   fs::path out_wav_path;
   if (j.contains("out_wav") && j["out_wav"].is_string() && !j["out_wav"].get<std::string>().empty()) {
@@ -359,7 +422,15 @@ nlohmann::json ltx23_generate(Ltx23Server& srv, const std::string& body_json, in
     }
   };
   parse_lora_list("loras", req.loras);
-  parse_lora_list("stage2_loras", req.stage2_loras);
+  if (j.contains("stage2_loras")) {
+    if (!j["stage2_loras"].is_array()) {
+      throw std::invalid_argument("ltx23: 'stage2_loras' must be an array");
+    }
+    req.has_stage2_loras = true;
+    parse_lora_list("stage2_loras", req.stage2_loras);
+  }
+
+  ltx23::Ltx23Pipeline::validate_request(req, out_path);
 
   const auto load_opt = build_load_options(srv.cfg, j);
   if (load_opt.dit_path.empty() || load_opt.gemma_path.empty()) {
@@ -383,8 +454,15 @@ nlohmann::json ltx23_generate(Ltx23Server& srv, const std::string& body_json, in
     srv.renders.fetch_add(1, std::memory_order_relaxed);
   }
 
-  if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
-  if (!out_wav_path.empty() && out_wav_path.has_parent_path()) fs::create_directories(out_wav_path.parent_path());
+  if (out_path.has_parent_path()) {
+    fs::create_directories(out_path.parent_path());
+    // Re-verify parent & target path did not become symlinks before writing.
+    (void)validate_path_in_roots(out_path.string(), write_roots, "out", false, {".mp4", ".png", ".jpg", ".webp"});
+  }
+  if (!out_wav_path.empty() && out_wav_path.has_parent_path()) {
+    fs::create_directories(out_wav_path.parent_path());
+    (void)validate_path_in_roots(out_wav_path.string(), write_roots, "out_wav", false, {".wav", ".mp3", ".flac"});
+  }
   ltx23::Ltx23Pipeline::write_result_media(res, out_path, out_wav_path);
 
   const auto [free_mb, total_mb] = query_vram_mb(device);

@@ -84,6 +84,8 @@ class AudioVaeVocoder {
   std::unique_ptr<Impl> impl_;
 };
 
+enum class UpsamplerKind { any, spatial, temporal };
+
 // Spatial (x2) and Temporal (x2) 3D LatentUpsamplers operating in unnormalized latent space.
 class LatentUpsampler {
  public:
@@ -92,7 +94,7 @@ class LatentUpsampler {
   LatentUpsampler(const LatentUpsampler&) = delete;
   LatentUpsampler& operator=(const LatentUpsampler&) = delete;
 
-  void load(const std::filesystem::path& safetensors_path);
+  void load(const std::filesystem::path& safetensors_path, UpsamplerKind expected_kind = UpsamplerKind::any);
   bool is_loaded() const noexcept;
   void release() noexcept;
   const LatentUpsamplerConfig& config() const noexcept { return cfg_; }

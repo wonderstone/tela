@@ -117,7 +117,7 @@ float f8_e4m3_to_f32(std::uint8_t bits) noexcept {
       out_bits = sign;
     } else {
       // Subnormal FP8 E4M3FN: (-1)^s * mant * 2^-9
-      std::uint32_t e = 127u - 6u - 3u;
+      std::uint32_t e = 121u;
       std::uint32_t m = mant;
       while ((m & 0x08u) == 0u) {
         m <<= 1;

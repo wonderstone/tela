@@ -66,6 +66,7 @@ struct TransformerBlockSpec {
   std::size_t total_bytes = 0;
   bool resident = false;
   std::size_t resident_offset = 0;
+  int stream_index = -1;
 };
 
 struct AdalnSpec {
@@ -108,7 +109,7 @@ class WeightReader {
   }
 
   TensorSpec inspect(const std::string& raw_key, bool force_f32, DitPrecision requested_prec,
-                     bool quantizable_2d) const {
+                     bool quantizable_2d, int exp_rows = -1, int exp_cols = -1) const {
     TensorSpec s;
     if (st_) {
       const auto& tv = st_->at(raw_key);
@@ -118,6 +119,25 @@ class WeightReader {
       } else if (tv.shape.size() == 1) {
         s.rows = static_cast<int>(tv.shape[0]);
         s.cols = 1;
+      } else {
+        throw std::runtime_error("ltx23 dit: expected 1D or 2D tensor '" + raw_key + "'");
+      }
+      if ((exp_rows > 0 && s.rows != exp_rows) || (exp_cols > 0 && s.cols != exp_cols) || s.rows <= 0 || s.cols <= 0) {
+        throw std::runtime_error("ltx23 dit: tensor '" + raw_key + "' shape mismatch (got " + std::to_string(s.rows) +
+                                 "x" + std::to_string(s.cols) + ")");
+      }
+      if (tv.dtype == Dtype::f8_e4m3) {
+        std::string scale_k = raw_key;
+        if (scale_k.size() > 7 && scale_k.ends_with(".weight")) {
+          scale_k.replace(scale_k.size() - 7, 7, ".weight_scale");
+          if (st_->has(scale_k)) {
+            const auto sv = read_as<float>(*st_, scale_k);
+            if (sv.empty() || !std::isfinite(sv[0]) || sv[0] <= 0.0f) {
+              throw std::runtime_error("ltx23 dit: invalid weight_scale for '" + raw_key + "'");
+            }
+            s.weight_scale = sv[0];
+          }
+        }
       }
       if (force_f32) {
         s.bytes = tv_numel(tv) * sizeof(float);
@@ -131,14 +151,6 @@ class WeightReader {
       if (tv.dtype == Dtype::f8_e4m3 && requested_prec != DitPrecision::bf16) {
         s.format = ops::WeightFormat::f8_e4m3;
         s.bytes = tv.bytes;
-        std::string scale_k = raw_key;
-        if (scale_k.size() > 7 && scale_k.ends_with(".weight")) {
-          scale_k.replace(scale_k.size() - 7, 7, ".weight_scale");
-          if (st_->has(scale_k)) {
-            const auto sv = read_as<float>(*st_, scale_k);
-            if (!sv.empty()) s.weight_scale = sv[0];
-          }
-        }
         return s;
       }
       s.format = ops::WeightFormat::bf16;
@@ -146,6 +158,9 @@ class WeightReader {
       return s;
     }
 
+    if (requested_prec == DitPrecision::fp8) {
+      throw std::invalid_argument("ltx23 dit: precision=fp8 is unsupported for GGUF checkpoints");
+    }
     const auto& ti = gf_->tensor(raw_key);
     if (ti.shape.size() == 2) {
       s.rows = static_cast<int>(ti.shape[0]);
@@ -153,6 +168,12 @@ class WeightReader {
     } else if (ti.shape.size() == 1) {
       s.rows = static_cast<int>(ti.shape[0]);
       s.cols = 1;
+    } else {
+      throw std::runtime_error("ltx23 dit: expected 1D or 2D GGUF tensor '" + raw_key + "'");
+    }
+    if ((exp_rows > 0 && s.rows != exp_rows) || (exp_cols > 0 && s.cols != exp_cols) || s.rows <= 0 || s.cols <= 0) {
+      throw std::runtime_error("ltx23 dit: GGUF tensor '" + raw_key + "' shape mismatch (got " +
+                               std::to_string(s.rows) + "x" + std::to_string(s.cols) + ")");
     }
     if (force_f32) {
       s.bytes = std::size_t(ti.numel()) * sizeof(float);
@@ -236,6 +257,9 @@ class WeightReader {
       }
       std::vector<float> tmp(tv_numel(tv));
       read_into(*st_, raw_key, tmp.data(), tmp.size());
+      if (s.weight_scale != 1.0f) {
+        for (float& v : tmp) v *= s.weight_scale;
+      }
       auto* d16 = reinterpret_cast<__nv_bfloat16*>(dst);
       for (std::size_t i = 0; i < tmp.size(); ++i) d16[i] = __float2bfloat16_rn(tmp[i]);
       return;
@@ -279,42 +303,46 @@ class WeightReader {
 };
 
 template <class Fn>
-void for_each_block_tensor(TransformerBlockSpec& blk, Fn&& fn) {
+void for_each_block_tensor(TransformerBlockSpec& blk, const DitConfig& dc, Fn&& fn) {
   const std::string b = "transformer_blocks." + std::to_string(blk.index) + ".";
-  auto visit_lin = [&](LinearSpec& l, std::string_view sub, bool quant) {
+  const int vdim = dc.video_dim;
+  const int adim = dc.audio_dim;
+  const int ca_dim = dc.audio_cross_attention_dim;
+  auto visit_lin = [&](LinearSpec& l, std::string_view sub, bool quant, int r, int c) {
     l.canonical_name = b + std::string(sub);
-    fn(l.weight, l.canonical_name + ".weight", false, quant);
-    fn(l.bias, l.canonical_name + ".bias", false, false, &l.has_bias);
+    fn(l.weight, l.canonical_name + ".weight", false, quant, nullptr, r, c);
+    fn(l.bias, l.canonical_name + ".bias", false, false, &l.has_bias, r, 1);
   };
-  auto visit_attn = [&](AttnBlockSpec& a, std::string_view sub) {
+  auto visit_attn = [&](AttnBlockSpec& a, std::string_view sub, int q_r, int q_c, int kv_r, int kv_c, int o_r, int o_c,
+                        int n_heads) {
     const std::string ap = std::string(sub) + ".";
-    visit_lin(a.q, ap + "to_q", true);
-    visit_lin(a.k, ap + "to_k", true);
-    visit_lin(a.v, ap + "to_v", true);
-    visit_lin(a.out, ap + "to_out.0", true);
-    fn(a.q_norm, b + ap + "q_norm.weight", false, false);
-    fn(a.k_norm, b + ap + "k_norm.weight", false, false);
-    if (a.has_gate) visit_lin(a.gate, ap + "to_gate_logits", false);
+    visit_lin(a.q, ap + "to_q", true, q_r, q_c);
+    visit_lin(a.k, ap + "to_k", true, kv_r, kv_c);
+    visit_lin(a.v, ap + "to_v", true, kv_r, kv_c);
+    visit_lin(a.out, ap + "to_out.0", true, o_r, o_c);
+    fn(a.q_norm, b + ap + "q_norm.weight", false, false, nullptr, q_r, 1);
+    fn(a.k_norm, b + ap + "k_norm.weight", false, false, nullptr, kv_r, 1);
+    if (a.has_gate) visit_lin(a.gate, ap + "to_gate_logits", false, n_heads, q_c);
   };
 
-  fn(blk.scale_shift_table, b + "scale_shift_table", true, false);
-  fn(blk.prompt_scale_shift_table, b + "prompt_scale_shift_table", true, false);
-  fn(blk.audio_scale_shift_table, b + "audio_scale_shift_table", true, false);
-  fn(blk.audio_prompt_table, b + "audio_prompt_scale_shift_table", true, false);
-  fn(blk.ca_video_table, b + "scale_shift_table_a2v_ca_video", true, false);
-  fn(blk.ca_audio_table, b + "scale_shift_table_a2v_ca_audio", true, false);
+  fn(blk.scale_shift_table, b + "scale_shift_table", true, false, nullptr, 9, vdim);
+  fn(blk.prompt_scale_shift_table, b + "prompt_scale_shift_table", true, false, nullptr, 2, vdim);
+  fn(blk.audio_scale_shift_table, b + "audio_scale_shift_table", true, false, nullptr, 9, adim);
+  fn(blk.audio_prompt_table, b + "audio_prompt_scale_shift_table", true, false, nullptr, 2, adim);
+  fn(blk.ca_video_table, b + "scale_shift_table_a2v_ca_video", true, false, nullptr, 5, vdim);
+  fn(blk.ca_audio_table, b + "scale_shift_table_a2v_ca_audio", true, false, nullptr, 5, adim);
 
-  visit_attn(blk.attn1, "attn1");
-  visit_attn(blk.attn2, "attn2");
-  visit_attn(blk.audio_attn1, "audio_attn1");
-  visit_attn(blk.audio_attn2, "audio_attn2");
-  visit_attn(blk.a2v_attn, "audio_to_video_attn");
-  visit_attn(blk.v2a_attn, "video_to_audio_attn");
+  visit_attn(blk.attn1, "attn1", vdim, vdim, vdim, vdim, vdim, vdim, dc.video_heads);
+  visit_attn(blk.attn2, "attn2", vdim, vdim, vdim, vdim, vdim, vdim, dc.video_heads);
+  visit_attn(blk.audio_attn1, "audio_attn1", adim, adim, adim, adim, adim, adim, dc.audio_heads);
+  visit_attn(blk.audio_attn2, "audio_attn2", adim, adim, adim, adim, adim, adim, dc.audio_heads);
+  visit_attn(blk.a2v_attn, "audio_to_video_attn", ca_dim, vdim, ca_dim, adim, vdim, ca_dim, dc.audio_heads);
+  visit_attn(blk.v2a_attn, "video_to_audio_attn", ca_dim, adim, ca_dim, vdim, adim, ca_dim, dc.audio_heads);
 
-  visit_lin(blk.ff.fc1, "ff.net.0.proj", true);
-  visit_lin(blk.ff.fc2, "ff.net.2", true);
-  visit_lin(blk.audio_ff.fc1, "audio_ff.net.0.proj", true);
-  visit_lin(blk.audio_ff.fc2, "audio_ff.net.2", true);
+  visit_lin(blk.ff.fc1, "ff.net.0.proj", true, vdim * 4, vdim);
+  visit_lin(blk.ff.fc2, "ff.net.2", true, vdim, vdim * 4);
+  visit_lin(blk.audio_ff.fc1, "audio_ff.net.0.proj", true, adim * 4, adim);
+  visit_lin(blk.audio_ff.fc2, "audio_ff.net.2", true, adim, adim * 4);
 }
 
 ops::LinearWeight make_lw(const std::byte* base, const LinearSpec& spec) {
@@ -367,10 +395,11 @@ struct AvDitModel::Impl {
     Arena q_tmp;
     cudaStream_t stream = nullptr;
 
-    auto inspect_opt_lin = [&](LinearSpec& ls, const std::string& canon, std::size_t& off, bool quant) {
+    auto inspect_opt_lin = [&](LinearSpec& ls, const std::string& canon, std::size_t& off, bool quant, int exp_r,
+                               int exp_c) {
       ls.canonical_name = canon;
       const std::string wk = wr.resolve(canon + ".weight");
-      ls.weight = wr.inspect(wk, false, requested_prec, quant);
+      ls.weight = wr.inspect(wk, false, requested_prec, quant, exp_r, exp_c);
       off = round_up(off, std::size_t(256));
       ls.weight.offset = off;
       off += ls.weight.bytes;
@@ -381,45 +410,47 @@ struct AvDitModel::Impl {
       }
       if (wr.has_canon(canon + ".bias")) {
         const std::string bk = wr.resolve(canon + ".bias");
-        ls.bias = wr.inspect(bk, false, DitPrecision::bf16, false);
+        ls.bias = wr.inspect(bk, false, DitPrecision::bf16, false, exp_r, 1);
         off = round_up(off, std::size_t(256));
         ls.bias.offset = off;
         off += ls.bias.bytes;
         ls.has_bias = true;
       }
     };
-    auto inspect_adaln = [&](AdalnSpec& ad, const std::string& pfx, std::size_t& off) {
-      inspect_opt_lin(ad.lin1, pfx + ".emb.timestep_embedder.linear_1", off, false);
-      inspect_opt_lin(ad.lin2, pfx + ".emb.timestep_embedder.linear_2", off, false);
-      inspect_opt_lin(ad.proj, pfx + ".linear", off, false);
+    auto inspect_adaln = [&](AdalnSpec& ad, const std::string& pfx, int dim, int mult, std::size_t& off) {
+      inspect_opt_lin(ad.lin1, pfx + ".emb.timestep_embedder.linear_1", off, false, dim, 256);
+      inspect_opt_lin(ad.lin2, pfx + ".emb.timestep_embedder.linear_2", off, false, dim, dim);
+      inspect_opt_lin(ad.proj, pfx + ".linear", off, false, dim * mult, dim);
     };
 
+    const int vdim_c = cfg.dit.video_dim;
+    const int adim_c = cfg.dit.audio_dim;
     std::size_t outer_bytes = 0;
-    inspect_opt_lin(patchify_proj, "patchify_proj", outer_bytes, false);
-    inspect_opt_lin(proj_out, "proj_out", outer_bytes, false);
-    inspect_opt_lin(audio_patchify_proj, "audio_patchify_proj", outer_bytes, false);
-    inspect_opt_lin(audio_proj_out, "audio_proj_out", outer_bytes, false);
+    inspect_opt_lin(patchify_proj, "patchify_proj", outer_bytes, false, vdim_c, cfg.dit.in_channels);
+    inspect_opt_lin(proj_out, "proj_out", outer_bytes, false, cfg.dit.in_channels, vdim_c);
+    inspect_opt_lin(audio_patchify_proj, "audio_patchify_proj", outer_bytes, false, adim_c, cfg.dit.audio_in_channels);
+    inspect_opt_lin(audio_proj_out, "audio_proj_out", outer_bytes, false, cfg.dit.audio_in_channels, adim_c);
     {
       const std::string sk = wr.resolve("scale_shift_table");
-      scale_shift_table = wr.inspect(sk, true, DitPrecision::bf16, false);
+      scale_shift_table = wr.inspect(sk, true, DitPrecision::bf16, false, 2, vdim_c);
       outer_bytes = round_up(outer_bytes, std::size_t(256));
       scale_shift_table.offset = outer_bytes;
       outer_bytes += scale_shift_table.bytes;
 
       const std::string ask = wr.resolve("audio_scale_shift_table");
-      audio_scale_shift_table = wr.inspect(ask, true, DitPrecision::bf16, false);
+      audio_scale_shift_table = wr.inspect(ask, true, DitPrecision::bf16, false, 2, adim_c);
       outer_bytes = round_up(outer_bytes, std::size_t(256));
       audio_scale_shift_table.offset = outer_bytes;
       outer_bytes += audio_scale_shift_table.bytes;
     }
-    inspect_adaln(adaln_v, "adaln_single", outer_bytes);
-    inspect_adaln(adaln_a, "audio_adaln_single", outer_bytes);
-    inspect_adaln(adaln_vp, "prompt_adaln_single", outer_bytes);
-    inspect_adaln(adaln_ap, "audio_prompt_adaln_single", outer_bytes);
-    inspect_adaln(adaln_ca_v, "av_ca_video_scale_shift_adaln_single", outer_bytes);
-    inspect_adaln(adaln_ca_a, "av_ca_audio_scale_shift_adaln_single", outer_bytes);
-    inspect_adaln(adaln_a2v_gate, "av_ca_a2v_gate_adaln_single", outer_bytes);
-    inspect_adaln(adaln_v2a_gate, "av_ca_v2a_gate_adaln_single", outer_bytes);
+    inspect_adaln(adaln_v, "adaln_single", vdim_c, 9, outer_bytes);
+    inspect_adaln(adaln_a, "audio_adaln_single", adim_c, 9, outer_bytes);
+    inspect_adaln(adaln_vp, "prompt_adaln_single", vdim_c, 2, outer_bytes);
+    inspect_adaln(adaln_ap, "audio_prompt_adaln_single", adim_c, 2, outer_bytes);
+    inspect_adaln(adaln_ca_v, "av_ca_video_scale_shift_adaln_single", vdim_c, 4, outer_bytes);
+    inspect_adaln(adaln_ca_a, "av_ca_audio_scale_shift_adaln_single", adim_c, 4, outer_bytes);
+    inspect_adaln(adaln_a2v_gate, "av_ca_a2v_gate_adaln_single", vdim_c, 1, outer_bytes);
+    inspect_adaln(adaln_v2a_gate, "av_ca_v2a_gate_adaln_single", adim_c, 1, outer_bytes);
     outer_bytes = round_up(outer_bytes + 4096u, std::size_t(256));
 
     std::vector<std::byte> outer_host(outer_bytes, std::byte{0});
@@ -466,25 +497,26 @@ struct AvDitModel::Impl {
       blk.a2v_attn.has_gate = cfg.dit.gated_attention;
       blk.v2a_attn.has_gate = cfg.dit.gated_attention;
       std::size_t off = 0;
-      for_each_block_tensor(blk, [&](TensorSpec& t, const std::string& canon, bool f32, bool quant,
-                                     bool* present_flag = nullptr) {
-        if (present_flag != nullptr) {
-          if (!wr.has_canon(canon)) {
-            *present_flag = false;
-            return;
-          }
-          *present_flag = true;
-        }
-        t = wr.inspect(wr.resolve(canon), f32, requested_prec, quant);
-        off = round_up(off, std::size_t(256));
-        t.offset = off;
-        off += t.bytes;
-        if (t.format == ops::WeightFormat::i8_convrot) {
-          off = round_up(off, std::size_t(256));
-          t.scale_offset = off;
-          off += static_cast<std::size_t>(t.rows) * sizeof(float);
-        }
-      });
+      for_each_block_tensor(blk, cfg.dit,
+                            [&](TensorSpec& t, const std::string& canon, bool f32, bool quant,
+                                bool* present_flag, int exp_r, int exp_c) {
+                              if (present_flag != nullptr) {
+                                if (!wr.has_canon(canon)) {
+                                  *present_flag = false;
+                                  return;
+                                }
+                                *present_flag = true;
+                              }
+                              t = wr.inspect(wr.resolve(canon), f32, requested_prec, quant, exp_r, exp_c);
+                              off = round_up(off, std::size_t(256));
+                              t.offset = off;
+                              off += t.bytes;
+                              if (t.format == ops::WeightFormat::i8_convrot) {
+                                off = round_up(off, std::size_t(256));
+                                t.scale_offset = off;
+                                off += static_cast<std::size_t>(t.rows) * sizeof(float);
+                              }
+                            });
       blk.total_bytes = round_up(off, std::size_t(256));
       max_blk_bytes = std::max(max_blk_bytes, blk.total_bytes);
     }
@@ -517,29 +549,39 @@ struct AvDitModel::Impl {
 
     resident_count = 0;
     resident_vram = 0;
+    bool admit_resident = true;
+    int next_stream_idx = 0;
     for (auto& b : blocks) {
-      if (resident_vram + b.total_bytes <= avail_for_resident) {
+      if (admit_resident && resident_vram + b.total_bytes <= avail_for_resident) {
         b.resident = true;
         b.resident_offset = resident_vram;
+        b.stream_index = -1;
         resident_vram += b.total_bytes;
         ++resident_count;
       } else {
+        admit_resident = false;
         b.resident = false;
+        b.stream_index = next_stream_idx++;
       }
     }
 
     const int streamed_count = cfg.dit.num_layers - resident_count;
+    if (next_stream_idx != streamed_count) {
+      throw std::runtime_error("ltx23 dit: internal Ring index mismatch");
+    }
     if (resident_vram > 0) {
       resident_arena.resize(resident_vram);
       std::vector<std::byte> host_stage(max_blk_bytes);
       for (int i = 0; i < resident_count; ++i) {
         auto& blk = blocks[static_cast<std::size_t>(i)];
-        for_each_block_tensor(blk, [&](const TensorSpec& t, const std::string& canon, bool f32, bool,
-                                       bool* present_flag = nullptr) {
-          if (present_flag != nullptr && !*present_flag) return;
-          if (f32) wr.copy_f32(wr.resolve(canon), host_stage.data() + t.offset);
-          else wr.copy_weight_native(wr.resolve(canon), t, host_stage.data() + t.offset, q_tmp, stream);
-        });
+        for_each_block_tensor(blk, cfg.dit,
+                              [&](const TensorSpec& t, const std::string& canon, bool f32, bool,
+                                  bool* present_flag, int, int) {
+                                if (present_flag != nullptr && !*present_flag) return;
+                                if (f32) wr.copy_f32(wr.resolve(canon), host_stage.data() + t.offset);
+                                else wr.copy_weight_native(wr.resolve(canon), t, host_stage.data() + t.offset, q_tmp,
+                                                           stream);
+                              });
         CUDA_CHECK(cudaMemcpyAsync(resident_arena.at(blk.resident_offset), host_stage.data(), blk.total_bytes,
                                    cudaMemcpyHostToDevice, stream));
         gpu::sync_setup(stream);
@@ -561,13 +603,17 @@ struct AvDitModel::Impl {
       stream_pieces.copies.resize(static_cast<std::size_t>(streamed_count));
       for (int s_idx = 0; s_idx < streamed_count; ++s_idx) {
         auto& blk = blocks[static_cast<std::size_t>(resident_count + s_idx)];
+        if (blk.resident || blk.stream_index != s_idx) {
+          throw std::runtime_error("ltx23 dit: streamed block prefix invariant violated");
+        }
         std::byte* blk_host = stream_pinned->data() + std::size_t(s_idx) * max_blk_bytes;
-        for_each_block_tensor(blk, [&](const TensorSpec& t, const std::string& canon, bool f32, bool,
-                                       bool* present_flag = nullptr) {
-          if (present_flag != nullptr && !*present_flag) return;
-          if (f32) wr.copy_f32(wr.resolve(canon), blk_host + t.offset);
-          else wr.copy_weight_native(wr.resolve(canon), t, blk_host + t.offset, q_tmp, stream);
-        });
+        for_each_block_tensor(blk, cfg.dit,
+                              [&](const TensorSpec& t, const std::string& canon, bool f32, bool,
+                                  bool* present_flag, int, int) {
+                                if (present_flag != nullptr && !*present_flag) return;
+                                if (f32) wr.copy_f32(wr.resolve(canon), blk_host + t.offset);
+                                else wr.copy_weight_native(wr.resolve(canon), t, blk_host + t.offset, q_tmp, stream);
+                              });
         stream_pieces.copies[static_cast<std::size_t>(s_idx)].push_back(Copy{blk_host, 0, blk.total_bytes});
       }
     }
@@ -623,6 +669,20 @@ struct AvDitModel::Impl {
     const int max_lora_rank = loras ? std::max(1, loras->max_rank()) : 1;
     const std::size_t f32_out_elems = std::size_t(512) * 1024u;  // 2 MiB: covers m=1 AdaLN & small-M parity without BF16 epilogue drift
     const std::size_t lora_f32_elems = (loras && !loras->empty()) ? (std::size_t(8) << 20) : 0u;
+    const std::size_t i8_act_bytes =
+        (active_prec == DitPrecision::int8_convrot)
+            ? std::max({
+                  linear::int8::coded_bytes(linear::Input::plain, vt, v_ff),
+                  linear::int8::coded_bytes(linear::Input::plain, vt, vdim),
+                  linear::int8::coded_bytes(linear::Input::plain, v_ctx_len, vdim),
+                  linear::int8::coded_bytes(linear::Input::plain, at, a_ff),
+                  linear::int8::coded_bytes(linear::Input::plain, at, adim),
+                  linear::int8::coded_bytes(linear::Input::plain, a_ctx_len, adim),
+                  linear::int8::coded_bytes(linear::Input::plain, std::max(vt, at), ca_dim),
+                  linear::int8::coded_bytes(linear::Input::plain, vt, cfg.dit.in_channels),
+                  linear::int8::coded_bytes(linear::Input::plain, at, cfg.dit.audio_in_channels),
+              })
+            : 0u;
 
     const std::size_t v_kv_elems = std::size_t(std::max(vt, v_ctx_len)) * vdim;
     const std::size_t a_kv_elems = std::size_t(std::max(at, a_ctx_len)) * adim;
@@ -636,6 +696,7 @@ struct AvDitModel::Impl {
     (void)ssz.alloc<__nv_bfloat16>(std::size_t(max_tok) * max_lora_rank);
     (void)ssz.alloc<float>(f32_out_elems);                             // lin_f32
     if (lora_f32_elems > 0) (void)ssz.alloc<float>(lora_f32_elems);    // lora_f32
+    if (i8_act_bytes > 0) (void)ssz.alloc<std::byte>(i8_act_bytes);    // i8_act_sc
     (void)ssz.alloc<std::byte>(max_attn_ws);
     (void)ssz.alloc<float>(std::size_t(vt) * cfg.dit.in_channels);     // lat_v_f32
     (void)ssz.alloc<float>(std::size_t(at) * cfg.dit.audio_in_channels);
@@ -691,6 +752,7 @@ struct AvDitModel::Impl {
     auto* lora_sc = b.alloc<__nv_bfloat16>(std::size_t(max_tok) * max_lora_rank);
     auto* d_lin_f32 = b.alloc<float>(f32_out_elems);
     auto* d_lora_f32 = lora_f32_elems > 0 ? b.alloc<float>(lora_f32_elems) : nullptr;
+    void* d_i8_act_sc = i8_act_bytes > 0 ? b.alloc<std::byte>(i8_act_bytes) : nullptr;
     void* attn_ws = b.alloc<std::byte>(max_attn_ws);
     auto* d_v_lat_f = b.alloc<float>(std::size_t(vt) * cfg.dit.in_channels);
     auto* d_a_lat_f = b.alloc<float>(std::size_t(at) * cfg.dit.audio_in_channels);
@@ -790,7 +852,8 @@ struct AvDitModel::Impl {
     const std::byte* outer_base = outer_arena.at(0);
     auto run_lin = [&](const std::byte* base, const LinearSpec& sp, const __nv_bfloat16* x, int m, __nv_bfloat16* y) {
       ops::run_linear(x, m, make_lw(base, sp), y, w_sc, get_loras(loras, sp.canonical_name), lora_sc, blas_ws,
-                      blas_ws_bytes, stream, d_lin_f32, f32_out_elems, d_lora_f32, lora_f32_elems);
+                      blas_ws_bytes, stream, d_lin_f32, f32_out_elems, d_lora_f32, lora_f32_elems, d_i8_act_sc,
+                      i8_act_bytes);
     };
     auto run_adaln_batch = [&](const AdalnSpec& ad, const float* ts_host, int rows, float t_scale, __nv_bfloat16* out_proj,
                                __nv_bfloat16* out_emb) {
@@ -844,7 +907,7 @@ struct AvDitModel::Impl {
     for (int bi = 0; bi < cfg.dit.num_layers; ++bi) {
       const auto& blk = blocks[static_cast<std::size_t>(bi)];
       const std::byte* base = blk.resident ? resident_arena.at(blk.resident_offset)
-                                           : ring->acquire(bi - resident_count);
+                                           : ring->acquire(blk.stream_index);
       const float* t_v = reinterpret_cast<const float*>(base + blk.scale_shift_table.offset);
       const float* t_vp = reinterpret_cast<const float*>(base + blk.prompt_scale_shift_table.offset);
       const float* t_a = reinterpret_cast<const float*>(base + blk.audio_scale_shift_table.offset);
@@ -1014,7 +1077,7 @@ struct AvDitModel::Impl {
       run_ffn(blk.ff, d_vx, d_vh, d_vo, d_v_ff, t_v, d_v_ts, v_mod_rows, vt, vdim, v_ff);
       run_ffn(blk.audio_ff, d_ax, d_ah, d_ao, d_a_ff, t_a, d_a_ts, a_mod_rows, at, adim, a_ff);
 
-      if (!blk.resident) ring->release(bi - resident_count);
+      if (!blk.resident) ring->release(blk.stream_index);
     }
 
     // Final LayerNorm (no affine) + scale_shift modulation + unpatchify projection.

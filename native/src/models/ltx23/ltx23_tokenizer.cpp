@@ -144,8 +144,15 @@ Gemma3Tokenizer Gemma3Tokenizer::from_safetensors(const Safetensors& file, const
 }
 
 Gemma3Tokenizer Gemma3Tokenizer::from_model_file(const std::filesystem::path& model_path, const Gemma3Config& cfg) {
+  std::error_code ec;
+  if (std::filesystem::is_symlink(model_path, ec)) {
+    throw std::runtime_error("ltx23 tokenizer: symlink path rejected: " + model_path.string());
+  }
   const std::filesystem::path target =
-      std::filesystem::is_directory(model_path) ? (model_path / "tokenizer.model") : model_path;
+      std::filesystem::is_directory(model_path, ec) ? (model_path / "tokenizer.model") : model_path;
+  if (std::filesystem::is_symlink(target, ec) || !std::filesystem::is_regular_file(target, ec)) {
+    throw std::runtime_error("ltx23 tokenizer: expected regular non-symlink model file: " + target.string());
+  }
   std::ifstream in(target, std::ios::binary | std::ios::ate);
   if (!in) throw std::runtime_error("ltx23 tokenizer: cannot open " + target.string());
   const auto sz = in.tellg();
