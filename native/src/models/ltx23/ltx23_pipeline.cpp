@@ -333,7 +333,9 @@ struct Ltx23Pipeline::Impl {
         const int enc_f = (raw_f <= 1) ? 1 : (1 + ((raw_f - 1) / 8) * 8);
         VideoLatent g_lat = vae_v.encode(rgb.data(), enc_f, pix_h, pix_w, stream);
 
-        int lat_t0 = (g.frame_idx < 0) ? std::max(0, t_lat - g_lat.t) : (g.frame_idx / 8);
+        int lat_t0 = (g.frame_idx < 0)
+                         ? std::max(0, t_lat - g_lat.t)
+                         : ((g.frame_idx == 0) ? 0 : ((g.frame_idx + 7) / 8));
         lat_t0 = std::clamp(lat_t0, 0, std::max(0, t_lat - g_lat.t));
         std::vector<float> sp_mask;
         if (!g.mask_path.empty()) sp_mask = load_mask_resized_f32(g.mask_path, h_lat, w_lat);
