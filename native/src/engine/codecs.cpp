@@ -700,10 +700,13 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
 }
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const h3_inputs& in,
-                       const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode) const {
+                       const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
+                       double output_fps) const {
+  const double fps = output_fps > 0.0 ? output_fps : 24.0;
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   Decoded out;
+  out.fps = fps;
   if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;
     out.width = result.dwd_width;
@@ -747,7 +750,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
     ensure_arena(arena, audio_vae::decode_scratch_bytes(dec, request.audio_t));
     out.audio = audio_vae::decode(dec, z.data(), request.audio_t, arena.at(0), stream);
     out.audio_rate = audio_vae::sample_rate;
-    const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / 24.0 * audio_vae::sample_rate));
+    const std::size_t target_samples = std::size_t(std::nearbyint(out.frame_count / fps * audio_vae::sample_rate));
     if (out.audio.size() > target_samples * 2) out.audio.resize(target_samples * 2);
     if (partial_forced) {
       if (in.cond_audio_channels != 1 && in.cond_audio_channels != 2)
@@ -795,7 +798,7 @@ Decoded Codecs::decode(const model::Result& result, const model::Request& reques
   }
   if (forced_pcm && forced_cut > 0) {
     out.audio_rate = forced_rate;
-    const int target_samples = std::max(forced_cut, int(std::nearbyint(out.frame_count / 24.0 * forced_rate)));
+    const int target_samples = std::max(forced_cut, int(std::nearbyint(out.frame_count / fps * forced_rate)));
     out.audio.assign(std::size_t(target_samples) * 2, 0.f);
     if (forced_channels == 2) {
       std::memcpy(out.audio.data(), forced_pcm, std::size_t(forced_cut) * 2 * sizeof(float));

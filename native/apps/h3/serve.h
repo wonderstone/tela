@@ -73,6 +73,7 @@ struct OwnedOutput {
   std::vector<std::uint8_t> frames;
   std::vector<float> audio;
   h3_outputs meta{};
+  double fps = 24.0;
   h3_outputs view() const {
     h3_outputs v = meta;
     v.frames = frames.empty() ? nullptr : frames.data();
@@ -214,9 +215,9 @@ inline bool is_image_output_ext(const std::filesystem::path& path) {
   return has_ext(ascii_lower(path.extension().string()), {".png", ".jpg", ".jpeg", ".webp"});
 }
 
-inline void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path) {
+inline void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path, double fps = 24.0) {
   if (is_image_output_ext(path)) engine::write_image(outputs, path);
-  else engine::write_clip(outputs, path);
+  else engine::write_clip(outputs, path, fps);
 }
 
 inline h3_inputs build_inputs(const engine::Clip& clip, const std::vector<h3_picture>& sheet_views,
@@ -267,12 +268,13 @@ inline h3_inputs build_inputs(const engine::Clip& clip, const std::vector<h3_pic
   return in;
 }
 
-inline OwnedOutput copy_output(const h3_outputs& out) {
+inline OwnedOutput copy_output(const h3_outputs& out, double fps = 24.0) {
   OwnedOutput owned;
   const std::size_t fbytes = std::size_t(out.frame_count) * out.width * out.height * 3;
   if (out.frames && fbytes > 0) owned.frames.assign(out.frames, out.frames + fbytes);
   if (out.audio && out.audio_samples > 0) owned.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
   owned.meta = out;
+  owned.fps = fps;
   return owned;
 }
 
@@ -381,6 +383,27 @@ struct JsonReader {
       opts.push_back(std::string(key) + "=" + v->dump());
     }
   }
+  void fwd_toggle(const char* key, std::vector<std::string>& opts) const {
+    if (const auto* v = field(key)) {
+      if (v->is_boolean()) opts.push_back(std::string(key) + (v->get<bool>() ? "=on" : "=off"));
+      else if (v->is_string() && !v->get<std::string>().empty()) opts.push_back(std::string(key) + "=" + v->get<std::string>());
+      else throw std::runtime_error(std::string("'") + key + "' must be a boolean or toggle string");
+    }
+  }
+  void fwd_num_or_str(const char* key, std::vector<std::string>& opts) const {
+    if (const auto* v = field(key)) {
+      if (v->is_null()) opts.push_back(std::string(key) + "=null");
+      else if (v->is_boolean()) throw std::runtime_error(std::string("'") + key + "' must be a number or string");
+      else if (v->is_number()) {
+        if (!std::isfinite(v->get<double>())) throw std::runtime_error(std::string("'") + key + "' must be finite");
+        opts.push_back(std::string(key) + "=" + v->dump());
+      } else if (v->is_string() && !v->get<std::string>().empty()) {
+        opts.push_back(std::string(key) + "=" + v->get<std::string>());
+      } else {
+        throw std::runtime_error(std::string("'") + key + "' must be a finite number or non-empty string");
+      }
+    }
+  }
 };
 
 inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
@@ -472,6 +495,26 @@ inline RenderJob parse_render_json(std::string_view json_body) {
   r.fwd_num("stage2_spark_warmup", job.options);
   r.fwd_num("stage2_cooldown_s", job.options);
   r.fwd_str("stage2_knots", "a comma-separated sigma list", job.options);
+  r.fwd_toggle("steppe_upscale", job.options);
+  r.fwd_toggle("steppe_spatial", job.options);
+  r.fwd_toggle("steppe_temporal", job.options);
+  r.fwd_str("steppe_model", "a path string", job.options);
+  if (auto v = r.opt_int("steppe_steps", 0, INT_MAX)) job.options.push_back("steppe_steps=" + std::to_string(*v));
+  r.fwd_num_or_str("steppe_hff", job.options);
+  r.fwd_num("steppe_guidance", job.options);
+  r.fwd_num_or_str("steppe_negative_hff", job.options);
+  r.fwd_num_or_str("steppe_shift", job.options);
+  r.fwd_num_or_str("steppe_noise_scale", job.options);
+  if (const auto* v = r.field("steppe_seed")) {
+    if (v->is_string()) job.options.push_back("steppe_seed=" + v->get<std::string>());
+    else if (v->is_number_unsigned()) job.options.push_back("steppe_seed=" + std::to_string(v->get<std::uint64_t>()));
+    else if (v->is_number_integer() && v->get<std::int64_t>() == -1) job.options.push_back("steppe_seed=auto");
+    else if (v->is_number_integer() && v->get<std::int64_t>() >= 0) job.options.push_back("steppe_seed=" + std::to_string(v->get<std::int64_t>()));
+    else throw std::runtime_error("'steppe_seed' must be >= 0, -1, or a string");
+  }
+  if (auto v = r.opt_int("steppe_temporal_window", 0, INT_MAX)) job.options.push_back("steppe_temporal_window=" + std::to_string(*v));
+  if (auto v = r.opt_int("steppe_temporal_context", 1, INT_MAX)) job.options.push_back("steppe_temporal_context=" + std::to_string(*v));
+  r.fwd_num("fps", job.options);
   if (const auto* v = r.field("seed")) {
     if (v->is_number_unsigned()) job.seed = v->get<std::uint64_t>();
     else if (v->is_number_integer() && v->get<std::int64_t>() == -1) job.seed = random_seed();

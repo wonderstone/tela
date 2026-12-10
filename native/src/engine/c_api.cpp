@@ -67,6 +67,11 @@ int h3_preview_mode(const h3_engine* engine) {
   return static_cast<int>(engine->options.preview);
 }
 
+double h3_output_fps(const h3_engine* engine) {
+  if (!engine || engine->decoded.fps <= 0.0) return 24.0;
+  return engine->decoded.fps;
+}
+
 int h3_free_vram(h3_engine* engine) {
   if (!engine) return guarded(open_error, [] { throw std::runtime_error("h3_free_vram: no engine"); });
   return guarded(engine->error, [&] { h3::engine::detail::free_vram(*engine); });

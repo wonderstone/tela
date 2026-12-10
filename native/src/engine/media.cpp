@@ -205,12 +205,15 @@ Pcm read_pcm(const fs::path& file) {
   return pcm;
 }
 
-void write_clip(const h3_outputs& out, const fs::path& mp4) {
+void write_clip(const h3_outputs& out, const fs::path& mp4, double fps) {
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
+  if (!(fps > 0.0) || !std::isfinite(fps)) fail("the clip fps must be positive and finite");
+  char fps_buf[32];
+  std::snprintf(fps_buf, sizeof(fps_buf), "%.6g", fps);
 
   const fs::path sound = fs::path(mp4).concat(".f32");
   const bool is_sound = out.audio_samples > 0;
-  Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", "24", "-i", "-"};
+  Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_buf, "-i", "-"};
   if (is_sound) {
     const std::size_t audio_bytes = std::size_t(out.audio_samples) * 2 * sizeof(float);
     std::ofstream file(sound, std::ios::binary);

@@ -2,7 +2,9 @@
 #include "core/safetensors.h"
 #include "doctor.h"
 #include "engine/media.h"
+#include "engine/options.h"
 #include "h3/engine.h"
+#include "models/steppe/steppe_h3.h"
 #include "longcat_cli.h"
 #include "acestep_cli.h"
 #include "music3_cli.h"
@@ -71,6 +73,7 @@ std::string usage_text() {
       "quant: repeatable --quant <part>=<type> (dit=bf16|int8|int4|w4a8, dense=f16|fp8|int8, sparse=fp8|int8, vae-enc=int8|fp16, vae-dec=int4|int8, text=int8|int4, audio=fp32)\n"
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/)\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
+      "steppe: [--steppe-upscale] [--steppe-spatial <on|off>] [--steppe-temporal <on|off>] [--steppe-model <file>] [--steppe-hff <f|null>] [--fps <float>]\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
       "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO (legacy H3_* aliases supported)";
 }
@@ -452,7 +455,20 @@ void render_request(const Cli& cli) {
   inputs.request = cli.request.c_str();
   bool had_preview = false;
   const h3_outputs out = render_with_hud(engine, inputs, cli.output.filename().string(), detach, had_preview);
-  const std::vector<std::int64_t> shape = {24, scalar("video_t"), scalar("video_h"), scalar("video_w")};
+  int vt = scalar("video_t"), vh = scalar("video_h"), vw = scalar("video_w");
+  if (out.latent_floats != std::size_t(24) * vt * vh * vw) {
+    std::vector<std::string_view> sv_opts;
+    sv_opts.reserve(cli.options.size());
+    for (const std::string& o : cli.options) sv_opts.emplace_back(o);
+    const engine::Options opts = engine::parse(sv_opts);
+    if (opts.steppe.upscale) {
+      const steppe::TargetGeometry g = steppe::compute_target_geometry(vt, vh, vw, opts.steppe.spatial, opts.steppe.temporal);
+      vt = g.t_out;
+      vh = g.h_out;
+      vw = g.w_out;
+    }
+  }
+  const std::vector<std::int64_t> shape = {24, vt, vh, vw};
   const TensorView latent{Dtype::f32, shape, reinterpret_cast<const std::byte*>(out.latent), out.latent_floats * sizeof(float)};
   write_safetensors(cli.output, std::vector<std::pair<std::string, TensorView>>{{"video", latent}});
 }
@@ -581,12 +597,13 @@ void render_clips(const Cli& cli) {
       const h3_outputs out = render_with_hud(engine, inputs, files[i].filename().string(), detach, had_preview);
       flush_write();
       if (files[i].has_parent_path()) fs::create_directories(files[i].parent_path());
+      const double out_fps = h3_output_fps(engine.handle);
       if (i + 1 < run_count) {
-        auto owned = std::make_shared<cli::OwnedOutput>(cli::copy_output(out));
+        auto owned = std::make_shared<cli::OwnedOutput>(cli::copy_output(out, out_fps));
         const fs::path dst = files[i];
-        pending_write = std::async(std::launch::async, [owned, dst] { cli::write_output_media(owned->view(), dst); });
+        pending_write = std::async(std::launch::async, [owned, dst] { cli::write_output_media(owned->view(), dst, owned->fps); });
       } else {
-        cli::write_output_media(out, files[i]);
+        cli::write_output_media(out, files[i], out_fps);
       }
       if (!had_preview) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

@@ -42,6 +42,22 @@ struct Stage2Options {
   ExtendSigmas extend_sigmas;
 };
 
+struct SteppeOptions {
+  bool upscale = false;
+  bool spatial = true;
+  bool temporal = false;
+  std::filesystem::path model;
+  int steps = 0;               // 0 = model default (4 for 4step, 30 for base)
+  float hff = -1.0f;           // < 0 selects null HFF embedding
+  float guidance = 1.0f;
+  float negative_hff = -1.0f;
+  float shift = 0.0f;          // <= 0 = model default
+  float noise_scale = -1.0f;   // < 0 = default (1.0 spatial, 0.8 temporal)
+  std::optional<std::uint64_t> seed;
+  int temporal_window = 0;     // 0 = whole clip at once
+  int temporal_context = 2;
+};
+
 struct Options {
   std::filesystem::path checkpoint;
   std::filesystem::path models;
@@ -83,6 +99,8 @@ struct Options {
   PackSettings pack;
   Stage2Options stage2;
   CodecOpsdSettings codec_opsd;
+  SteppeOptions steppe;
+  double fps = 24.0;
 };
 
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});

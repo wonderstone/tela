@@ -268,19 +268,19 @@ nlohmann::json execute_render(ServerState& st, const RenderJob& job) {
     h3_outputs out{};
     if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
     if (out.step_ms && out.steps > 0) dit_ms = std::accumulate(out.step_ms, out.step_ms + out.steps, 0.0);
-    owned = copy_output(out);
+    owned = copy_output(out, h3_output_fps(st.engine));
     st.renders.fetch_add(1, std::memory_order_relaxed);
   }
 
   const auto io_out_t0 = Clock::now();
   if (out_path.has_parent_path()) fs::create_directories(out_path.parent_path());
   const h3_outputs v = owned.view();
-  write_output_media(v, out_path);
+  write_output_media(v, out_path, owned.fps);
   return {{"ok", true}, {"out", job.out}, {"wall_ms", since_ms(wall_t0)}, {"dit_ms", dit_ms},
           {"encode_ms", v.encode_ms}, {"pack_ms", v.pack_ms}, {"restore_ms", v.restore_ms},
           {"sample_ms", v.sample_ms}, {"decode_ms", v.decode_ms}, {"io_ms", io_in_ms + since_ms(io_out_t0)},
           {"cache_hit", v.is_cache_hit != 0}, {"frames", v.frame_count}, {"width", v.width},
-          {"height", v.height}, {"audio_samples", v.audio_samples}, {"audio_rate", v.audio_rate}};
+          {"height", v.height}, {"fps", owned.fps}, {"audio_samples", v.audio_samples}, {"audio_rate", v.audio_rate}};
 }
 
 void handle_client(Socket client_fd, ServerState& st) {

@@ -524,7 +524,9 @@ int main() {
         require(hlp.output.find("dense=bf16") == std::string::npos &&
                     hlp.output.find("--steps") != std::string::npos && hlp.output.find("--shift") != std::string::npos &&
                     hlp.output.find("--width") != std::string::npos && hlp.output.find("--height") != std::string::npos &&
-                    hlp.output.find("--knots") != std::string::npos,
+                    hlp.output.find("--knots") != std::string::npos &&
+                    hlp.output.find("--steppe-upscale") != std::string::npos &&
+                    hlp.output.find("--fps") != std::string::npos,
                 "--help updated flags: " + hlp.output);
         expect_cli(h3_bin, {"render", "--prompt=a sunset", "--cfg=3.5", "--steps=4", "--seed=-1", "--size=0.5mp",
                             "--output=" + (scratch / "eq.png").string(), "--unknown-opt=1"},

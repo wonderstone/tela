@@ -39,6 +39,7 @@ struct Args {
 
   const std::int32_t* segments = nullptr;
   int segment_count = 1;
+  int uniform_seg_len = 0;  // >0 enables O(1) uniform-segment indexing across `segment_count` segments.
   const __nv_bfloat16* prefix = nullptr;
   int prefix_rows = 0;
   __nv_bfloat16* kv_out = nullptr;

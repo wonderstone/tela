@@ -142,6 +142,9 @@ typedef enum h3_preview {
 // Returns the parsed preview option (H3_PREVIEW_AUTO, H3_PREVIEW_ON, or H3_PREVIEW_OFF).
 H3_API int h3_preview_mode(const h3_engine* engine);
 
+// Returns the output frame rate in frames per second (default 24.0; doubled by Steppe temporal 2x).
+H3_API double h3_output_fps(const h3_engine* engine);
+
 // ABI v2 additive exports (self-contained W4A4 quantization, calibration progress, VRAM eviction).
 H3_API uint32_t h3_abi_version(void);
 H3_API size_t h3_outputs_bytes(void);

@@ -66,7 +66,7 @@ __global__ void prepare_kernel(Args a) {
   const int r = blockIdx.x;
   const int slot = blockIdx.y * warps + warp;
   const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
-  const int eff_kv_rows = (a.kv_rows > 0 && a.segments == nullptr) ? a.kv_rows : a.rows;
+  const int eff_kv_rows = (a.kv_rows > 0 && a.segments == nullptr && a.uniform_seg_len <= 0) ? a.kv_rows : a.rows;
   const long long kv_rstride = (a.kv_row_stride > 0) ? a.kv_row_stride : a.row_stride;
   const long long kv_hstride = (a.kv_head_stride > 0) ? a.kv_head_stride : a.head_stride;
   if (slot >= total_heads) return;
@@ -335,7 +335,14 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   const int tile_idx = is_causal ? (max_tiles - 1 - int(blockIdx.x)) : int(blockIdx.x);
 
   int seg_begin = 0, seg_end = a.rows, q_local0 = tile_idx * Br;
-  if (a.segments != nullptr && a.segment_count > 1) {
+  if (a.uniform_seg_len > 0 && a.segment_count > 0) {
+    const int tiles_per_seg = (a.uniform_seg_len + Br - 1) / Br;
+    const int s = tile_idx / tiles_per_seg;
+    if (s >= a.segment_count) return;
+    seg_begin = s * a.uniform_seg_len;
+    seg_end = min(a.rows, seg_begin + a.uniform_seg_len);
+    q_local0 = (tile_idx - s * tiles_per_seg) * Br;
+  } else if (a.segments != nullptr && a.segment_count > 1) {
     if (tid == 0) {
       int acc = 0, sb = 0, se = 0, ql = -1;
       for (int s = 0; s < a.segment_count; ++s) {
@@ -393,7 +400,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
   __syncthreads();
 
-  const int kv_len = (a.kv_rows > 0 && a.segments == nullptr) ? a.kv_rows : seg_len;
+  const int kv_len = (a.kv_rows > 0 && a.segments == nullptr && a.uniform_seg_len <= 0) ? a.kv_rows : seg_len;
   const std::size_t kv_rstride = (a.kv_row_stride > 0) ? std::size_t(a.kv_row_stride) : std::size_t(a.row_stride);
   const std::size_t kv_hstride = (a.kv_head_stride > 0) ? std::size_t(a.kv_head_stride) : std::size_t(a.head_stride);
 
@@ -405,8 +412,8 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
 
   const __nv_bfloat16* pk_base = (has_prefix && prefix_rows > 0) ? (a.prefix + std::size_t(kv_h) * prefix_rows * D) : a.k;
   const __nv_bfloat16* pv_base = (has_prefix && prefix_rows > 0) ? (a.prefix + std::size_t(a.kv_heads + kv_h) * prefix_rows * D) : a.v;
-  const __nv_bfloat16* sk_base = a.k + std::size_t(a.kv_rows > 0 && a.segments == nullptr ? 0 : seg_begin) * kv_rstride + std::size_t(kv_h) * kv_hstride;
-  const __nv_bfloat16* sv_base = a.v + std::size_t(a.kv_rows > 0 && a.segments == nullptr ? 0 : seg_begin) * kv_rstride + std::size_t(kv_h) * kv_hstride;
+  const __nv_bfloat16* sk_base = a.k + std::size_t(a.kv_rows > 0 && a.segments == nullptr && a.uniform_seg_len <= 0 ? 0 : seg_begin) * kv_rstride + std::size_t(kv_h) * kv_hstride;
+  const __nv_bfloat16* sv_base = a.v + std::size_t(a.kv_rows > 0 && a.segments == nullptr && a.uniform_seg_len <= 0 ? 0 : seg_begin) * kv_rstride + std::size_t(kv_h) * kv_hstride;
 
   constexpr int kv_chunks = k_tile * chunks;
   constexpr int kv_steps = (kv_chunks + threads - 1) / threads;
@@ -597,8 +604,12 @@ void launch_attend(const Args& a, cudaStream_t stream) {
   constexpr int bytes = smem_bytes_for<D, warps>;
   if constexpr (bytes >= 32 * 1024) configure_smem<attend_kernel<D, warps, is_causal, has_prefix>>(bytes);
   constexpr int Br = warps * 16;
-  const int segs = (a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1;
-  const int max_tiles = (a.rows + segs * (Br - 1)) / Br;
+  const int segs = (a.uniform_seg_len > 0 && a.segment_count > 0)
+                       ? a.segment_count
+                       : ((a.segments != nullptr && a.segment_count > 0) ? a.segment_count : 1);
+  const int max_tiles = (a.uniform_seg_len > 0 && a.segment_count > 0)
+                            ? (a.segment_count * ((a.uniform_seg_len + Br - 1) / Br))
+                            : ((a.rows + segs * (Br - 1)) / Br);
   if (max_tiles <= 0) return;
   const dim3 grid(max_tiles, a.q_heads);
   attend_kernel<D, warps, is_causal, has_prefix><<<grid, warps * 32, bytes, stream>>>(a, max_tiles);
@@ -610,7 +621,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
   const bool need_prepare = (a.norm != Norm::none) || (a.rope != nullptr && a.rope_pairs > 0) || (a.kv_out != nullptr);
   if (need_prepare) {
     const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
-    const int eff_kv_rows = (a.kv_rows > 0 && a.segments == nullptr) ? a.kv_rows : a.rows;
+    const int eff_kv_rows = (a.kv_rows > 0 && a.segments == nullptr && a.uniform_seg_len <= 0) ? a.kv_rows : a.rows;
     const int max_rows = a.rows > eff_kv_rows ? a.rows : eff_kv_rows;
     const dim3 grid(max_rows, (total_heads + 7) / 8);
     prepare_kernel<D><<<grid, 256, 0, stream>>>(a);

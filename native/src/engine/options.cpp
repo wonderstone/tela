@@ -265,6 +265,74 @@ bool apply_stage2_option(Options& options, std::string_view key, std::string_vie
   return true;
 }
 
+bool apply_steppe_option(Options& options, std::string_view key, std::string_view value) {
+  std::string norm_k(key);
+  std::replace(norm_k.begin(), norm_k.end(), '-', '_');
+  if (!std::string_view(norm_k).starts_with("steppe_")) return false;
+  const std::string_view sub = std::string_view(norm_k).substr(7);
+  SteppeOptions& st = options.steppe;
+
+  auto parse_hff = [&](std::string_view vtext) -> float {
+    const std::string low = ascii_lower(vtext);
+    if (low == "null" || low == "none" || low == "off") return -1.0f;
+    const float v = number<float>(key, value, vtext);
+    if (v > 1.0f) fail(key, value, "must be in [0, 1] or null/-1");
+    return v < 0.0f ? -1.0f : v;
+  };
+
+  if (sub == "upscale") {
+    st.upscale = parse_toggle(key, value);
+  } else if (sub == "spatial") {
+    st.spatial = parse_toggle(key, value);
+  } else if (sub == "temporal") {
+    st.temporal = parse_toggle(key, value);
+  } else if (sub == "model") {
+    const std::string low = ascii_lower(value);
+    if (low == "auto" || low == "default" || low == "none") st.model.clear();
+    else set_path(st.model, key, value);
+  } else if (sub == "steps") {
+    const int n = number<int>(key, value, value);
+    if (n < 0) fail(key, value, "must be 0 or more");
+    st.steps = n;
+  } else if (sub == "hff") {
+    st.hff = parse_hff(value);
+  } else if (sub == "guidance") {
+    st.guidance = positive<float>(key, value, value);
+  } else if (sub == "negative_hff") {
+    st.negative_hff = parse_hff(value);
+  } else if (sub == "shift") {
+    const std::string low = ascii_lower(value);
+    if (low == "auto" || low == "default") st.shift = 0.0f;
+    else {
+      const float v = number<float>(key, value, value);
+      if (v < 0.0f) fail(key, value, "must be 0 or more");
+      st.shift = v;
+    }
+  } else if (sub == "noise_scale") {
+    const std::string low = ascii_lower(value);
+    if (low == "auto" || low == "default") st.noise_scale = -1.0f;
+    else {
+      const float v = number<float>(key, value, value);
+      st.noise_scale = v < 0.0f ? -1.0f : v;
+    }
+  } else if (sub == "seed") {
+    const std::string low = ascii_lower(value);
+    if (low == "auto" || low == "same" || low == "inherit" || low == "-1") st.seed.reset();
+    else st.seed = number<std::uint64_t>(key, value, value);
+  } else if (sub == "temporal_window") {
+    const int n = number<int>(key, value, value);
+    if (n < 0) fail(key, value, "must be 0 or more");
+    st.temporal_window = n;
+  } else if (sub == "temporal_context") {
+    const int n = number<int>(key, value, value);
+    if (n < 1) fail(key, value, "must be 1 or more");
+    st.temporal_context = n;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 void apply_pair(Options& options, std::string_view pair, ParseState& state);
 
 void read_preset(Options& options, std::string_view value, ParseState& state) {
@@ -513,6 +581,10 @@ bool apply_sampling_option(Options& options, std::string_view key, std::string_v
     options.codec_opsd.is_vlm_drop = parse_toggle(key, value);
   } else if (key == "codec_opsd_strength" || key == "codec-opsd-strength") {
     options.codec_opsd.lora_strength = number<float>(key, value, value);
+  } else if (key == "fps") {
+    const double f = positive<double>(key, value, value);
+    if (!std::isfinite(f)) fail(key, value, "must be finite");
+    options.fps = f;
   } else return false;
   return true;
 }
@@ -526,6 +598,8 @@ void apply(Options& options, std::string_view key, std::string_view value, Parse
   if (apply_model_option(options, key, value, state) ||
       apply_memory_option(options, key, value) ||
       apply_sampling_option(options, key, value, state) ||
+      apply_stage2_option(options, key, value, state) ||
+      apply_steppe_option(options, key, value) ||
       plan::set(options.attention, key, value))
     return;
   throw std::runtime_error("unknown option '" + std::string(key) + "'");
@@ -603,6 +677,10 @@ void apply_env_defaults(Options& options) {
 Options parse(std::span<const std::string_view> pairs, Options options) {
   ParseState state;
   for (const std::string_view pair : pairs) apply_pair(options, pair, state);
+  if (options.steppe.upscale && options.stage2.steps > 0)
+    throw std::runtime_error("steppe: cannot combine steppe_upscale with stage2_steps");
+  if (options.steppe.upscale && !options.steppe.spatial && !options.steppe.temporal)
+    throw std::runtime_error("steppe: at least one of steppe_spatial or steppe_temporal must be on");
   return options;
 }
 

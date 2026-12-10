@@ -28,7 +28,7 @@ Picture read_picture(const std::filesystem::path& image);
 
 Pcm read_pcm(const std::filesystem::path& file);
 
-void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4);
+void write_clip(const h3_outputs& outputs, const std::filesystem::path& mp4, double fps = 24.0);
 
 void write_image(const h3_outputs& outputs, const std::filesystem::path& image);
 

@@ -11,6 +11,7 @@
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/dit/sampler.h"
+#include "models/steppe/steppe_h3.h"
 #include "models/vae/video/vae.h"
 
 #include <algorithm>
@@ -134,6 +135,23 @@ Options resolved(Options options) {
   if (!options.codec_opsd.lora.empty()) options.codec_opsd.lora = resolve(options.codec_opsd.lora, options.models, "loras");
   if ((options.stage2.width == 0) != (options.stage2.height == 0))
     throw std::runtime_error("stage2_width and stage2_height must both be set");
+  if (options.steppe.upscale && options.stage2.steps > 0)
+    throw std::runtime_error("steppe: cannot combine --steppe-upscale with --stage2-steps");
+  if (options.steppe.upscale && !options.steppe.spatial && !options.steppe.temporal)
+    throw std::runtime_error("steppe: at least one of --steppe-spatial or --steppe-temporal must be enabled");
+  if (options.steppe.model.empty()) {
+    if (options.steppe.upscale) {
+      options.steppe.model = resolve("steppe_h3_video_259M_4step.safetensors", options.models, "latent_upscale_models");
+      if (!fs::exists(options.steppe.model))
+        throw std::runtime_error("steppe: model not found: " + options.steppe.model.string() +
+                                 " (set --steppe-model or place steppe_h3_video_259M_4step.safetensors under models/latent_upscale_models/)");
+    }
+  } else {
+    if (!fs::exists(options.steppe.model))
+      options.steppe.model = resolve(options.steppe.model, options.models, "latent_upscale_models");
+    if (options.steppe.upscale && !fs::exists(options.steppe.model))
+      throw std::runtime_error("steppe: model not found: " + options.steppe.model.string());
+  }
   if (options.pack.knots.empty()) {
     options.pack.knots = build_sigmas(options.pack.sampler, options.pack.scheduler, options.steps,
                                       options.pack.shift_video, options.pack.denoise, options.pack.extend_sigmas);
@@ -764,7 +782,46 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
   s.dit_peak_bytes = e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity();
 }
 
-void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
+void run_steppe_upscale(h3_engine& e, RenderState& s) {
+  const SteppeOptions& so = e.options.steppe;
+  if (!e.result.dwd_frames.empty() || s.request.video_t <= 1)
+    throw std::runtime_error("steppe: requires video latent output (not single-image / DWD mode)");
+  const int t_in = s.request.video_t, h_in = s.request.video_h, w_in = s.request.video_w;
+  const std::size_t expected = std::size_t(24) * t_in * h_in * w_in;
+  if (e.result.video.size() != expected)
+    throw std::runtime_error("steppe: source latent size mismatch before upscaling");
+  const steppe::SteppeH3Info info = steppe::read_h3_video_info(so.model);
+  const std::size_t need = steppe::estimate_vram_bytes(info.config, t_in, h_in, w_in, so.spatial, so.temporal, so.temporal_window);
+  e.model.arena.release();
+  ensure_vram(e, need, std::size_t(512) << 20, "steppe_vram");
+
+  steppe::SteppeH3Params sp;
+  sp.spatial = so.spatial;
+  sp.temporal = so.temporal;
+  sp.hff = so.hff;
+  sp.guidance = so.guidance;
+  sp.negative_hff = so.negative_hff;
+  sp.steps = so.steps;
+  sp.shift = so.shift;
+  sp.noise_scale = so.noise_scale;
+  sp.seed = so.seed.value_or(s.eff.seed);
+  sp.temporal_window = so.temporal_window;
+  sp.temporal_context = so.temporal_context;
+
+  const steppe::SteppeH3Output up = steppe::upscale_h3_video(so.model, e.result.video, t_in, h_in, w_in, sp, e.stream);
+  e.result.video = std::move(up.video);
+  s.request.video_t = up.t_out;
+  s.request.video_h = up.h_out;
+  s.request.video_w = up.w_out;
+  log("steppe", std::format("{}x{}x{} -> {}x{}x{} mode={} steps={} hff={:.2f} elapsed_ms={:.1f} peak_vram_mb={:.1f} fps={:.1f}->{:.1f}",
+                            t_in, h_in * 16, w_in * 16, up.t_out, up.h_out * 16, up.w_out * 16,
+                            up.mode_index == 0 ? "spatiotemporal" : (up.mode_index == 1 ? "spatial" : "temporal"),
+                            up.steps_run, double(so.hff), up.elapsed_ms,
+                            double(up.peak_vram_bytes) / (1024.0 * 1024.0),
+                            e.options.fps, e.options.fps * (so.temporal ? 2.0 : 1.0)));
+}
+
+void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out, double output_fps = 24.0) {
   Codecs& codecs = ensure_codecs(e);
   const AudioMode dec_audio_mode = s.decode_audio ? s.eff_pack.audio_mode : AudioMode::none;
   const bool dec_partial_forced = is_partial_forced_cond_audio(s.eff, s.geometry, dec_audio_mode);
@@ -784,7 +841,7 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out) {
   const auto mark = Clock::now();
   {
     perf::Range nvtx_vae("vae_decode");
-    e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, dec_audio_mode);
+    e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, dec_audio_mode, output_fps);
   }
   out.decode_ms = since_ms(mark);
   if (s.relay.fn) {
@@ -1017,7 +1074,7 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   }
 
   run_dit(e, s2, in, s2_out);
-  decode_outputs(e, s2, s2_out);
+  decode_outputs(e, s2, s2_out, e.options.fps);
 
   if (!s1_audio.empty()) {
     e.decoded.audio = std::move(s1_audio);
@@ -1083,7 +1140,11 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
   encode_and_pack(e, s, out);
   run_dit(e, s, in, out);
-  if (!in.request) decode_outputs(e, s, out);
+  if (e.options.steppe.upscale) run_steppe_upscale(e, s);
+  const double out_fps = e.options.fps * ((e.options.steppe.upscale && e.options.steppe.temporal) ? 2.0 : 1.0);
+  e.decoded = {};
+  e.decoded.fps = out_fps;
+  if (!in.request) decode_outputs(e, s, out, out_fps);
   if (e.options.stage2.steps > 0) run_stage2(e, s, in, out);
 
   out.peak_bytes = std::max(s.dit_peak_bytes, e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity());
@@ -1102,7 +1163,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (s.relay.fn) { s.relay.base.dit_ms = dit_ms; s.relay.emit(H3_STAGE_DONE, total_ms); }
 
   const int frames = vae::Decoder::output_frames(s.request.video_t);
-  RenderLine line{.name = s.name, .output_s = frames <= 1 ? 0.0 : frames / 24.0,
+  const double line_fps = e.decoded.fps > 0.0 ? e.decoded.fps : 24.0;
+  RenderLine line{.name = s.name, .output_s = frames <= 1 ? 0.0 : frames / line_fps,
                   .megapixels = double(s.request.video_h) * 16 * s.request.video_w * 16 / (1024.0 * 1024.0),
                   .total_s = total_ms / 1000, .dit_s = dit_ms / 1000, .encode_s = {}, .decode_s = {}, .joules = {}, .frames = frames};
   if (!in.request) line.encode_s = out.encode_ms / 1000, line.decode_s = out.decode_ms / 1000, line.vae = e.decoded.vae_label;

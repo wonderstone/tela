@@ -156,6 +156,7 @@ int latent_frames(int frames);
 struct Decoded {
   std::vector<std::uint8_t> frames;
   int frame_count = 0, width = 0, height = 0;
+  double fps = 24.0;
   std::vector<float> audio;
   int audio_rate = 0;
   std::string vae_label;
@@ -212,7 +213,7 @@ class Codecs {
                          cudaStream_t stream);
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                 AudioMode audio_mode = AudioMode::forced) const;
+                 AudioMode audio_mode = AudioMode::forced, double output_fps = 24.0) const;
 
  private:
   struct Impl;

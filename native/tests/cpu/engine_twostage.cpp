@@ -180,5 +180,80 @@ int main() {
       require(has_s2_steps && has_s2_size && has_s2_seed && has_s2_warmup && has_s2_cd,
               "serve JSON forwards Stage-2 fields cleanly");
     }
+
+    // 7. Steppe H3 options + fps + reset + mutual exclusions + serve JSON forwarding
+    {
+      const std::vector<std::string_view> pairs = {
+          "steppe_upscale=on", "steppe-spatial=off", "steppe_temporal=on", "steppe_model=custom_steppe.safetensors",
+          "steppe_steps=4", "steppe_hff=0.95", "steppe_guidance=1.5", "steppe_negative_hff=0.1",
+          "steppe_shift=1.0", "steppe_noise_scale=0.8", "steppe_seed=777", "steppe_temporal_window=12",
+          "steppe_temporal_context=3", "fps=16",
+      };
+      const engine::Options opts = engine::parse(pairs);
+      require(opts.steppe.upscale && !opts.steppe.spatial && opts.steppe.temporal &&
+                  opts.steppe.model == "custom_steppe.safetensors" && opts.steppe.steps == 4 &&
+                  std::abs(opts.steppe.hff - 0.95f) < 1e-6f && std::abs(opts.steppe.guidance - 1.5f) < 1e-6f &&
+                  std::abs(opts.steppe.negative_hff - 0.1f) < 1e-6f &&
+                  std::abs(opts.steppe.shift - 1.0f) < 1e-6f &&
+                  std::abs(opts.steppe.noise_scale - 0.8f) < 1e-6f && opts.steppe.seed == 777u &&
+                  opts.steppe.temporal_window == 12 && opts.steppe.temporal_context == 3 &&
+                  std::abs(opts.fps - 16.0) < 1e-9,
+              "Steppe & fps options parsed");
+
+      // Null HFF and auto seed/shift/noise_scale
+      const std::vector<std::string_view> auto_pairs = {
+          "steppe_upscale=on", "steppe_hff=null", "steppe_negative_hff=-1", "steppe_shift=auto",
+          "steppe_noise_scale=auto", "steppe_seed=auto",
+      };
+      const engine::Options auto_opts = engine::parse(auto_pairs, opts);
+      require(auto_opts.steppe.hff < 0.0f && auto_opts.steppe.negative_hff < 0.0f &&
+                  auto_opts.steppe.shift == 0.0f && auto_opts.steppe.noise_scale < 0.0f &&
+                  !auto_opts.steppe.seed.has_value(),
+              "Steppe null HFF & auto overrides parsed");
+
+      // Mutual exclusions & bounds
+      expect_err([] { const std::vector<std::string_view> bad = {"steppe_upscale=on", "stage2_steps=4"}; (void)engine::parse(bad); },
+                 "stage2_steps", "steppe_upscale + stage2_steps rejected");
+      expect_err([] { const std::vector<std::string_view> bad = {"steppe_upscale=on", "steppe_spatial=off", "steppe_temporal=off"}; (void)engine::parse(bad); },
+                 "steppe_spatial", "spatial=off & temporal=off rejected");
+      expect_err([] { const std::vector<std::string_view> bad = {"steppe_hff=1.5"}; (void)engine::parse(bad); },
+                 "1", "steppe_hff > 1 rejected");
+      expect_err([] { const std::vector<std::string_view> bad = {"steppe_guidance=0"}; (void)engine::parse(bad); },
+                 "positive", "steppe_guidance <= 0 rejected");
+      expect_err([] { const std::vector<std::string_view> bad = {"steppe_temporal_context=0"}; (void)engine::parse(bad); },
+                 "1", "steppe_temporal_context < 1 rejected");
+      expect_err([] { const std::vector<std::string_view> bad = {"fps=0"}; (void)engine::parse(bad); },
+                 "positive", "fps <= 0 rejected");
+
+      // reset=on clears Steppe & fps
+      const std::vector<std::string_view> reset_pairs = {"reset=on"};
+      const engine::Options reset = engine::parse(reset_pairs, opts);
+      require(!reset.steppe.upscale && reset.steppe.spatial && !reset.steppe.temporal && reset.steppe.model.empty() &&
+                  reset.steppe.hff < 0.0f && std::abs(reset.fps - 24.0) < 1e-9,
+              "reset clears Steppe and fps");
+
+      // Serve JSON forwarding (JSON null is treated as omitted/default by JsonReader)
+      const cli::RenderJob job = cli::parse_render_json(
+          R"({"prompt":"hi","out":"/o.mp4","steppe_upscale":true,"steppe_spatial":true,"steppe_temporal":true,"steppe_model":"m.safetensors","steppe_steps":4,"steppe_hff":0.95,"steppe_guidance":1.0,"steppe_negative_hff":"null","steppe_shift":1.0,"steppe_noise_scale":"auto","steppe_seed":-1,"steppe_temporal_window":15,"steppe_temporal_context":2,"fps":24})");
+      auto has_opt = [&](std::string_view target) {
+        for (const std::string& o : job.options) if (o == target) return true;
+        return false;
+      };
+      std::string joined;
+      for (const std::string& o : job.options) {
+        if (!joined.empty()) joined += ",";
+        joined += o;
+      }
+      require(has_opt("steppe_upscale=on") && has_opt("steppe_spatial=on") && has_opt("steppe_temporal=on") &&
+                  has_opt("steppe_model=m.safetensors") && has_opt("steppe_steps=4") &&
+                  has_opt("steppe_hff=0.95") && has_opt("steppe_guidance=1.0") &&
+                  has_opt("steppe_negative_hff=null") && has_opt("steppe_shift=1.0") &&
+                  has_opt("steppe_noise_scale=auto") && has_opt("steppe_seed=auto") &&
+                  has_opt("steppe_temporal_window=15") && has_opt("steppe_temporal_context=2") &&
+                  has_opt("fps=24"),
+              "serve JSON forwards Steppe and fps fields cleanly: got [" + joined + "]");
+      const cli::RenderJob null_neg = cli::parse_render_json(R"({"prompt":"hi","out":"/o.mp4","steppe_negative_hff":null})");
+      require(null_neg.options.empty(), "JSON null leaves steppe_negative_hff at default");
+    }
   });
 }
