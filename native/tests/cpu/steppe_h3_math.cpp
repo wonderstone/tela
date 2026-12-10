@@ -105,5 +105,15 @@ int main() {
               "non-Steppe safetensors rejected cleanly");
       std::filesystem::remove(p);
     }
+
+    // 6. estimate_vram_bytes honors temporal_context across per-window scratch measurements
+    {
+      H3VideoConfig cfg;
+      cfg.guided = true;
+      const std::size_t est_ctx2 = estimate_vram_bytes(cfg, 22, 34, 60, true, true, 10, 2);
+      const std::size_t est_ctx6 = estimate_vram_bytes(cfg, 22, 34, 60, true, true, 10, 6);
+      require(est_ctx6 > est_ctx2 && est_ctx2 > (580ull << 20),
+              "estimate_vram_bytes incorporates temporal_context and per-window max scratch");
+    }
   });
 }

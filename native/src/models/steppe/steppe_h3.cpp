@@ -766,6 +766,18 @@ void measure_window_scratch(const H3VideoConfig& cfg, int t_src, int h_src, int 
   }
 }
 
+std::size_t measure_max_window_scratch(const H3VideoConfig& cfg, const TargetGeometry& geom,
+                                       const std::vector<TemporalWindow>& windows, bool need_neg_vel) {
+  std::size_t max_bytes = 0;
+  for (const TemporalWindow& w : windows) {
+    Bump scratch = Bump::measure();
+    measure_window_scratch(cfg, w.src_end - w.src_begin, geom.h_src_pad, geom.w_src_pad, w.tgt_end - w.tgt_begin,
+                           geom.h_tgt_pad, geom.w_tgt_pad, need_neg_vel, scratch);
+    max_bytes = std::max(max_bytes, scratch.bytes());
+  }
+  return max_bytes;
+}
+
 }  // namespace
 
 int pixel_frames_of(int num_latent_frames) {
@@ -954,19 +966,12 @@ SteppeH3Info read_h3_video_info(const std::filesystem::path& path) {
 }
 
 std::size_t estimate_vram_bytes(const H3VideoConfig& cfg, int t_src, int h_src, int w_src, bool spatial,
-                                bool temporal, int temporal_window) {
+                                bool temporal, int temporal_window, int temporal_context) {
   const TargetGeometry g = compute_target_geometry(t_src, h_src, w_src, spatial, temporal);
-  const auto windows = compute_temporal_windows(t_src, temporal, temporal_window, 2);
-  int max_t_src = 0, max_t_tgt = 0;
-  for (const auto& w : windows) {
-    max_t_src = std::max(max_t_src, w.src_end - w.src_begin);
-    max_t_tgt = std::max(max_t_tgt, w.tgt_end - w.tgt_begin);
-  }
-  Bump scratch = Bump::measure();
-  measure_window_scratch(cfg, max_t_src, g.h_src_pad, g.w_src_pad, max_t_tgt, g.h_tgt_pad, g.w_tgt_pad, !cfg.guided,
-                         scratch);
+  const auto windows = compute_temporal_windows(t_src, temporal, temporal_window, temporal_context);
+  const std::size_t max_scratch = measure_max_window_scratch(cfg, g, windows, !cfg.guided);
   const std::size_t weight_est = 580ull << 20;  // ~520 MB BF16 weights + headroom
-  return weight_est + scratch.bytes();
+  return weight_est + max_scratch;
 }
 
 SteppeH3Output upscale_h3_video(const std::filesystem::path& model_path, std::span<const float> src_latent,
@@ -1027,15 +1032,7 @@ SteppeH3Output upscale_h3_video(const std::filesystem::path& model_path, std::sp
   }
 
   const bool use_cfg = (!cfg.guided && std::abs(params.guidance - 1.0f) > 1e-6f);
-  int max_wt_src = 0, max_wt_tgt = 0;
-  for (const auto& w : windows) {
-    max_wt_src = std::max(max_wt_src, w.src_end - w.src_begin);
-    max_wt_tgt = std::max(max_wt_tgt, w.tgt_end - w.tgt_begin);
-  }
-  Bump scratch_meas = Bump::measure();
-  measure_window_scratch(cfg, max_wt_src, geom.h_src_pad, geom.w_src_pad, max_wt_tgt, geom.h_tgt_pad, geom.w_tgt_pad,
-                         use_cfg, scratch_meas);
-  scratch_arena.resize(scratch_meas.bytes());
+  scratch_arena.resize(measure_max_window_scratch(cfg, geom, windows, use_cfg));
 
   const std::size_t out_hw = std::size_t(geom.h_out) * geom.w_out;
   SteppeH3Output out;
@@ -1155,6 +1152,18 @@ SteppeH3Output upscale_h3_video(const std::filesystem::path& model_path, std::sp
 
   out.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return out;
+}
+
+std::size_t measure_max_window_scratch(const H3VideoConfig& cfg, const TargetGeometry& geom,
+                                       const std::vector<TemporalWindow>& windows, bool need_neg_vel) {
+  std::size_t max_bytes = 0;
+  for (const TemporalWindow& w : windows) {
+    Bump scratch = Bump::measure();
+    measure_window_scratch(cfg, w.src_end - w.src_begin, geom.h_src_pad, geom.w_src_pad, w.tgt_end - w.tgt_begin,
+                           geom.h_tgt_pad, geom.w_tgt_pad, need_neg_vel, scratch);
+    max_bytes = std::max(max_bytes, scratch.bytes());
+  }
+  return max_bytes;
 }
 
 }  // namespace h3::steppe

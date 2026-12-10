@@ -166,29 +166,13 @@ Options resolved(Options options) {
 
 Options parse_options(const char* const* pairs, int count, const Options& base) {
   if (count < 0 || (count > 0 && !pairs)) throw std::runtime_error("options: a negative count or a missing list");
-  int scan_from = 0;
-  bool has_reset = false;
+  std::vector<std::string_view> view;
+  view.reserve(std::size_t(count));
   for (int i = 0; i < count; ++i) {
     if (!pairs[i]) throw std::runtime_error("options: null entry at " + std::to_string(i));
-    if (const std::string_view p(pairs[i]); p.substr(0, p.find('=')) == "reset") { has_reset = true; scan_from = i + 1; }
-  }
-  bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
-  for (int i = scan_from; !has_preset_or_ckpt && i < count; ++i) {
-    const std::string_view p(pairs[i]), k = p.substr(0, p.find('='));
-    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
-  }
-  std::string auto_preset;
-  if (!has_preset_or_ckpt) {
-    if (const fs::path p = find_default_preset(os::executable_dir()); !p.empty()) auto_preset = "preset=" + p.string();
-  }
-  std::vector<std::string_view> view;
-  view.reserve(std::size_t(count) + 1);
-  for (int i = 0; i < count; ++i) {
-    if (i == scan_from && !auto_preset.empty()) view.emplace_back(auto_preset);
     view.emplace_back(pairs[i]);
   }
-  if (scan_from == count && !auto_preset.empty()) view.emplace_back(auto_preset);
-  return resolved(parse(view, base));
+  return resolved(parse_options_with_default_preset(view, os::executable_dir(), base));
 }
 
 bool has_dit_adapter_tensors(const fs::path& path) {
@@ -558,6 +542,7 @@ struct RenderState {
   std::string name = "render";
   double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0;
   std::size_t dit_peak_bytes = 0;
+  std::size_t steppe_peak_bytes = 0;
   bool decode_audio = true;
 };
 
@@ -791,7 +776,8 @@ void run_steppe_upscale(h3_engine& e, RenderState& s) {
   if (e.result.video.size() != expected)
     throw std::runtime_error("steppe: source latent size mismatch before upscaling");
   const steppe::SteppeH3Info info = steppe::read_h3_video_info(so.model);
-  const std::size_t need = steppe::estimate_vram_bytes(info.config, t_in, h_in, w_in, so.spatial, so.temporal, so.temporal_window);
+  const std::size_t need = steppe::estimate_vram_bytes(info.config, t_in, h_in, w_in, so.spatial, so.temporal,
+                                                      so.temporal_window, so.temporal_context);
   e.model.arena.release();
   ensure_vram(e, need, std::size_t(512) << 20, "steppe_vram");
 
@@ -809,10 +795,20 @@ void run_steppe_upscale(h3_engine& e, RenderState& s) {
   sp.temporal_context = so.temporal_context;
 
   const steppe::SteppeH3Output up = steppe::upscale_h3_video(so.model, e.result.video, t_in, h_in, w_in, sp, e.stream);
+  s.steppe_peak_bytes =
+      std::max(s.steppe_peak_bytes, e.model.heap.mapped() + e.model.branch_heap.mapped() + up.peak_vram_bytes);
   e.result.video = std::move(up.video);
   s.request.video_t = up.t_out;
   s.request.video_h = up.h_out;
   s.request.video_w = up.w_out;
+  if (s.relay.fn) {
+    s.relay.base.frames = vae::Decoder::output_frames(up.t_out);
+    s.relay.base.width = up.w_out * 16;
+    s.relay.base.height = up.h_out * 16;
+    s.relay.base.video_t = up.t_out;
+    s.relay.base.video_h = up.h_out;
+    s.relay.base.video_w = up.w_out;
+  }
   log("steppe", std::format("{}x{}x{} -> {}x{}x{} mode={} steps={} hff={:.2f} elapsed_ms={:.1f} peak_vram_mb={:.1f} fps={:.1f}->{:.1f}",
                             t_in, h_in * 16, w_in * 16, up.t_out, up.h_out * 16, up.w_out * 16,
                             up.mode_index == 0 ? "spatiotemporal" : (up.mode_index == 1 ? "spatial" : "temporal"),
@@ -1147,7 +1143,8 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (!in.request) decode_outputs(e, s, out, out_fps);
   if (e.options.stage2.steps > 0) run_stage2(e, s, in, out);
 
-  out.peak_bytes = std::max(s.dit_peak_bytes, e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity());
+  out.peak_bytes = std::max({s.dit_peak_bytes, s.steppe_peak_bytes,
+                             e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity()});
   if (e.model.profile.residency == gpu::Residency::park) park_heaps(e);
 
   out.latent = e.result.video.empty() ? nullptr : e.result.video.data(), out.latent_floats = e.result.video.size();

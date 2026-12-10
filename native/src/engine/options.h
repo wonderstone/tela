@@ -113,6 +113,10 @@ void apply_env_defaults(Options& options);
 
 Options parse(std::span<const std::string_view> pairs, Options options = {});
 
+Options parse_options_with_default_preset(std::span<const std::string_view> pairs,
+                                          const std::filesystem::path& exe_dir = {},
+                                          const Options& base = {});
+
 void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio);
 
 }

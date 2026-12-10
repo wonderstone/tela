@@ -101,7 +101,7 @@ std::vector<float> generate_steppe_noise(std::size_t count, std::uint64_t seed, 
 
 // Conservative VRAM estimate (weights + stream + workspace) for engine heap eviction.
 std::size_t estimate_vram_bytes(const H3VideoConfig& cfg, int t_src, int h_src, int w_src, bool spatial,
-                                bool temporal, int temporal_window = 0);
+                                bool temporal, int temporal_window = 0, int temporal_context = 2);
 
 // Upscale H3 video latent [24, t_src, h_src, w_src] -> [24, t_out, h_out, w_out] on GPU.
 SteppeH3Output upscale_h3_video(const std::filesystem::path& model_path, std::span<const float> src_latent,

@@ -493,6 +493,61 @@ void test_isolation_and_batch_identity() {
                 (unsigned long long)fnv1a_bf16(out_solo));
     check_or_die(exact, "Vision segment isolation is NOT bit-identical");
   }
+
+  // 4. uniform_seg_len with non-divisible tail + trailing empty segment (D=64 Br=128 full & D=128 Br=64 causal)
+  {
+    struct UniformSpec {
+      const char* name;
+      int rows;
+      int seg_len;
+      int seg_count;
+      int qh;
+      int kvh;
+      int D;
+      flash::Mask mask;
+    };
+    const UniformSpec uspecs[] = {
+        {"uniform_tail_d64_full", 285, 130, 4, 8, 8, 64, flash::Mask::full},
+        {"uniform_tail_d128_causal", 150, 70, 3, 8, 4, 128, flash::Mask::causal},
+    };
+    for (const auto& u : uspecs) {
+      std::vector<std::int32_t> oracle_segs = {0};
+      for (int s = 0; s < u.seg_count; ++s) {
+        const int sb = std::min(u.rows, s * u.seg_len);
+        const int se = std::min(u.rows, sb + u.seg_len);
+        if (se > sb) oracle_segs.push_back(se);
+      }
+      HostCase c = make_random_case(5050 + u.D, u.rows, u.qh, u.kvh, u.D, false, flash::Norm::none, 0.f, 0, u.mask,
+                                    oracle_segs);
+      const auto oracle = run_fp64_oracle(c);
+
+      DevBuf<__nv_bfloat16> d_qkv(c.qkv.size()), d_out(std::size_t(u.rows) * u.qh * u.D);
+      d_qkv.upload(c.qkv.data(), c.qkv.size());
+      flash::Args a{};
+      a.q = d_qkv.ptr;
+      a.k = d_qkv.ptr + c.k_offset;
+      a.v = d_qkv.ptr + c.v_offset;
+      a.row_stride = c.row_stride;
+      a.head_stride = c.head_stride;
+      a.rows = u.rows;
+      a.q_heads = u.qh;
+      a.kv_heads = u.kvh;
+      a.head_dim = u.D;
+      a.mask = u.mask;
+      a.segment_count = u.seg_count;
+      a.uniform_seg_len = u.seg_len;
+      a.out = d_out.ptr;
+      flash::attend(a, nullptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+
+      std::vector<__nv_bfloat16> got(std::size_t(u.rows) * u.qh * u.D);
+      d_out.download(got.data(), got.size());
+      const auto err = per_head_rel_l2(got, oracle.data(), u.rows, u.qh, u.D);
+      std::printf("  %-26s med=%.5e max=%.5e\n", u.name, err.median, err.max);
+      check_or_die(std::isfinite(err.max) && err.max <= 1.5e-2,
+                   std::string(u.name) + " exceeded FP64 oracle bar");
+    }
+  }
 }
 
 fs::path find_repo_root() {
@@ -715,9 +770,15 @@ void run_benchmarks() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   const auto facts = gpu::read(0);
   std::printf("GPU cc=%d sms=%d smem_per_sm=%zu KB\n", facts.cc, facts.sms, facts.smem_per_sm / 1024);
+
+  if (argc > 1 && std::strcmp(argv[1], "--isolation") == 0) {
+    test_isolation_and_batch_identity();
+    std::printf("PASS: kernels_flash (isolation)\n");
+    return 0;
+  }
 
   test_builtin_oracles();
   test_isolation_and_batch_identity();

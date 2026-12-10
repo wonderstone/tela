@@ -1,4 +1,5 @@
 #include "core/log.h"
+#include "core/os.h"
 #include "core/safetensors.h"
 #include "doctor.h"
 #include "engine/media.h"
@@ -460,12 +461,17 @@ void render_request(const Cli& cli) {
     std::vector<std::string_view> sv_opts;
     sv_opts.reserve(cli.options.size());
     for (const std::string& o : cli.options) sv_opts.emplace_back(o);
-    const engine::Options opts = engine::parse(sv_opts);
+    const engine::Options opts = engine::parse_options_with_default_preset(sv_opts, os::executable_dir());
     if (opts.steppe.upscale) {
       const steppe::TargetGeometry g = steppe::compute_target_geometry(vt, vh, vw, opts.steppe.spatial, opts.steppe.temporal);
       vt = g.t_out;
       vh = g.h_out;
       vw = g.w_out;
+    }
+    if (out.latent_floats != std::size_t(24) * vt * vh * vw) {
+      throw std::runtime_error("render --request: output latent size mismatch (got " +
+                               std::to_string(out.latent_floats) + " floats, expected " +
+                               std::to_string(std::size_t(24) * vt * vh * vw) + ")");
     }
   }
   const std::vector<std::int64_t> shape = {24, vt, vh, vw};

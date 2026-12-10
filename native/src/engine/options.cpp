@@ -684,6 +684,37 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
   return options;
 }
 
+Options parse_options_with_default_preset(std::span<const std::string_view> pairs,
+                                          const std::filesystem::path& exe_dir,
+                                          const Options& base) {
+  std::size_t scan_from = 0;
+  bool has_reset = false;
+  for (std::size_t i = 0; i < pairs.size(); ++i) {
+    if (pairs[i].substr(0, pairs[i].find('=')) == "reset") {
+      has_reset = true;
+      scan_from = i + 1;
+    }
+  }
+  bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
+  for (std::size_t i = scan_from; !has_preset_or_ckpt && i < pairs.size(); ++i) {
+    const std::string_view k = pairs[i].substr(0, pairs[i].find('='));
+    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
+  }
+  std::string auto_preset;
+  if (!has_preset_or_ckpt) {
+    if (const std::filesystem::path p = find_default_preset(exe_dir); !p.empty())
+      auto_preset = "preset=" + p.string();
+  }
+  std::vector<std::string_view> view;
+  view.reserve(pairs.size() + 1);
+  for (std::size_t i = 0; i < pairs.size(); ++i) {
+    if (i == scan_from && !auto_preset.empty()) view.emplace_back(auto_preset);
+    view.emplace_back(pairs[i]);
+  }
+  if (scan_from == pairs.size() && !auto_preset.empty()) view.emplace_back(auto_preset);
+  return parse(view, base);
+}
+
 void apply_pdd_defaults(Options& options, int pdd_steps, std::span<const float> pdd_sigmas, bool has_audio) {
   if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = AudioMode::none;
   if (pdd_steps <= 1) return;

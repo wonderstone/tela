@@ -1,6 +1,7 @@
 // CPU unit tests for Stage-2 1080p refinement helpers: beta/beta57/native_flow/extend_intermediate_sigmas,
 // pack_with_geometry (partial-denoise clean_video & clean_audio), resize_frames_lanczos, and Stage-2 CLI/JSON options.
 #include "check.h"
+#include "core/os.h"
 #include "engine/options.h"
 #include "engine/pack.h"
 #include "engine/stages.h"
@@ -9,6 +10,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <vector>
@@ -254,6 +257,43 @@ int main() {
               "serve JSON forwards Steppe and fps fields cleanly: got [" + joined + "]");
       const cli::RenderJob null_neg = cli::parse_render_json(R"({"prompt":"hi","out":"/o.mp4","steppe_negative_hff":null})");
       require(null_neg.options.empty(), "JSON null leaves steppe_negative_hff at default");
+    }
+
+    // 8. --request replay preset boundary: parse_options_with_default_preset mirrors engine auto-preset + reset
+    {
+      namespace fs = std::filesystem;
+      const fs::path root = check::scratch("twostage_preset_boundary_" + std::to_string(h3::os::process_id()));
+      fs::remove_all(root);
+      fs::create_directories(root / "bin");
+      fs::create_directories(root / "presets");
+      {
+        std::ofstream(root / "presets" / "default.txt")
+            << "checkpoint=auto.safetensors\nsteppe_upscale=on\nsteppe_spatial=on\nsteppe_temporal=off\n";
+      }
+      const fs::path custom_preset = root / "custom.txt";
+      {
+        std::ofstream(custom_preset) << "checkpoint=custom.safetensors\nsteppe_upscale=off\n";
+      }
+      const fs::path exe_dir = root / "bin";
+
+      // No preset / no checkpoint -> auto-loads default.txt (including steppe_upscale=on)
+      const engine::Options auto_loaded = engine::parse_options_with_default_preset({}, exe_dir);
+      require(auto_loaded.steppe.upscale && auto_loaded.steppe.spatial && !auto_loaded.steppe.temporal,
+              "parse_options_with_default_preset loads default.txt Steppe flags");
+
+      // Explicit checkpoint skips default.txt
+      const std::vector<std::string_view> with_ckpt = {"checkpoint=explicit.safetensors"};
+      const engine::Options ckpt_only = engine::parse_options_with_default_preset(with_ckpt, exe_dir);
+      require(!ckpt_only.steppe.upscale, "explicit checkpoint suppresses auto default.txt");
+
+      // reset=on after custom preset restores default.txt auto-loading when no preset/ckpt follows reset
+      const std::string custom_arg = "preset=" + custom_preset.string();
+      const std::vector<std::string_view> reset_after_preset = {custom_arg, "reset=on"};
+      const engine::Options reset_auto = engine::parse_options_with_default_preset(reset_after_preset, exe_dir);
+      require(reset_auto.steppe.upscale && reset_auto.checkpoint == "auto.safetensors",
+              "reset=on after custom preset re-enables default.txt");
+
+      fs::remove_all(root);
     }
   });
 }

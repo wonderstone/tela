@@ -342,6 +342,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     seg_begin = s * a.uniform_seg_len;
     seg_end = min(a.rows, seg_begin + a.uniform_seg_len);
     q_local0 = (tile_idx - s * tiles_per_seg) * Br;
+    if (seg_begin >= seg_end || q_local0 >= seg_end - seg_begin) return;
   } else if (a.segments != nullptr && a.segment_count > 1) {
     if (tid == 0) {
       int acc = 0, sb = 0, se = 0, ql = -1;
