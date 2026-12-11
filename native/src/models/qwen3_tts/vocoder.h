@@ -33,9 +33,11 @@ class VocoderRunner {
 
   // Matches Qwen3TTSTokenizerV2Decoder.chunked_decode(chunk_size=300, left_context_size=25)
   // followed by (c0 > 0).sum() * 1920 truncation (or full effective_samples if trim_nonzero_c0 == true).
+  // When prefix_frames > 0 (ICL VoiceClone), frames [0, prefix_frames) provide causal left context
+  // for target frame 0 and are trimmed from the returned waveform.
   std::vector<float> decode_chunked(const Weights& weights, const std::int32_t* codes_tg, int total_frames,
                                     cudaStream_t stream, bool trim_nonzero_c0 = false,
-                                    double* out_vocoder_ms = nullptr);
+                                    double* out_vocoder_ms = nullptr, int prefix_frames = 0);
 
  private:
   void run_conv1d(const float* x_ct, const Conv1dF32& conv, int t_len, float* out_ct, cudaStream_t stream);

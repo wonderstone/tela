@@ -133,12 +133,13 @@ const ClonePromptCacheEntry* Qwen3TTS::resolve_clone_features(
   return nullptr;
 }
 
-void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len, int& out_trailing_len) {
+const ClonePromptCacheEntry* Qwen3TTS::prepare_prefill(const GenerateRequest& req,
+                                                       ClonePromptCacheEntry& clone_scratch,
+                                                       int& out_prefill_len, int& out_trailing_len) {
   const auto& cfg = weights_.cfg;
   const auto& tc = cfg.talker;
   const int H = tc.hidden_size;
 
-  ClonePromptCacheEntry clone_scratch;
   const ClonePromptCacheEntry* clone_feat = resolve_clone_features(req, clone_scratch);
   const bool icl_mode = (clone_feat != nullptr && !req.x_vector_only_mode &&
                          !req.ref_text.empty() && clone_feat->ref_frames > 0);
@@ -201,6 +202,7 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
     for (int i = 0; i < H; ++i) spk_bf16[i] = __float2bfloat16_rn(clone_feat->spk_emb[i]);
     CUDA_CHECK(cudaMemcpyAsync(ext_spk_dev_, spk_bf16.data(), std::size_t(H) * sizeof(__nv_bfloat16),
                                cudaMemcpyHostToDevice, stream_));
+    gpu::sync_setup(stream_);
   } else if (!eff_speaker.empty()) {
     spk_id = resolve_speaker_id(cfg, eff_speaker);
     if (spk_id >= 0) has_speaker = true;
@@ -362,6 +364,7 @@ void Qwen3TTS::prepare_prefill(const GenerateRequest& req, int& out_prefill_len,
   }
 
   out_prefill_len = pre_pos;
+  return clone_feat;
 }
 
 GenerateResult Qwen3TTS::synthesize(const GenerateRequest& req,
@@ -372,7 +375,10 @@ GenerateResult Qwen3TTS::synthesize(const GenerateRequest& req,
 
   int prefill_len = 0;
   int trailing_len = 0;
-  prepare_prefill(req, prefill_len, trailing_len);
+  ClonePromptCacheEntry clone_scratch;
+  const ClonePromptCacheEntry* clone_feat = prepare_prefill(req, clone_scratch, prefill_len, trailing_len);
+  const bool icl_vocoder_ctx = (clone_feat != nullptr && !req.x_vector_only_mode &&
+                                !req.ref_text.empty() && clone_feat->ref_frames > 0);
 
   SamplingOptions s = req.sampling;
   if (req.greedy) {
@@ -392,8 +398,23 @@ GenerateResult Qwen3TTS::synthesize(const GenerateRequest& req,
   out.decode_ms = tr.decode_ms;
   out.sample_rate = weights_.cfg.vocoder.output_sample_rate;
   if (out.frames > 0) {
-    out.wav = vocoder_.decode_chunked(weights_, out.codes.data(), out.frames, stream_,
-                                      /*trim_nonzero_c0=*/false, &out.vocoder_ms);
+    if (icl_vocoder_ctx) {
+      const int n_groups = weights_.cfg.talker.num_code_groups;
+      const int max_ctx = std::max(25, weights_.cfg.vocoder.sliding_window);
+      const int keep_ref = std::min(clone_feat->ref_frames, max_ctx);
+      const int ref_off = clone_feat->ref_frames - keep_ref;
+      std::vector<std::int32_t> dec_codes;
+      dec_codes.reserve(std::size_t(keep_ref + out.frames) * n_groups);
+      dec_codes.insert(dec_codes.end(),
+                       clone_feat->ref_codes.begin() + std::size_t(ref_off) * n_groups,
+                       clone_feat->ref_codes.end());
+      dec_codes.insert(dec_codes.end(), out.codes.begin(), out.codes.end());
+      out.wav = vocoder_.decode_chunked(weights_, dec_codes.data(), keep_ref + out.frames, stream_,
+                                        /*trim_nonzero_c0=*/false, &out.vocoder_ms, /*prefix_frames=*/keep_ref);
+    } else {
+      out.wav = vocoder_.decode_chunked(weights_, out.codes.data(), out.frames, stream_,
+                                        /*trim_nonzero_c0=*/false, &out.vocoder_ms);
+    }
   }
   const auto t1 = std::chrono::steady_clock::now();
   out.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -415,7 +436,10 @@ GenerateResult Qwen3TTS::synthesize_streaming(
 
   int prefill_len = 0;
   int trailing_len = 0;
-  prepare_prefill(req, prefill_len, trailing_len);
+  ClonePromptCacheEntry clone_scratch;
+  const ClonePromptCacheEntry* clone_feat = prepare_prefill(req, clone_scratch, prefill_len, trailing_len);
+  const bool icl_vocoder_ctx = (clone_feat != nullptr && !req.x_vector_only_mode &&
+                                !req.ref_text.empty() && clone_feat->ref_frames > 0);
 
   SamplingOptions s = req.sampling;
   if (req.greedy) {
@@ -431,8 +455,18 @@ GenerateResult Qwen3TTS::synthesize_streaming(
 
   std::vector<std::int32_t> stream_codes;
   std::vector<float> full_wav;
-  int emitted_frames = 0;
-  int next_trigger = std::max(2, first_chunk_frames);
+  int ref_prefix = 0;
+  if (icl_vocoder_ctx) {
+    const int max_init_ctx = std::min(std::max(left_ctx, weights_.cfg.vocoder.sliding_window),
+                                      std::max(1, max_win - std::max(2, first_chunk_frames)));
+    ref_prefix = std::min(clone_feat->ref_frames, max_init_ctx);
+    const int ref_off = clone_feat->ref_frames - ref_prefix;
+    stream_codes.insert(stream_codes.end(),
+                        clone_feat->ref_codes.begin() + std::size_t(ref_off) * n_groups,
+                        clone_feat->ref_codes.end());
+  }
+  int emitted_frames = ref_prefix;
+  int next_trigger = ref_prefix + std::max(2, first_chunk_frames);
   double voc_ms_total = 0.0;
 
   bool aborted = false;
@@ -445,7 +479,9 @@ GenerateResult Qwen3TTS::synthesize_streaming(
     }
 
     const auto c0 = std::chrono::steady_clock::now();
-    const int ctx = std::min(left_ctx, emitted_frames);
+    const int max_ctx_now = std::max(0, max_win - (total_now - emitted_frames));
+    const int desired_ctx = (ref_prefix > 0 && emitted_frames == ref_prefix) ? ref_prefix : left_ctx;
+    const int ctx = std::min({desired_ctx, emitted_frames, max_ctx_now});
     const int win_start = emitted_frames - ctx;
     const int win_frames = total_now - win_start;
     std::vector<float> win_wav = vocoder_.decode_window(
@@ -471,7 +507,7 @@ GenerateResult Qwen3TTS::synthesize_streaming(
       weights_, prefill_dev_, prefill_len, trailing_dev_, trailing_len, tts_pad, s, stream_,
       [&](int frame_idx, const std::int32_t* frame_codes) -> bool {
         stream_codes.insert(stream_codes.end(), frame_codes, frame_codes + n_groups);
-        const int total_now = frame_idx + 1;
+        const int total_now = ref_prefix + frame_idx + 1;
         if (total_now >= next_trigger) {
           if (!flush_range(total_now, /*holdback_frames=*/1, /*is_final=*/false)) return false;
           next_trigger = total_now + std::max(4, step_chunk_frames);
@@ -480,8 +516,8 @@ GenerateResult Qwen3TTS::synthesize_streaming(
       });
 
   if (!aborted) {
-    if (tr.frames > emitted_frames) {
-      flush_range(tr.frames, /*holdback_frames=*/0, /*is_final=*/true);
+    if (ref_prefix + tr.frames > emitted_frames) {
+      flush_range(ref_prefix + tr.frames, /*holdback_frames=*/0, /*is_final=*/true);
     } else if (on_chunk) {
       on_chunk(nullptr, 0, true);
     }

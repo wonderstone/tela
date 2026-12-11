@@ -265,18 +265,24 @@ std::vector<float> VocoderRunner::decode_window(const Weights& weights, const st
 
 std::vector<float> VocoderRunner::decode_chunked(const Weights& weights, const std::int32_t* codes_tg,
                                                  int total_frames, cudaStream_t stream,
-                                                 bool trim_nonzero_c0, double* out_vocoder_ms) {
+                                                 bool trim_nonzero_c0, double* out_vocoder_ms,
+                                                 int prefix_frames) {
   if (total_frames <= 0) return {};
+  const int pfx = std::clamp(prefix_frames, 0, total_frames);
+  if (pfx >= total_frames) return {};
   const auto t0 = std::chrono::steady_clock::now();
   const auto& vc = weights.cfg.vocoder;
   const int left_ctx = 25;
+  const int init_left_ctx = std::min(std::max(left_ctx, vc.sliding_window), std::max(1, max_window_frames_ - 1));
   const int chunk_size = std::max(1, max_window_frames_ - left_ctx);
 
   std::vector<float> out_wav;
-  int start = 0;
+  int start = pfx;
   while (start < total_frames) {
-    const int end = std::min(start + chunk_size, total_frames);
-    const int ctx = std::min(left_ctx, start);
+    const bool first_icl_chunk = (pfx > 0 && start == pfx);
+    const int ctx = first_icl_chunk ? std::min(init_left_ctx, start) : std::min(left_ctx, start);
+    const int cur_chunk = first_icl_chunk ? std::max(1, max_window_frames_ - ctx) : chunk_size;
+    const int end = std::min(start + cur_chunk, total_frames);
     const int win_start = start - ctx;
     const int win_len = end - win_start;
     std::vector<float> chunk_wav = decode_window(
@@ -290,7 +296,7 @@ std::vector<float> VocoderRunner::decode_chunked(const Weights& weights, const s
 
   if (trim_nonzero_c0) {
     std::size_t nonzero = 0;
-    for (int f = 0; f < total_frames; ++f) {
+    for (int f = pfx; f < total_frames; ++f) {
       if (codes_tg[std::size_t(f) * vc.num_quantizers] > 0) ++nonzero;
     }
     const std::size_t max_len = nonzero * std::size_t(vc.decode_upsample_rate);

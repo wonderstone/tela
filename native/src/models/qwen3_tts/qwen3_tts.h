@@ -99,7 +99,8 @@ class Qwen3TTS {
 
  private:
   void init_buffers();
-  void prepare_prefill(const GenerateRequest& req, int& out_prefill_len, int& out_trailing_len);
+  const ClonePromptCacheEntry* prepare_prefill(const GenerateRequest& req, ClonePromptCacheEntry& clone_scratch,
+                                               int& out_prefill_len, int& out_trailing_len);
   const ClonePromptCacheEntry* resolve_clone_features(
       const GenerateRequest& req, ClonePromptCacheEntry& scratch);
 

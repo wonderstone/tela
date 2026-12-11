@@ -122,6 +122,20 @@ int main() {
     std::printf("  clone ICL: frames=%d wav=%zu total=%.1fms\n",
                 icl_res.frames, icl_res.wav.size(), icl_res.total_ms);
     check::require(icl_res.frames > 0 && !icl_res.wav.empty(), "ICL VoiceClone failed");
+    const std::size_t exp_samples = std::size_t(icl_res.frames) * 1920 - 555;
+    check::require(icl_res.wav.size() == exp_samples,
+                   "ICL prefixed vocoder decode sample count mismatch");
+    for (float v : icl_res.wav) check::require(std::isfinite(v), "ICL wav contains non-finite sample");
+
+    // Repeated ICL synthesis with identical seed must be bit-identical
+    const auto icl_res2 = base_tts.synthesize(icl_req);
+    check::require(icl_res2.wav.size() == icl_res.wav.size() && icl_res2.wav == icl_res.wav,
+                   "ICL repeated synthesis with same seed drifted");
+
+    // Streaming ICL synthesis with ref_codes left context must match frame/sample count
+    const auto icl_stream = base_tts.synthesize_streaming(icl_req, nullptr, 12, 24);
+    check::require(icl_stream.frames == icl_res.frames && icl_stream.wav.size() == icl_res.wav.size(),
+                   "ICL streaming wav length mismatch vs non-streaming");
 
     h3::qwen3_tts::GenerateRequest xv_req = icl_req;
     xv_req.x_vector_only_mode = true;
