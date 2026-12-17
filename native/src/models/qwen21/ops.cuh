@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels/linear/linear.h"
+#include "models/qwen21/cap_step.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -53,6 +54,16 @@ void euler_step_bf16(__nv_bfloat16* x, const __nv_bfloat16* v, float dt, std::si
 // CFG combine: out[i] = uncond[i] + cfg * (cond[i] - uncond[i]).
 void cfg_combine_bf16(const __nv_bfloat16* uncond, const __nv_bfloat16* cond, __nv_bfloat16* out,
                       float cfg_scale, std::size_t n, cudaStream_t stream);
+
+struct CapBuffers {
+  int hw, count;
+  float *src, *anchor, *mask, *lambda, *state, *v_src, *v_tar;
+  __nv_bfloat16 *ref, *target, *cond, *uncond;
+};
+
+void cap_inputs(CapBuffers b, cap::Step step, const float* eps, cudaStream_t stream);
+void cap_velocity(const CapBuffers& b, float cfg, float* velocity, cudaStream_t stream);
+void cap_update(CapBuffers b, cap::Step step, const float* eps, cudaStream_t stream);
 
 // Pack first `prefix_rows` rows of K [total_rows, heads*128] and V [total_rows, heads*128]
 // into planar [2, heads, prefix_rows, 128] for flash::attend prefix input.
