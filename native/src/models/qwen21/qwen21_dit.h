@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "kernels/linear/linear.h"
+#include "models/qwen21/cap.h"
 #include "models/qwen21/qwen21_lora.h"
 
 #include <cuda_bf16.h>
@@ -87,6 +88,16 @@ struct BlockWeights {
   linear::Weight mlp_out{};
 };
 
+struct CapStats {
+  double prefix_ms = 0, steps_ms = 0;
+  int forwards = 0;
+};
+
+struct CapContext {
+  std::span<const __nv_bfloat16> states;
+  int rows = 0;
+};
+
 struct Qwen21DiT {
   Config cfg{};
   linear::Format block_format = linear::Format::bf16;
@@ -126,6 +137,11 @@ struct Qwen21DiT {
                       const PrefixCache& cache, const SequencePlan& plan,
                       __nv_bfloat16* out_nchw, cudaStream_t stream,
                       const LoraStack* lora = nullptr);
+
+  // Host FP32 NCHW, with spatial mask and optional unified lambda map.
+  CapStats sample_cap(std::span<float> anchor, std::span<const float> src, int h, int w,
+                      std::span<const float> mask, std::span<const float> lambda, const cap::Options& opt,
+                      CapContext source, CapContext target, CapContext empty, cudaStream_t stream);
 
   // Full FlowMatch Euler sampling loop (supports CFG when cfg_scale > 1.0 and uncond_context != nullptr).
   // `x_nchw` starts as initial standard normal noise [64, target_h, target_w] and is updated in-place to final latent.

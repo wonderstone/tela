@@ -770,6 +770,112 @@ void Qwen21DiT::forward_target(const __nv_bfloat16* x_nchw, int target_h, int ta
   ops::nhwc_to_nchw_bf16(x_nhwc, out_nchw, cfg.out_channels, hw, stream);
 }
 
+namespace {
+
+struct CapPrefix {
+  CapContext context;
+  PrefixCache cache{};
+  SequencePlan plan{};
+
+  void build(Qwen21DiT& dit, __nv_bfloat16* text, int h, int w, cudaStream_t stream) {
+    if (context.rows <= 0 || context.states.size() != std::size_t(context.rows) * dit.cfg.inner_dim)
+      throw std::invalid_argument("cap_ti2i: missing or invalid text context");
+    upload_bytes(text, context.states.data(), context.states.size_bytes(), stream);
+    dit.build_prefix_cache(text, context.rows, {}, {}, h, w, cache, plan, stream);
+  }
+};
+
+ops::CapBuffers allocate_cap(Bump& arena, int hw, bool fresh, bool use_source, bool use_cfg) {
+  const int n = 64 * hw;
+  ops::CapBuffers b{};
+  b.hw = hw;
+  b.count = n;
+  b.src = arena.alloc<float>(n);
+  b.anchor = arena.alloc<float>(n);
+  b.mask = arena.alloc<float>(hw);
+  if (!fresh) b.lambda = arena.alloc<float>(hw);
+  b.state = arena.alloc<float>(n);
+  if (use_source) {
+    b.v_src = arena.alloc<float>(n);
+    b.ref = arena.alloc<__nv_bfloat16>(n);
+  }
+  b.v_tar = arena.alloc<float>(n);
+  b.target = arena.alloc<__nv_bfloat16>(n);
+  b.cond = arena.alloc<__nv_bfloat16>(n);
+  if (use_cfg) b.uncond = arena.alloc<__nv_bfloat16>(n);
+  return b;
+}
+
+}  // namespace
+
+CapStats Qwen21DiT::sample_cap(std::span<float> anchor, std::span<const float> src, int h, int w,
+                               std::span<const float> mask, std::span<const float> lambda, const cap::Options& opt,
+                               CapContext source, CapContext target, CapContext empty, cudaStream_t stream) {
+  opt.validate();
+  const bool fresh = opt.mode == cap::Mode::flowedit_fresh;
+  if (!loaded() || block_format != linear::Format::int8 || opt.mode == cap::Mode::code_only ||
+      opt.start_step == opt.steps || h <= 0 || w <= 0 || h > 128 || w > 128 ||
+      mask.size() != std::size_t(h) * w || (!fresh && lambda.size() != mask.size()) ||
+      src.size() != 64 * mask.size() || anchor.size() != src.size())
+    throw std::invalid_argument("cap_ti2i: invalid INT8 sampling inputs");
+
+  const bool use_source = cap::needs_source(opt.mode, lambda);
+  const bool use_cfg = opt.needs_cfg();
+  CapStats stats;
+  const auto sigmas = make_sigmas(opt.steps, h, w);
+  const auto noise = cap::make_noise(opt, src.size());
+  const auto layout = [&](Bump& mem) {
+    return std::pair{allocate_cap(mem, h * w, fresh, use_source, use_cfg), mem.alloc<float>(noise.size())};
+  };
+  Bump size = Bump::measure();
+  layout(size);
+  Arena arena;
+  arena.resize(size.bytes());
+  Bump mem = Bump::over(arena.at(0), arena.capacity());
+  const auto [b, eps] = layout(mem);
+  upload_bytes(b.src, src.data(), src.size_bytes(), stream);
+  upload_bytes(b.anchor, anchor.data(), anchor.size_bytes(), stream);
+  upload_bytes(b.mask, mask.data(), mask.size_bytes(), stream);
+  if (!fresh) upload_bytes(b.lambda, lambda.data(), lambda.size_bytes(), stream);
+  upload_bytes(eps, noise.data(), noise.size() * sizeof(float), stream);
+
+  using Clock = std::chrono::steady_clock;
+  const auto t0 = Clock::now();
+  CapPrefix src_prefix{source}, tar_prefix{target}, uncond{empty};
+  Arena text;
+  text.resize(std::max({source.states.size_bytes(), target.states.size_bytes(), empty.states.size_bytes()}));
+  auto* d_text = reinterpret_cast<__nv_bfloat16*>(text.at(0));
+  if (use_source) src_prefix.build(*this, d_text, h, w, stream);
+  tar_prefix.build(*this, d_text, h, w, stream);
+  if (use_cfg) uncond.build(*this, d_text, h, w, stream);
+  gpu::sync_setup(stream);
+  const auto t1 = Clock::now();
+  stats.prefix_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  auto velocity = [&](const __nv_bfloat16* input, const CapPrefix& prefix, float sigma, float scale, float* out) {
+    forward_target(input, h, w, sigma, prefix.cache, prefix.plan, b.cond, stream);
+    ++stats.forwards;
+    if (scale != 1.f) {
+      if (uncond.cache.prefix_len <= 0) throw std::invalid_argument("cap_ti2i: missing unconditional cache");
+      forward_target(input, h, w, sigma, uncond.cache, uncond.plan, b.uncond, stream);
+      ++stats.forwards;
+    }
+    ops::cap_velocity(b, scale, out, stream);
+  };
+  for (int i = opt.start_step; i < opt.steps; ++i) {
+    const cap::Step step{sigmas[i], sigmas[i + 1], fresh, i == opt.start_step, opt.is_local};
+    const float* draw = eps + (fresh ? (i - opt.start_step) * src.size() : 0);
+    ops::cap_inputs(b, step, draw, stream);
+    if (use_source) velocity(b.ref, src_prefix, step.sigma, opt.src_cfg, b.v_src);
+    velocity(b.target, tar_prefix, step.sigma, opt.tar_cfg, b.v_tar);
+    ops::cap_update(b, step, draw, stream);
+  }
+  CUDA_CHECK(cudaMemcpyAsync(anchor.data(), b.state, anchor.size_bytes(), cudaMemcpyDeviceToHost, stream));
+  gpu::sync_download(stream);
+  stats.steps_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+  return stats;
+}
+
 void Qwen21DiT::sample_euler(__nv_bfloat16* x_nchw, int target_h, int target_w,
                              const __nv_bfloat16* cond_context, int cond_len,
                              const std::vector<RefLatentView>& cond_refs, const std::vector<int>& cond_slots,

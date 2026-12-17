@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
 #include "gpu/profile.h"
@@ -19,8 +20,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -107,14 +110,14 @@ std::pair<int, int> fit_ref_dimensions(int w, int h) {
 }
 
 
-bool is_dit_bf16_checkpoint(const std::filesystem::path& p) {
+Dtype dit_dtype(const std::filesystem::path& p) {
   const Safetensors st(p);
   const std::string pfx = st.has("img_in.weight") ? "" : "model.diffusion_model.";
   const std::string probe = pfx + "transformer_blocks.0.attn.to_q.weight";
   if (!st.has(probe)) {
     throw std::invalid_argument("qwen21 generate: checkpoint missing " + probe);
   }
-  return st.at(probe).dtype == Dtype::bf16;
+  return st.at(probe).dtype;
 }
 
 std::filesystem::path validate_safe_path(const std::filesystem::path& raw,
@@ -268,9 +271,246 @@ nlohmann::json qwen21_unload(Qwen21Server& srv, int device) {
   return {{"ok", true}, {"unloaded", true}, {"vram_free_mb", free_mb}, {"vram_total_mb", total_mb}};
 }
 
+namespace {
+
+namespace cap = qwen21_dit::cap;
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+
+void validate_dimensions(int width, int height) {
+  if (width < 512 || width > 2048 || height < 512 || height > 2048 || (width % 32) != 0 || (height % 32) != 0) {
+    throw std::invalid_argument("qwen21 generate: width/height must be 512..2048 multiples of 32");
+  }
+  if (width == 1536 && height == 1024) {
+    throw std::invalid_argument("qwen21 generate: 1536x1024 is disallowed (LI-32)");
+  }
+}
+
+int cap_integer(const Json& in, const char* key, int fallback) {
+  if (!in.contains(key)) return fallback;
+  const auto& v = in.at(key);
+  if (!v.is_number_integer() || v < 0 || v > std::numeric_limits<int>::max())
+    throw std::invalid_argument(std::string("cap_ti2i: expected nonnegative integer for ") + key);
+  return v.get<int>();
+}
+
+cap::Options parse_cap(const Json& in) {
+  cap::Options opt;
+  const auto mode = in.at("mode").get<std::string>();
+  if (mode == "flowedit_fresh") opt.mode = cap::Mode::flowedit_fresh;
+  else if (mode == "unified_lambda") opt.mode = cap::Mode::unified_lambda;
+  else if (mode == "code_only") opt.mode = cap::Mode::code_only;
+  else throw std::invalid_argument("cap_ti2i: unsupported mode");
+  opt.steps = cap_integer(in, "steps", opt.steps);
+  opt.start_step = cap_integer(in, "start_step", opt.start_step);
+  for (const auto* key : {"beta", "lam", "src_cfg", "tar_cfg"}) {
+    if (in.contains(key) && !in.at(key).is_number())
+      throw std::invalid_argument(std::string("cap_ti2i: expected number for ") + key);
+  }
+  opt.beta = in.value("beta", opt.beta);
+  opt.lam = in.value("lam", opt.lam);
+  opt.src_cfg = in.value("src_cfg", opt.src_cfg);
+  opt.tar_cfg = in.value("tar_cfg", opt.tar_cfg);
+  opt.is_local = in.value("is_local", opt.is_local);
+  if (in.contains("seed") && !in.at("seed").is_number_unsigned())
+    throw std::invalid_argument("cap_ti2i: seed must be an unsigned integer");
+  opt.seed = in.value("seed", opt.seed);
+  opt.validate();
+  return opt;
+}
+
+struct CapImages {
+  fs::path draft_path, output_path;
+  engine::Picture src, draft;
+  std::vector<float> mask, face;
+  bool all_white = false;
+};
+
+CapImages read_cap_images(const Json& req, const Qwen21ServeConfig& cfg, bool local) {
+  const auto& in = req.at("inputs");
+  auto input = [&](const char* key) {
+    return validate_safe_path(in.at(key).get<std::string>(), cfg.allowed_roots, true, key);
+  };
+  CapImages images;
+  const auto src_path = input("src_image");
+  images.draft_path = input("draft_image");
+  const auto mask_path = input("mask_image");
+  const auto face_path = in.contains("face_lam_image") ? input("face_lam_image") : fs::path{};
+  images.output_path = validate_safe_path(req.at("output_path").get<std::string>(), cfg.allowed_roots, false, "output_path");
+  if (parse::ascii_lower(images.draft_path.extension().string()) != ".png" ||
+      parse::ascii_lower(images.output_path.extension().string()) != ".png")
+    throw std::invalid_argument("cap_ti2i: draft_image and output_path must be .png");
+
+  images.src = engine::read_picture(src_path);
+  const int w = images.src.width, h = images.src.height;
+  validate_dimensions(w, h);
+  if (cap_integer(in, "width", w) != w || cap_integer(in, "height", h) != h)
+    throw std::invalid_argument("cap_ti2i: requested dimensions must match src_image");
+  auto read = [&](const fs::path& path, const char* label) {
+    auto pic = engine::read_picture(path);
+    if (pic.width != w || pic.height != h)
+      throw std::invalid_argument(std::string("cap_ti2i: dimensions must match src_image for ") + label);
+    return pic;
+  };
+  images.draft = read(images.draft_path, "draft_image");
+  auto gray = [&](const fs::path& path, const char* label) {
+    const auto pic = read(path, label);
+    std::vector<std::uint8_t> pixels(std::size_t(w) * h);
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+      pixels[i] = pic.rgb[3 * i];
+      if (pixels[i] != pic.rgb[3 * i + 1] || pixels[i] != pic.rgb[3 * i + 2])
+        throw std::invalid_argument(std::string("cap_ti2i: grayscale required for ") + label);
+    }
+    return pixels;
+  };
+  const auto mask = gray(mask_path, "mask_image");
+  images.all_white = std::all_of(mask.begin(), mask.end(), [](auto p) { return p == 255; });
+  const int lh = h / qwen21_vae::downscale, lw = w / qwen21_vae::downscale;
+  if (local) images.mask = cap::pool(mask, h, w, lh, lw, cap::Pool::maximum);
+  else images.mask.assign(std::size_t(lh) * lw, 1.f);
+  if (!face_path.empty())
+    images.face = cap::pool(gray(face_path, "face_lam_image"), h, w, lh, lw, cap::Pool::average);
+  return images;
+}
+
+void write_cap(const CapImages& images, const std::vector<std::uint8_t>& rgb, bool copy) {
+  const auto& out = images.output_path;
+  if (copy && fs::exists(out) && fs::equivalent(images.draft_path, out)) return;
+  if (out.has_parent_path()) fs::create_directories(out.parent_path());
+  const auto dir = out.parent_path() / (".cap-" + std::to_string(Clock::now().time_since_epoch().count()));
+  if (!fs::create_directory(dir)) throw std::runtime_error("cap_ti2i: cannot stage output");
+  const auto tmp = dir / "output.png";
+  try {
+    if (copy) {
+      fs::copy_file(images.draft_path, tmp);
+    } else {
+      h3_outputs view{};
+      view.frames = rgb.data();
+      view.frame_count = 1;
+      view.width = images.src.width;
+      view.height = images.src.height;
+      engine::write_image(view, tmp);
+    }
+    fs::rename(tmp, out);
+  } catch (...) {
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    fs::remove(dir, ec);
+    throw;
+  }
+  fs::remove(dir);
+}
+
+struct CapTimings {
+  double dit_load = 0, vae_encode = 0, te_load = 0, te_encode = 0, vae_decode = 0;
+  qwen21_dit::CapStats dit;
+};
+
+void sync_cap_model(Qwen21Server& srv, const fs::path& path, bool sampling, CapTimings& times) {
+  srv.lora.clear();
+  srv.loaded_lora_key.clear();
+  if (srv.loaded_dit_path != path || !srv.dit.loaded()) {
+    srv.dit.unload();
+    srv.loaded_dit_path.clear();
+    if (sampling) {
+      const auto t0 = Clock::now();
+      srv.dit.load(path, srv.stream);
+      srv.loaded_dit_path = path;
+      times.dit_load = ms_since(t0);
+    }
+  }
+  if (srv.dit.loaded() && srv.dit.block_format != linear::Format::int8)
+    throw std::invalid_argument("cap_ti2i: Phase 1 requires an INT8 DiT");
+  if (!srv.vae) srv.vae = qwen21_vae::open(srv.cfg.vae_path);
+}
+
+std::vector<std::uint8_t> render_cap(Qwen21Server& srv, const CapImages& images, const cap::Options& opt,
+                                     const std::string& prompt_src, const std::string& prompt_tar, CapTimings& times) {
+  const int h = images.src.height / qwen21_vae::downscale, w = images.src.width / qwen21_vae::downscale;
+  auto encode = [&](const engine::Picture& pic) {
+    const auto hwc = qwen21_vae::encode_rgb_u8(*srv.vae, pic.rgb.data(), pic.height, pic.width, srv.stream, true);
+    return cap::transpose(hwc, h * w, qwen21_vae::latent_channels);
+  };
+  const auto t0 = Clock::now();
+  const auto src = encode(images.src);
+  auto anchor = encode(images.draft);
+  times.vae_encode = ms_since(t0);
+  cap::init_anchor(anchor, src, images.mask, opt);
+  if (opt.start_step < opt.steps) {
+    if (!srv.te) {
+      const auto t1 = Clock::now();
+      srv.te = text_encoder::open(srv.cfg.te_path, srv.cfg.tok_dir);
+      times.te_load = ms_since(t1);
+    }
+    const auto t2 = Clock::now();
+    const auto source = text_encoder::encode_qwen21(*srv.te, prompt_src, {}, srv.stream, false);
+    const auto target = text_encoder::encode_qwen21(*srv.te, prompt_tar, {}, srv.stream, false);
+    text_encoder::Qwen21Encoded empty;
+    if (opt.needs_cfg()) empty = text_encoder::encode_qwen21(*srv.te, "", {}, srv.stream, false);
+    times.te_encode = ms_since(t2);
+    std::vector<float> lambda;
+    if (opt.mode == cap::Mode::unified_lambda) lambda = cap::lambda_map(images.mask, images.face, opt.lam);
+    times.dit = srv.dit.sample_cap(anchor, src, h, w, images.mask, lambda, opt,
+                                   {source.states, source.rows}, {target.states, target.rows},
+                                   {empty.states, empty.rows}, srv.stream);
+  }
+  const auto hwc = cap::transpose(anchor, qwen21_vae::latent_channels, h * w);
+  const auto t3 = Clock::now();
+  const auto rgba = qwen21_vae::decode_rgba(*srv.vae, hwc.data(), h, w, srv.stream, true);
+  times.vae_decode = ms_since(t3);
+  return qwen21_vae::rgba_f32_to_rgb_u8(rgba.data(), images.src.height, images.src.width);
+}
+
+Json cap_ti2i(Qwen21Server& srv, const Json& req, int device, Clock::time_point start) {
+  if (req.value("backbone", "") != "qwen21")
+    throw std::invalid_argument("cap_ti2i: Phase 1 supports only backbone=qwen21");
+  const auto scope = req.value("content_scope", "private");
+  if (scope != "private" && scope != "normal") throw std::invalid_argument("cap_ti2i: invalid content_scope");
+  if (req.value("dit_format", "int8") != "int8" || (req.contains("loras") && !req.at("loras").empty()))
+    throw std::invalid_argument("cap_ti2i: Phase 1 requires an INT8 DiT without LoRAs");
+  const auto& in = req.at("inputs");
+  const auto opt = parse_cap(in);
+  const auto prompt_src = in.value("prompt_src", "");
+  const auto prompt_tar = in.value("prompt_tar", "");
+  const auto dit_path = validate_safe_path(req.value("dit_path", srv.cfg.dit_path.string()),
+                                           srv.cfg.allowed_roots, true, "dit_path");
+  if (dit_dtype(dit_path) != Dtype::i8) throw std::invalid_argument("cap_ti2i: Phase 1 requires an INT8 DiT");
+  const auto images = read_cap_images(req, srv.cfg, opt.is_local);
+  const bool copy = opt.copy_draft(images.all_white);
+  const int active = copy ? 0 : opt.steps - opt.start_step;
+  CapTimings times;
+  std::lock_guard<std::mutex> lock(srv.mu);
+  std::vector<std::uint8_t> rgb;
+  if (!copy) {
+    CUDA_CHECK(cudaSetDevice(device));
+    sync_cap_model(srv, dit_path, active > 0, times);
+    rgb = render_cap(srv, images, opt, prompt_src, prompt_tar, times);
+  }
+  write_cap(images, rgb, copy);
+  srv.renders.fetch_add(1, std::memory_order_relaxed);
+  const double wall_ms = ms_since(start);
+  std::fprintf(stderr, "[tela:perf] operation=cap_ti2i active_steps=%d forwards=%d copy=%d "
+                       "prefix_ms=%.2f steps_ms=%.2f total_ms=%.2f\n",
+               active, times.dit.forwards, int(copy), times.dit.prefix_ms, times.dit.steps_ms, wall_ms);
+  return {{"ok", true}, {"operation", "cap_ti2i"}, {"backbone", "qwen21"}, {"content_scope", scope},
+          {"out", images.output_path.string()}, {"output_path", images.output_path.string()},
+          {"width", images.src.width}, {"height", images.src.height}, {"mode", in.at("mode")},
+          {"steps", opt.steps}, {"start_step", opt.start_step}, {"active_steps", active}, {"seed", opt.seed},
+          {"dit_format", "int8"}, {"copied_draft", copy}, {"dit_forwards", times.dit.forwards},
+          {"timings_ms", {{"wall", wall_ms}, {"te_load", times.te_load}, {"te_encode", times.te_encode},
+                          {"vae_encode", times.vae_encode}, {"dit_load", times.dit_load}, {"dit_prefix", times.dit.prefix_ms},
+                          {"dit_steps", times.dit.steps_ms}, {"dit_per_step", active ? times.dit.steps_ms / active : 0.0},
+                          {"vae_decode", times.vae_decode}}}};
+}
+
+}  // namespace
+
 nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, int device) {
   const auto wall_t0 = Clock::now();
   const auto req = nlohmann::json::parse(body_json);
+  const auto operation = req.value("operation", "generate");
+  if (operation == "cap_ti2i") return cap_ti2i(srv, req, device, wall_t0);
+  if (operation != "generate") throw std::invalid_argument("qwen21: unknown operation");
   const std::string prompt = req.value("prompt", "");
   if (prompt.empty()) throw std::invalid_argument("qwen21 generate: prompt must be non-empty");
   const std::string neg_prompt = req.value("negative_prompt", "");
@@ -280,12 +520,7 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
 
   const int width = req.value("width", 1024);
   const int height = req.value("height", 1024);
-  if (width < 512 || width > 2048 || height < 512 || height > 2048 || (width % 32) != 0 || (height % 32) != 0) {
-    throw std::invalid_argument("qwen21 generate: width/height must be 512..2048 multiples of 32");
-  }
-  if (width == 1536 && height == 1024) {
-    throw std::invalid_argument("qwen21 generate: 1536x1024 is disallowed (LI-32)");
-  }
+  validate_dimensions(width, height);
 
   const int steps = req.value("steps", 8);
   if (steps < 1 || steps > 60) throw std::invalid_argument("qwen21 generate: steps must be 1..60");
@@ -317,7 +552,7 @@ nlohmann::json qwen21_generate(Qwen21Server& srv, const std::string& body_json, 
       req.contains("dit_path") ? std::filesystem::path(req.at("dit_path").get<std::string>()) : srv.cfg.dit_path;
   if (raw_dit.empty()) throw std::invalid_argument("qwen21 generate: dit_path is not configured");
   const std::filesystem::path dit_path = validate_safe_path(raw_dit, srv.cfg.allowed_roots, true, "dit_path");
-  const bool target_is_bf16 = is_dit_bf16_checkpoint(dit_path);
+  const bool target_is_bf16 = dit_dtype(dit_path) == Dtype::bf16;
 
   // Load reference images on CPU before locking GPU
   std::vector<engine::Picture> ref_pics;

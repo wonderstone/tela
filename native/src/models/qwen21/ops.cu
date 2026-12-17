@@ -414,6 +414,32 @@ __global__ void cfg_combine_kernel(const __nv_bfloat16* __restrict__ uncond,
   out[i] = __float2bfloat16_rn(u + cfg_scale * (c - u));
 }
 
+__global__ void cap_inputs_kernel(CapBuffers b, cap::Step step, const float* __restrict__ eps) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= b.count) return;
+  if (step.first) b.state[i] = step.initial(b.anchor[i], eps[i]);
+  const float ref = step.reference(b.src[i], b.anchor[i], eps[i]);
+  if (b.ref) b.ref[i] = __float2bfloat16_rn(ref);
+  b.target[i] = __float2bfloat16_rn(step.target(b.state[i], ref, b.anchor[i]));
+}
+
+__global__ void cap_velocity_kernel(const __nv_bfloat16* __restrict__ cond,
+                                    const __nv_bfloat16* __restrict__ uncond,
+                                    float cfg, float* __restrict__ velocity, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const float u = cfg == 1.f ? 0.f : __bfloat162float(uncond[i]);
+  velocity[i] = cap::guide(__bfloat162float(cond[i]), u, cfg);
+}
+
+__global__ void cap_update_kernel(CapBuffers b, cap::Step step, const float* __restrict__ eps) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= b.count) return;
+  const int p = i % b.hw;
+  b.state[i] = step.advance(b.state[i], b.src[i], eps[i], b.mask[p], b.lambda ? b.lambda[p] : 0.f,
+                            b.v_src ? b.v_src[i] : 0.f, b.v_tar[i]);
+}
+
 __global__ void pack_kv_prefix_128_kernel(const __nv_bfloat16* __restrict__ k,
                                           const __nv_bfloat16* __restrict__ v,
                                           __nv_bfloat16* __restrict__ dst_planar,
@@ -532,6 +558,22 @@ void cfg_combine_bf16(const __nv_bfloat16* uncond, const __nv_bfloat16* cond, __
                       float cfg_scale, std::size_t n, cudaStream_t stream) {
   if (n == 0) return;
   cfg_combine_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(uncond, cond, out, cfg_scale, n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void cap_inputs(CapBuffers b, cap::Step step, const float* eps, cudaStream_t stream) {
+  cap_inputs_kernel<<<blocks_for(b.count, 256), 256, 0, stream>>>(b, step, eps);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void cap_velocity(const CapBuffers& b, float cfg, float* velocity, cudaStream_t stream) {
+  if (cfg != 1.f && !b.uncond) throw std::invalid_argument("cap_ti2i: missing unconditional velocity");
+  cap_velocity_kernel<<<blocks_for(b.count, 256), 256, 0, stream>>>(b.cond, b.uncond, cfg, velocity, b.count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void cap_update(CapBuffers b, cap::Step step, const float* eps, cudaStream_t stream) {
+  cap_update_kernel<<<blocks_for(b.count, 256), 256, 0, stream>>>(b, step, eps);
   CUDA_CHECK(cudaGetLastError());
 }
 
