@@ -645,8 +645,8 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   if (windows.empty()) throw std::runtime_error("sampler: render_windowed requires at least one window");
   if (base.cfg_scale > 1.0f)
     throw std::runtime_error("sampler: render_windowed does not support CFG (--cfg > 1.0); use --cfg 1.0 or increase --window-frames");
-  if (!base.dwd_adapter.empty())
-    throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  if (base.dwd_decode && !base.dwd_adapter.empty())
+    throw std::runtime_error("sampler: render_windowed does not support DWD decoding; use --dwd-decode off or increase --window-frames");
   if (int(base.sigmas.size()) - 1 < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 
   RestoreReblock restore_reblock{model.plan.reblock_cache, std::move(model.plan.reblock_cache), {}, stream};

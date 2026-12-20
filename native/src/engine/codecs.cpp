@@ -691,23 +691,30 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                                          bool force_audio_decode) const {
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
-  std::size_t need = impl_->use_image_vae(t)
-                         ? impl_->ensure_image_dec().scratch_bytes(h, w)
-                         : impl_->ensure_video_dec().scratch_bytes(t, h, w);
-  if ((audio_mode == AudioMode::generate || force_audio_decode) && audio_t > 0)
-    need = std::max(need, audio_vae::decode_scratch_bytes(impl_->ensure_audio_dec(), audio_t));
-  return need;
+  const std::size_t video_need = impl_->use_image_vae(t)
+                                   ? impl_->ensure_image_dec().scratch_bytes(h, w)
+                                   : impl_->ensure_video_dec().scratch_bytes(t, h, w);
+  return std::max(video_need, audio_decode_scratch_bytes(audio_t, audio_mode, force_audio_decode));
+}
+
+std::size_t Codecs::audio_decode_scratch_bytes(int audio_t, AudioMode mode, bool force_audio_decode) const {
+  if (audio_t <= 0 || (mode != AudioMode::generate && !force_audio_decode)) return 0;
+  return audio_vae::decode_scratch_bytes(impl_->ensure_audio_dec(), audio_t);
 }
 
 Decoded Codecs::decode(const model::Result& result, const model::Request& request, const h3_inputs& in,
                        const Geometry& g, Arena& arena, cudaStream_t stream, AudioMode audio_mode,
-                       double output_fps) const {
+                       double output_fps, bool decode_video) const {
   const double fps = output_fps > 0.0 ? output_fps : 24.0;
   impl_->release_text_scratch();
   impl_->release_transient_video_enc();
   Decoded out;
   out.fps = fps;
-  if (!result.dwd_frames.empty()) {
+  if (!decode_video) {
+    out.frame_count = vae::Decoder::output_frames(request.video_t);
+    out.width = request.video_w * 16;
+    out.height = request.video_h * 16;
+  } else if (!result.dwd_frames.empty()) {
     out.frame_count = result.dwd_frame_count;
     out.width = result.dwd_width;
     out.height = result.dwd_height;

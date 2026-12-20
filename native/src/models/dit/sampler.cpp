@@ -610,12 +610,12 @@ PreparedLayout size_dit_buffers(Model& model, const Request& request, const plan
   return {attn_prefix_bytes, h1_bytes, codes_qkv_bytes, refiner_stage_bytes(model, text), floats, steps, has_mask};
 }
 
-void allocate_dit_heap(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
+void allocate_dit_heap(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes, bool has_dwd,
                        const PreparedLayout& pl, Slots& slots, cudaStream_t stream) {
   Buffers& b = model.buffers;
   const std::size_t dit_peak = slots.peak() + round_up(pl.ref_stage_bytes, std::size_t(256));
   const std::size_t extra_vram =
-      cfg_vram_bytes(request, attention, pl.steps, pl.floats) + dwd_capture_bytes(request.layout, !request.dwd_adapter.empty());
+      cfg_vram_bytes(request, attention, pl.steps, pl.floats) + dwd_capture_bytes(request.layout, has_dwd);
   std::size_t free_vram = 0, total_vram = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
   const std::size_t hw_budget_bytes = free_vram + model.arena.capacity() + model.heap.mapped();
@@ -692,29 +692,27 @@ void allocate_dit_heap(Model& model, const Request& request, const plan::Setting
   if (!pl.has_mask) b.latents.mask = nullptr;
 }
 
+void prepare_dit(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
+                 bool has_dwd, cudaStream_t stream) {
+  Slots slots;
+  const PreparedLayout pl = size_dit_buffers(model, request, attention, slots);
+  allocate_dit_heap(model, request, attention, stage_bytes, has_dwd, pl, slots, stream);
+}
+
 void init_sampler_state(Model& model, const Request& request, const RenderExtra& extra, const plan::Settings& attention,
                         StepKind step_kind, bool has_cfg, int text_u, bool has_dwd, CfgState& cfg, cudaStream_t stream) {
   const int steps = int(request.sigmas.size()) - 1;
   const bool cfg_unsized = has_cfg && (!has_request_cfg(request) ||
                                        request.layout_uncond.rows != extra.layout_uncond->rows ||
                                        int(request.text_uncond.size() / text_dim) != text_u);
-  bool dwd_unsized = false;
-  if (has_dwd && request.dwd_adapter.empty()) {
-    const std::size_t need_dwd = dwd_capture_bytes(request.layout, true);
-    std::size_t free_b = 0, total_b = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-    dwd_unsized = free_b < need_dwd + (std::size_t(256) << 20);
-  }
-  if (cfg_unsized || dwd_unsized) {
+  if (cfg_unsized) {
     Request sized = request;
-    if (has_cfg) {
-      sized.cfg_scale = extra.cfg_scale;
-      sized.layout_uncond = *extra.layout_uncond;
-      sized.text_uncond.assign(extra.text_uncond.begin(), extra.text_uncond.end());
-    }
-    if (has_dwd && sized.dwd_adapter.empty())
-      sized.dwd_adapter = extra.dwd_adapter.empty() ? std::filesystem::path("dwd") : extra.dwd_adapter;
-    prepare(model, sized, attention, 0, stream);
+    sized.cfg_scale = extra.cfg_scale;
+    sized.layout_uncond = *extra.layout_uncond;
+    sized.text_uncond.assign(extra.text_uncond.begin(), extra.text_uncond.end());
+    prepare_dit(model, sized, attention, 0, has_dwd, stream);
+  } else if (has_dwd && request.dwd_adapter.empty()) {
+    prepare_dit(model, request, attention, 0, true, stream);
   }
 
   model.buffers.qkv_stats_valid.fill(false);
@@ -729,7 +727,7 @@ void run_denoise_loop(Model& model, const Request& request, const RenderExtra& e
                       DwdCapture& dwd_capture, Result& result, EventPair& events, cudaStream_t stream) {
   Buffers& b = model.buffers;
   const int steps = int(request.sigmas.size()) - 1;
-  const int dwd_video_rows = video_segment_rows(request.layout);
+  const int dwd_video_rows = has_dwd ? video_segment_rows(request.layout) : 0;
   const std::size_t floats = b.latents.floats;
 
   StepCacheRunner cache;
@@ -778,9 +776,7 @@ void run_denoise_loop(Model& model, const Request& request, const RenderExtra& e
 
 void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
              cudaStream_t stream) {
-  Slots slots;
-  const PreparedLayout pl = size_dit_buffers(model, request, attention, slots);
-  allocate_dit_heap(model, request, attention, stage_bytes, pl, slots, stream);
+  prepare_dit(model, request, attention, stage_bytes, request.dwd_decode && !request.dwd_adapter.empty(), stream);
 }
 
 Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
@@ -790,7 +786,8 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
     extra.layout_uncond = &request.layout_uncond;
     extra.cfg_scale = request.cfg_scale;
   }
-  if (!request.dwd_adapter.empty()) extra.dwd_adapter = request.dwd_adapter;
+  extra.dwd_adapter = request.dwd_adapter;
+  extra.dwd_decode = request.dwd_decode;
   return render_ext(model, request, attention, extra, stream);
 }
 
@@ -801,7 +798,8 @@ Result render_ext(Model& model, const Request& request, const plan::Settings& at
   const bool has_cfg =
       extra.cfg_scale > 1.0f && !extra.text_uncond.empty() && extra.layout_uncond != nullptr && extra.layout_uncond->rows > 0;
   const int text_u = has_cfg ? int(extra.text_uncond.size() / text_dim) : 0;
-  const bool has_dwd = extra.dwd_head != nullptr || !extra.dwd_adapter.empty();
+  const bool has_dwd = request.dwd_decode && extra.dwd_decode &&
+                       (extra.dwd_head != nullptr || !extra.dwd_adapter.empty());
 
   CfgState cfg;
   init_sampler_state(model, request, extra, attention, step_kind, has_cfg, text_u, has_dwd, cfg, stream);

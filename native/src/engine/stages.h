@@ -207,13 +207,14 @@ class Codecs {
   std::size_t guide_scratch_bytes(const Geometry& geometry) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
                                    bool force_audio_decode = false) const;
+  std::size_t audio_decode_scratch_bytes(int audio_t, AudioMode mode, bool force_audio_decode) const;
   Guide encode_video_frames(std::span<const std::uint8_t> rgb, int frames, int height, int width, Arena& arena,
                             cudaStream_t stream);
   Sound encode_pcm_audio(std::span<const float> stereo_pcm, int sample_rate, int audio_t, Arena& arena,
                          cudaStream_t stream);
   Decoded decode(const model::Result& result, const model::Request& request, const h3_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                 AudioMode audio_mode = AudioMode::forced, double output_fps = 24.0) const;
+                 AudioMode audio_mode = AudioMode::forced, double output_fps = 24.0, bool decode_video = true) const;
 
  private:
   struct Impl;

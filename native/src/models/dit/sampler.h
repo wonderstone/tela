@@ -31,6 +31,7 @@ struct RenderExtra {
   const SolH3DWDHead* dwd_head = nullptr;
   std::filesystem::path dwd_adapter;
   DwdOutput* dwd_out = nullptr;
+  bool dwd_decode = true;
 };
 
 void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,

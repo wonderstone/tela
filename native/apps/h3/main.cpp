@@ -65,7 +65,7 @@ struct QuantizeCli {
 
 std::string usage_text() {
   return
-      "usage: tela render [--ref <path>[:<size>] ...] [--first-frame <img_path>] [--last-frame <img_path>] [--cond-video <mp4_path> [--cond-frames <n>] [--cond-frame-idx <n>] [--cond-tail]] [--cond-audio <wav_path>] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--scheduler <native_flow|beta|beta57>] [--steps <n>] [--denoise <float>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--stage2-steps <n> [--stage2-size <2.0mp|WxH>] [--stage2-denoise <float>] [--stage2-sampler <euler|...>] [--stage2-scheduler <beta|...>]] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
+      "usage: tela render [--ref <path>[:<size>] ...] [--first-frame <img_path>] [--last-frame <img_path>] [--cond-video <mp4_path> [--cond-frames <n>] [--cond-frame-idx <n>] [--cond-tail]] [--cond-audio <wav_path>] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--scheduler <native_flow|beta|beta57>] [--steps <n>] [--denoise <float>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--stage2-steps <n> [--stage2-size <2.0mp|WxH>] [--stage2-denoise <float>] [--stage2-sampler <euler|...>] [--stage2-scheduler <beta|...>]] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--dwd-decode <on|off>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
@@ -75,6 +75,8 @@ std::string usage_text() {
       "output: omit -o (or pass a folder) to auto-name inside $TELA_OUTPUT_DIR (default: ~/tela-output/)\n"
       "vram:  --vram-budget <auto|6gb|8gb|12gb|16gb|24gb|<MiB>mb|<GiB>gb> [--qkv-chunk <auto|off|N>] [--window-frames <0|n>] [--window-overlap <0|n>] [--window-rope local|global] [--window-blend auto|average|pin]\n"
       "steppe: [--steppe-upscale] [--steppe-spatial <on|off>] [--steppe-temporal <on|off>] [--steppe-model <file>] [--steppe-hff <f|null>] [--fps <float>]\n"
+      "latent relay: --stage2-steps <n> --latent-upscaler <file> [--latent-upscaler-chunking <on|off>] [--latent-upscaler-precision <auto|fp16|bf16|fp32>] (chunking on, precision fp16)\n"
+      "dwd:   --dwd-decode off keeps the DiT adapter active and uses the normal VAE (default on)\n"
       "hud:   --preview <auto|on|off> (default auto: live monochrome Sfumato preview HUD on TTY stderr)\n"
       "env:   TELA_MODELS (default ~/.tela/models, fallback ~/ComfyUI/models), TELA_CACHE (default ~/.cache/h3), TELA_OUTPUT_DIR (default ~/tela-output), TELA_VRAM_BUDGET, TELA_PRELOAD_CODECS, TELA_PREVIEW_PROTO (legacy H3_* aliases supported)";
 }

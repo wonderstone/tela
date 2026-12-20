@@ -60,6 +60,7 @@ struct Request {
   layout::Layout layout_uncond;
   float cfg_scale = 0.f;
   std::filesystem::path dwd_adapter;
+  bool dwd_decode = true;
 };
 
 struct Result {

@@ -11,6 +11,7 @@
 #include "engine/stages.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/dit/sampler.h"
+#include "models/lms_upscaler/lms_upscaler.h"
 #include "models/steppe/steppe_h3.h"
 #include "models/vae/video/vae.h"
 
@@ -151,6 +152,12 @@ Options resolved(Options options) {
       options.steppe.model = resolve(options.steppe.model, options.models, "latent_upscale_models");
     if (options.steppe.upscale && !fs::exists(options.steppe.model))
       throw std::runtime_error("steppe: model not found: " + options.steppe.model.string());
+  }
+  if (!options.latent_upscaler.empty()) {
+    if (!fs::is_regular_file(options.latent_upscaler))
+      options.latent_upscaler = resolve(options.latent_upscaler, options.models, "latent_upscale_models");
+    if (!fs::is_regular_file(options.latent_upscaler))
+      throw std::runtime_error("latent-upscaler: model not found: " + options.latent_upscaler.string());
   }
   if (options.pack.knots.empty()) {
     options.pack.knots = build_sigmas(options.pack.sampler, options.pack.scheduler, options.steps,
@@ -542,7 +549,8 @@ struct RenderState {
   std::string name = "render";
   double prompt_ms = 0, sheet_ms = 0, guide_ms = 0, sound_ms = 0;
   std::size_t dit_peak_bytes = 0;
-  std::size_t steppe_peak_bytes = 0;
+  std::size_t upscale_peak_bytes = 0;
+  bool decode_video = true;
   bool decode_audio = true;
 };
 
@@ -619,6 +627,7 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
                              : (cond.gazes ? pack_with_codec_gaze(cond.source(), *cond.gazes, cond.gaze_ms, s.eff, s.geometry, pack_opts)
                                            : pack(cond.source(), s.eff, s.eff_pack));
     s.request.dwd_adapter = e.options.dwd_adapter;
+    s.request.dwd_decode = e.options.dwd_decode && s.decode_video;
     out.pack_ms = since_ms(mark);
     return;
   }
@@ -647,6 +656,7 @@ void pack_dit_request(h3_engine& e, RenderState& s, Codecs& codecs, const Condit
   const std::vector<Prompt> win_prompts = encode_window_prompts(e, s, codecs, cond, out);
   s.wpacked = pack_windows(cond.source(), s.eff, s.eff_pack, s.wplan, e.options.is_window_rope_global, win_prompts);
   s.wpacked.base_request.dwd_adapter = e.options.dwd_adapter;
+  s.wpacked.base_request.dwd_decode = e.options.dwd_decode && s.decode_video;
   s.ctx_windows.reserve(s.wplan.windows.size());
   for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
     const auto& w = s.wplan.windows[wi];
@@ -676,6 +686,9 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
     return;
   }
   s.geometry = engine::geometry(s.eff, s.eff_pack);
+  if (e.options.stage2.steps > 0 &&
+      (s.geometry.frames <= 1 || e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio))
+    throw std::runtime_error("stage2: requires Ref2VA/video render with frames >= 5");
   if (s.geometry.frames == 1) {
     s.eff_pack.audio_mode = AudioMode::none;
     s.eff.audio = nullptr, s.eff.audio_samples = 0, s.eff.audio_rate = 0, s.eff.audio_channels = 0;
@@ -692,8 +705,8 @@ void encode_and_pack(h3_engine& e, RenderState& s, h3_outputs& out) {
                          e.options.window_overlap, eff_budget_bytes, s.geometry.height / 16, s.geometry.width / 16);
   if (s.wplan.is_windowed() && s.eff.cfg_scale > 1.0f)
     throw std::runtime_error("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or increase --window-frames");
-  if (s.wplan.is_windowed() && !e.options.dwd_adapter.empty())
-    throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+  if (s.wplan.is_windowed() && e.options.dwd_decode && s.decode_video && !e.options.dwd_adapter.empty())
+    throw std::runtime_error("sampler: render_windowed does not support DWD decode; use --dwd-decode off or increase --window-frames");
   const bool has_hard_cond =
       (s.eff.first_frame != nullptr && s.eff.first_frame_width > 0 && s.eff.first_frame_height > 0) ||
       (s.eff.last_frame != nullptr && s.eff.last_frame_width > 0 && s.eff.last_frame_height > 0) ||
@@ -742,7 +755,7 @@ void run_dit(h3_engine& e, RenderState& s, const h3_inputs& in, h3_outputs& out)
     const AudioMode dec_audio_mode = s.decode_audio ? s.eff_pack.audio_mode : AudioMode::none;
     const bool dec_partial_forced = is_partial_forced_cond_audio(in, s.geometry, dec_audio_mode);
     const std::size_t stage_bytes =
-        (in.request || !s.request.dwd_adapter.empty())
+        (in.request || !s.decode_video || (s.request.dwd_decode && !s.request.dwd_adapter.empty()))
             ? 0
             : ensure_codecs(e).decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
                                                     s.request.audio_t, dec_audio_mode, dec_partial_forced);
@@ -795,8 +808,7 @@ void run_steppe_upscale(h3_engine& e, RenderState& s) {
   sp.temporal_context = so.temporal_context;
 
   const steppe::SteppeH3Output up = steppe::upscale_h3_video(so.model, e.result.video, t_in, h_in, w_in, sp, e.stream);
-  s.steppe_peak_bytes =
-      std::max(s.steppe_peak_bytes, e.model.heap.mapped() + e.model.branch_heap.mapped() + up.peak_vram_bytes);
+  s.upscale_peak_bytes = e.model.heap.mapped() + e.model.branch_heap.mapped() + up.peak_vram_bytes;
   e.result.video = std::move(up.video);
   s.request.video_t = up.t_out;
   s.request.video_h = up.h_out;
@@ -817,17 +829,33 @@ void run_steppe_upscale(h3_engine& e, RenderState& s) {
                             e.options.fps, e.options.fps * (so.temporal ? 2.0 : 1.0)));
 }
 
+std::vector<float> upscale_latent(h3_engine& e, RenderState& s, lms_upscaler::Target target) {
+  perf::Range nvtx_lms("stage2_latent_relay");
+  const lms_upscaler::Shape source{model::latent_channels, s.request.video_t, s.request.video_h, s.request.video_w};
+  e.model.arena.release();
+  const lms_upscaler::Model upscaler(e.options.latent_upscaler, e.options.latent_upscaler_precision);
+  const bool chunking = e.options.latent_upscaler_chunking;
+  const std::size_t bytes = upscaler.vram_bytes(source, target, chunking);
+  if (bytes > 0) {
+    constexpr std::size_t headroom_bytes = std::size_t(512) << 20;
+    const std::size_t budget = effective_budget_bytes(e);
+    if (bytes > budget || headroom_bytes > budget - bytes)
+      throw std::runtime_error("latent-upscaler: insufficient VRAM for inference; reduce resolution or enable temporal chunking");
+    ensure_vram(e, bytes, headroom_bytes, "lms_upscale_vram");
+    s.upscale_peak_bytes = e.model.heap.mapped() + e.model.branch_heap.mapped() + bytes;
+  }
+  return upscaler.upscale(e.result.video, source, target, chunking, e.stream, lms_upscaler::Domain::normalized);
+}
+
 void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out, double output_fps = 24.0) {
   Codecs& codecs = ensure_codecs(e);
   const AudioMode dec_audio_mode = s.decode_audio ? s.eff_pack.audio_mode : AudioMode::none;
   const bool dec_partial_forced = is_partial_forced_cond_audio(s.eff, s.geometry, dec_audio_mode);
   const std::size_t decode_scratch =
-      e.result.dwd_frames.empty()
+      s.decode_video && e.result.dwd_frames.empty()
           ? codecs.decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w, s.request.audio_t,
                                         dec_audio_mode, dec_partial_forced)
-          : (((dec_audio_mode == AudioMode::generate || dec_partial_forced) && s.request.audio_t > 0)
-                 ? (std::size_t(512) << 20)
-                 : 0);
+          : codecs.audio_decode_scratch_bytes(s.request.audio_t, dec_audio_mode, dec_partial_forced);
   if (decode_scratch > e.model.arena.capacity())
     ensure_vram(e, decode_scratch, std::size_t(256) << 20, "decode_vram");
   if (s.relay.fn) {
@@ -836,8 +864,9 @@ void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out, double output
   }
   const auto mark = Clock::now();
   {
-    perf::Range nvtx_vae("vae_decode");
-    e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, dec_audio_mode, output_fps);
+    perf::Range nvtx_vae(s.decode_video ? "vae_decode" : "audio_decode");
+    e.decoded = codecs.decode(e.result, s.request, s.eff, s.geometry, e.model.arena, e.stream, dec_audio_mode,
+                              output_fps, s.decode_video);
   }
   out.decode_ms = since_ms(mark);
   if (s.relay.fn) {
@@ -939,10 +968,8 @@ void set(h3_engine& e, const char* const* pairs, int count) {
 }
 
 void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& out) {
-  if (in.request) throw std::runtime_error("stage2: cannot be combined with --request replay");
-  if (s1.geometry.frames <= 1 || e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)
-    throw std::runtime_error("stage2: requires Ref2VA/video render with frames >= 5");
-  if (e.decoded.frames.empty() || e.decoded.frame_count != s1.geometry.frames)
+  const bool use_lms = !e.options.latent_upscaler.empty();
+  if ((!use_lms && e.decoded.frames.empty()) || e.decoded.frame_count != s1.geometry.frames)
     throw std::runtime_error("stage2: unexpected Stage-1 decoded frame count");
 
   const Stage2Options& st2 = e.options.stage2;
@@ -952,7 +979,7 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   const double s1_dit_ms = s1_refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
   std::vector<double> s1_step_ms = std::move(e.result.step_ms);
   std::vector<float> s1_audio_latent = std::move(e.result.audio);
-  e.result = {};
+  if (!use_lms) e.result = {};
 
   double cooldown_ms = 0.0;
   if (st2.cooldown_s > 0.0) {
@@ -967,16 +994,27 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   const int s1_audio_rate = e.decoded.audio_rate;
 
   int w2 = st2.width, h2 = st2.height;
-  if (w2 == 0 || h2 == 0) {
-    const double mp2 = st2.megapixels > 0.0 ? st2.megapixels : 2.0;
-    std::tie(w2, h2) = fit_megapixels(s1.geometry.width, s1.geometry.height, mp2, 32);
-  }
-
+  const double mp2 = st2.megapixels > 0.0 ? st2.megapixels : 2.0;
   const auto up_t0 = Clock::now();
-  std::vector<std::uint8_t> upscaled_rgb =
-      vae::resize_frames_lanczos(e.decoded.frames.data(), frame_count, e.decoded.width, e.decoded.height, w2, h2);
+  std::vector<std::uint8_t> upscaled_rgb;
+  std::vector<float> vid2_latent;
+  if (use_lms) {
+    const int h = s1.request.video_h, w = s1.request.video_w;
+    const lms_upscaler::Target size =
+        w2 > 0 && h2 > 0 ? lms_upscaler::target(h, w, w2, h2) : lms_upscaler::target_mp(h, w, mp2);
+    if (size.width % 32 != 0 || size.height % 32 != 0)
+      throw std::runtime_error("stage2: the aligned latent-upscaler target must be at least 32 pixels on each axis");
+    w2 = size.width, h2 = size.height;
+    vid2_latent = upscale_latent(e, s1, size);
+  } else {
+    if (w2 == 0 || h2 == 0)
+      std::tie(w2, h2) = fit_megapixels(s1.geometry.width, s1.geometry.height, mp2, 32);
+    upscaled_rgb = vae::resize_frames_lanczos(e.decoded.frames.data(), frame_count, e.decoded.width, e.decoded.height,
+                                              w2, h2);
+  }
   const double upscale_ms = since_ms(up_t0);
-  e.decoded.frames = {};
+  e.result = {};
+  e.decoded = {};
 
   Codecs& codecs = ensure_codecs(e);
   const AudioMode s2_audio_mode = (s1.geometry.audio_t <= 0) ? AudioMode::none : s1.eff_pack.audio_mode;
@@ -994,10 +1032,15 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
       (!reuse_s1_audio_latent && s2_gen_audio && s1.geometry.audio_t > 0 && !s1_audio.empty());
 
   const auto enc2_t0 = Clock::now();
-  ensure_vram(e, codecs.stage2_encode_scratch_bytes(frame_count, h2, w2, need_audio_enc ? s1.geometry.audio_t : 0),
-              std::size_t(512) << 20, "stage2_encode_vram");
-  const Guide vid2 = codecs.encode_video_frames(upscaled_rgb, frame_count, h2, w2, e.model.arena, e.stream);
-  upscaled_rgb = {};
+  if (!use_lms) {
+    ensure_vram(e, codecs.stage2_encode_scratch_bytes(frame_count, h2, w2, need_audio_enc ? s1.geometry.audio_t : 0),
+                std::size_t(512) << 20, "stage2_encode_vram");
+    vid2_latent = codecs.encode_video_frames(upscaled_rgb, frame_count, h2, w2, e.model.arena, e.stream).latent;
+    std::vector<std::uint8_t>().swap(upscaled_rgb);
+  } else if (need_audio_enc) {
+    ensure_vram(e, codecs.encode_scratch_bytes(s1.geometry, false, false, false, true),
+                std::size_t(512) << 20, "stage2_audio_encode_vram");
+  }
   Sound snd2;
   if (need_audio_enc) snd2 = codecs.encode_pcm_audio(s1_audio, s1_audio_rate, s1.geometry.audio_t, e.model.arena, e.stream);
   const double s2_encode_ms = since_ms(enc2_t0);
@@ -1030,6 +1073,9 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
       (in.last_frame != nullptr && in.last_frame_width > 0 && in.last_frame_height > 0) ||
       (s1.geometry.cond_video_frames > 0 && in.cond_video != nullptr);
   if (has_cond_visual) {
+    if (use_lms)
+      ensure_vram(e, codecs.encode_scratch_bytes(s2.geometry, false, false, false, false, true),
+                  std::size_t(512) << 20, "stage2_cond_video_vram");
     s2_cfg_owner = *s2_cond_ptr;
     CondVideoEncoded cv2 = codecs.encode_cond_video(s2.eff, s2.geometry, e.model.arena, e.stream);
     s2_cfg_owner->first_frame = std::move(cv2.first_frame);
@@ -1059,8 +1105,10 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   const std::span<const float> s2_clean_audio =
       reuse_s1_audio_latent ? std::span<const float>(s1_audio_latent) : std::span<const float>(snd2.target);
   s2.request = pack_with_geometry(*s2_cond_ptr, s2.geometry, s2.eff, s2.eff_pack,
-                                  {.clean_video = vid2.latent, .clean_audio = s2_clean_audio});
+                                  {.clean_video = vid2_latent, .clean_audio = s2_clean_audio});
+  std::vector<float>().swap(vid2_latent);
   s2.request.dwd_adapter = e.options.dwd_adapter;
+  s2.request.dwd_decode = e.options.dwd_decode;
   h3_outputs s2_out{};
   s2_out.pack_ms = since_ms(pk2_t0);
 
@@ -1075,22 +1123,22 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
   if (!s1_audio.empty()) {
     e.decoded.audio = std::move(s1_audio);
     e.decoded.audio_rate = s1_audio_rate;
-    out.audio = e.decoded.audio.data();
-    out.audio_samples = int(e.decoded.audio.size() / 2);
-    out.audio_rate = e.decoded.audio_rate;
   }
+  out.audio = e.decoded.audio.empty() ? nullptr : e.decoded.audio.data();
+  out.audio_samples = int(e.decoded.audio.size() / 2);
+  out.audio_rate = e.decoded.audio_rate;
 
   const int s2_steps = int(e.result.step_ms.size());
   const double s2_dit_ms = e.result.refiner_ms + std::accumulate(e.result.step_ms.begin(), e.result.step_ms.end(), 0.0);
 
-  log("stage1", std::format("{}x{} steps={} encode_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f} dit_ms={:.1f}",
-                            s1.geometry.width, s1.geometry.height, s1_steps, out.encode_ms, out.sample_ms,
-                            out.decode_ms, s1_dit_ms));
+  log("stage1", std::format("{}x{} steps={} video_decode={} encode_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f} dit_ms={:.1f}",
+                            s1.geometry.width, s1.geometry.height, s1_steps, s1.decode_video ? "on" : "off",
+                            out.encode_ms, out.sample_ms, out.decode_ms, s1_dit_ms));
   log("stage2", std::format("{}x{} steps={} denoise={:.2f} spark_warmup={:.2f} audio_reuse={} cooldown_ms={:.1f} "
-                            "upscale_ms={:.1f} encode_ms={:.1f} pack_ms={:.1f} "
+                            "upscale={} upscale_ms={:.1f} encode_ms={:.1f} pack_ms={:.1f} "
                             "restore_ms={:.1f} sample_ms={:.1f} decode_ms={:.1f} dit_ms={:.1f}",
                             w2, h2, s2_steps, s2.eff_pack.denoise, s2.eff_attn.warmup, reuse_s1_audio_latent ? 1 : 0,
-                            cooldown_ms, upscale_ms, s2_encode_ms, s2_out.pack_ms,
+                            cooldown_ms, use_lms ? "lms" : "lanczos", upscale_ms, s2_encode_ms, s2_out.pack_ms,
                             s2_out.restore_ms, s2_out.sample_ms, s2_out.decode_ms, s2_dit_ms));
 
   s1_step_ms.insert(s1_step_ms.end(), e.result.step_ms.begin(), e.result.step_ms.end());
@@ -1110,6 +1158,7 @@ void run_stage2(h3_engine& e, RenderState& s1, const h3_inputs& in, h3_outputs& 
 void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (!e.is_ready) throw std::runtime_error("the engine has no weights loaded: the last h3_set failed, set valid options again");
   check_inputs(in);
+  if (e.options.stage2.steps > 0 && in.request) throw std::runtime_error("stage2: cannot be combined with --request replay");
   CUDA_CHECK(cudaSetDevice(e.options.device));
   const auto start = Clock::now();
   out = {};
@@ -1117,6 +1166,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
 
   RenderState s;
   s.eff = in, s.eff_pack = e.options.pack, s.eff_attn = effective_attention(e.options);
+  s.decode_video = e.options.latent_upscaler.empty();
   if (s.eff.frames == 0 && (e.model.weights.pdd_steps > 1 || !e.model.weights.has_audio)) s.eff.frames = 1;
   if (s.eff.cfg_scale <= 0.f && e.options.cfg_scale > 0.f) s.eff.cfg_scale = e.options.cfg_scale;
   if (!s.eff.prompt_neg && !e.options.prompt_neg.empty()) s.eff.prompt_neg = e.options.prompt_neg.c_str();
@@ -1143,7 +1193,7 @@ void render(h3_engine& e, const h3_inputs& in, h3_outputs& out) {
   if (!in.request) decode_outputs(e, s, out, out_fps);
   if (e.options.stage2.steps > 0) run_stage2(e, s, in, out);
 
-  out.peak_bytes = std::max({s.dit_peak_bytes, s.steppe_peak_bytes,
+  out.peak_bytes = std::max({s.dit_peak_bytes, s.upscale_peak_bytes,
                              e.model.heap.mapped() + e.model.branch_heap.mapped() + e.model.arena.capacity()});
   if (e.model.profile.residency == gpu::Residency::park) park_heaps(e);
 
