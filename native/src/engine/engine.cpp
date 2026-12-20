@@ -844,7 +844,9 @@ std::vector<float> upscale_latent(h3_engine& e, RenderState& s, lms_upscaler::Ta
     ensure_vram(e, bytes, headroom_bytes, "lms_upscale_vram");
     s.upscale_peak_bytes = e.model.heap.mapped() + e.model.branch_heap.mapped() + bytes;
   }
-  return upscaler.upscale(e.result.video, source, target, chunking, e.stream, lms_upscaler::Domain::normalized);
+  // h3_upscaler_lms_v0.1.safetensors declares latent_contract=h3_vae_normalized_then_mean_std_normalized_again
+  // and LBH minimax_h3_latent_upscaler_3d.py:585,592 always applies (x - mean) / std and * std + mean around the net.
+  return upscaler.upscale(e.result.video, source, target, chunking, e.stream, lms_upscaler::Domain::vae_raw);
 }
 
 void decode_outputs(h3_engine& e, RenderState& s, h3_outputs& out, double output_fps = 24.0) {
