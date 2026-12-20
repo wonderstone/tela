@@ -208,10 +208,19 @@ struct Forward {
       unfold<<<grid(std::size_t(cols) * stride), k_threads, 0, stream>>>(
           x, shape, kernel, spatial, first, count, stride, cols * stride, s.col);
       CUDA_CHECK(cudaGetLastError());
-      linear::dense_gemm({.w = s.col, .x = weights[layer.weight], .y = s.tile,
-                          .m = out_channels, .n = stride, .k = cols, .ab_type = data_type<T>,
-                          .cd_type = CUDA_R_32F, .workspace = s.gemm, .workspace_bytes = k_gemm_workspace,
-                          .trans_w = false}, stream);
+      linear::DenseGemm gemm{};
+      gemm.w = s.col;
+      gemm.x = weights[layer.weight];
+      gemm.y = s.tile;
+      gemm.m = out_channels;
+      gemm.n = stride;
+      gemm.k = cols;
+      gemm.ab_type = data_type<T>;
+      gemm.cd_type = CUDA_R_32F;
+      gemm.workspace = s.gemm;
+      gemm.workspace_bytes = k_gemm_workspace;
+      gemm.trans_w = false;
+      linear::dense_gemm(gemm, stream);
       const int elems = out_channels * count;
       store_tile<<<grid(elems), k_threads, 0, stream>>>(s.tile, weights[layer.bias], spatial, first, stride, count, elems, y);
       CUDA_CHECK(cudaGetLastError());
