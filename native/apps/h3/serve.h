@@ -409,6 +409,10 @@ struct JsonReader {
 inline void parse_media_fields(const JsonReader& r, RenderJob& job) {
   r.read_str_array("refs", job.refs);
   r.fwd_str("dwd_adapter", "a path string", job.options);
+  r.fwd_toggle("dwd_decode", job.options);
+  r.fwd_str("latent_upscaler", "a path string", job.options);
+  r.fwd_toggle("latent_upscaler_chunking", job.options);
+  r.fwd_str("latent_upscaler_precision", "one of \"auto\", \"fp16\", \"bf16\", or \"fp32\"", job.options);
   r.fwd_str("image_vae", "\"auto\", \"off\", or a path string", job.options);
   if (auto s = r.opt_str("size", "a string (e.g. \"0.92mp\" or \"736x1312\")")) job.size = std::move(*s);
   if (auto v = r.opt_int("width", 0, INT_MAX)) job.width = *v;

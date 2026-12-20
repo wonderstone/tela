@@ -162,8 +162,7 @@ void parse_stage2_size(std::string_view key, std::string_view value, Stage2Optio
   if (x != std::string::npos && low.find('x', x + 1) == std::string::npos) {
     const int w = number<int>(key, value, low.substr(0, x));
     const int h = number<int>(key, value, low.substr(x + 1));
-    if (w <= 0 || h <= 0 || w % 32 != 0 || h % 32 != 0)
-      fail(key, value, "dimensions must be positive multiples of 32");
+    if (w <= 0 || h <= 0) fail(key, value, "dimensions must be positive");
     s2.width = w, s2.height = h, s2.megapixels = 0.0;
     return;
   }
@@ -228,7 +227,7 @@ bool apply_stage2_option(Options& options, std::string_view key, std::string_vie
     parse_stage2_size(key, value, s2);
   } else if (sub == "width" || sub == "height") {
     const int v = number<int>(key, value, value);
-    if (v != 0 && (v < 32 || v % 32 != 0)) fail(key, value, "must be 0 or a positive multiple of 32");
+    if (v < 0) fail(key, value, "must be 0 or a positive dimension");
     (sub == "width" ? s2.width : s2.height) = v;
     if (v > 0) s2.megapixels = 0.0;
   } else if (sub == "megapixels") {
@@ -480,6 +479,18 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   else if (key == "dwd_adapter" || key == "dwd-adapter") {
     if (value == "off" || value == "none") options.dwd_adapter.clear();
     else set_path(options.dwd_adapter, key, value);
+  } else if (key == "dwd_decode" || key == "dwd-decode") {
+    options.dwd_decode = parse_toggle(key, value);
+  } else if (key == "latent_upscaler" || key == "latent-upscaler") {
+    if (value == "off" || value == "none") options.latent_upscaler.clear();
+    else set_path(options.latent_upscaler, key, value);
+  } else if (key == "latent_upscaler_chunking" || key == "latent-upscaler-chunking") {
+    options.latent_upscaler_chunking = parse_toggle(key, value);
+  } else if (key == "latent_upscaler_precision" || key == "latent-upscaler-precision") {
+    using lms_upscaler::Precision;
+    constexpr std::pair<std::string_view, Precision> names[] = {
+        {"auto", Precision::auto_}, {"fp16", Precision::fp16}, {"bf16", Precision::bf16}, {"fp32", Precision::fp32}};
+    options.latent_upscaler_precision = named(key, value, names, ascii_lower(value));
   } else return false;
   return true;
 }
@@ -677,6 +688,14 @@ void apply_env_defaults(Options& options) {
 Options parse(std::span<const std::string_view> pairs, Options options) {
   ParseState state;
   for (const std::string_view pair : pairs) apply_pair(options, pair, state);
+  if (!options.latent_upscaler.empty()) {
+    if (options.steppe.upscale)
+      throw std::runtime_error("--latent-upscaler cannot be combined with --steppe-upscale");
+    if (options.stage2.steps <= 0)
+      throw std::runtime_error("--latent-upscaler requires --stage2-steps > 0");
+  } else if (options.stage2.width % 32 != 0 || options.stage2.height % 32 != 0) {
+    throw std::runtime_error("Stage-2 dimensions must be positive multiples of 32");
+  }
   if (options.steppe.upscale && options.stage2.steps > 0)
     throw std::runtime_error("steppe: cannot combine steppe_upscale with stage2_steps");
   if (options.steppe.upscale && !options.steppe.spatial && !options.steppe.temporal)

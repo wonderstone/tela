@@ -4,6 +4,7 @@
 #include "engine/stages.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "models/lms_upscaler/geometry.h"
 #include "plan/plan.h"
 
 #include <filesystem>
@@ -86,6 +87,7 @@ struct Options {
   std::string sampler_name = "lcm";
   int steps = 0;
   std::filesystem::path dwd_adapter;
+  bool dwd_decode = true;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_sampler = false;
@@ -100,6 +102,9 @@ struct Options {
   Stage2Options stage2;
   CodecOpsdSettings codec_opsd;
   SteppeOptions steppe;
+  std::filesystem::path latent_upscaler;
+  bool latent_upscaler_chunking = true;
+  lms_upscaler::Precision latent_upscaler_precision = lms_upscaler::Precision::fp16;
   double fps = 24.0;
 };
 
