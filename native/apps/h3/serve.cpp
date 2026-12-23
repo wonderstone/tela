@@ -139,7 +139,7 @@ HttpRequest read_http(Socket fd) {
   }
   HttpRequest req = parse_http_request(buf);
   if (req.method == "POST" && req.path != "/free" && req.path != "/v1/qwen21/unload" &&
-      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && req.path != "/v1/music3/unload" && req.path != "/v1/yue2/unload" && !req.has_content_length)
+      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && req.path != "/v1/music3/unload" && req.path != "/v1/acemusic/unload" && req.path != "/v1/yue2/unload" && !req.has_content_length)
     throw std::runtime_error("POST request requires Content-Length header");
   if (req.content_length > k_max_body) throw std::runtime_error("HTTP body exceeds 16 MiB limit");
   while (req.body.size() < req.content_length) {
@@ -164,6 +164,7 @@ struct ServerState {
   std::unique_ptr<Qwen3TtsServer, Qwen3TtsServerDeleter> qwen3tts_srv;
   std::unique_ptr<AceStepServer, AceStepServerDeleter> acestep_srv;
   std::unique_ptr<Music3Server, Music3ServerDeleter> music3_srv;
+  std::unique_ptr<AceMusicServer, AceMusicServerDeleter> acemusic_srv;
   std::unique_ptr<YuE2Server, YuE2ServerDeleter> yue2_srv;
 };
 
@@ -403,6 +404,23 @@ void handle_client(Socket client_fd, ServerState& st) {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown music3 endpoint"}});
       }
       return;
+    } else if (st.acemusic_srv) {
+      if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/acemusic/health")) {
+        send_json(client_fd, 200, "OK", acemusic_health(*st.acemusic_srv, st.device, st.gpu_name));
+      } else if (req.method == "POST" && (req.path == "/free" || req.path == "/v1/acemusic/unload")) {
+        send_json(client_fd, 200, "OK", acemusic_unload(*st.acemusic_srv, st.device));
+      } else if (req.method == "POST" && req.path == "/v1/acemusic/load") {
+        try { send_json(client_fd, 200, "OK", acemusic_load(*st.acemusic_srv, st.device)); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && (req.path == "/generate" || req.path == "/v1/acemusic/generate")) {
+        try { send_json(client_fd, 200, "OK", acemusic_generate(*st.acemusic_srv, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else {
+        send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown acemusic endpoint"}});
+      }
+      return;
     } else if (st.yue2_srv) {
       if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/yue2/health")) {
         send_json(client_fd, 200, "OK", yue2_health(*st.yue2_srv, st.device, st.gpu_name));
@@ -556,6 +574,8 @@ int run_serve(const ServeConfig& cfg) {
     st.acestep_srv = create_acestep_server(cfg.acestep, cfg.device);
   } else if (cfg.music3.enabled) {
     st.music3_srv = create_music3_server(cfg.music3, cfg.device);
+  } else if (cfg.acemusic.enabled) {
+    st.acemusic_srv = create_acemusic_server(cfg.acemusic, cfg.device);
   } else if (cfg.yue2.enabled) {
     st.yue2_srv = create_yue2_server(cfg.yue2, cfg.device);
   } else {

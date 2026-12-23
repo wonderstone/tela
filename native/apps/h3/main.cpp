@@ -64,6 +64,7 @@ std::string usage_text() {
       "usage: tela render [--ref <path>[:<size>] ...] [--first-frame <img_path>] [--last-frame <img_path>] [--cond-video <mp4_path> [--cond-frames <n>] [--cond-frame-idx <n>] [--cond-tail]] [--cond-audio <wav_path>] --prompt <text|@file> [--prompt-neg <text|@file>] [--cfg <float>] [--sampler <lcm|euler|piflow>] [--scheduler <native_flow|beta|beta57>] [--steps <n>] [--denoise <float>] [--shift <vid/aud>] [--knots <csv>] [--size <0.92mp|WxH> | --width <w> --height <h>] [--stage2-steps <n> [--stage2-size <2.0mp|WxH>] [--stage2-denoise <float>] [--stage2-sampler <euler|...>] [--stage2-scheduler <beta|...>]] [--audio forced|generate|none] [--lora none|file[:s[:fold|branch|ref]]] [--ref-tokens full|codec[:drop]|pcrg[:drop[:sigma]]] [--ref-mask <path>] [--dwd-adapter <path>] [--image-vae auto|off|path] [--frames n] [--seed n|-1] [-o out.mp4|out.png|folder/] [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
+      "       tela serve --acemusic-flash --acemusic-model-dir <models> [--listen 127.0.0.1:18650] [--lm-f32-resident] [--dit-f32-resident] [--acemusic-allow-root <dir> ...] [--acemusic-max-duration 600] [--acemusic-no-preload]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -201,13 +202,17 @@ Cli parse_render(const std::vector<std::string>& args) {
 
 cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
   cli::ServeConfig cfg;
+  bool port_set = false;
   for (FlagCursor cur{args, 0, false}; !cur.done();) {
     auto [key, eq] = cur.next();
     if (key == "port") {
       cfg.port = parse_flag_int<int>(key, cur.need(key, eq));
       if (cfg.port <= 0 || cfg.port > 65535) usage("--port must be in 1..65535");
-    } else if (key == "listen") std::tie(cfg.host, cfg.port) = cli::parse_listen_addr(cur.need(key, eq));
-    else if (key == "device") {
+      port_set = true;
+    } else if (key == "listen") {
+      std::tie(cfg.host, cfg.port) = cli::parse_listen_addr(cur.need(key, eq));
+      port_set = true;
+    } else if (key == "device") {
       const std::string val = cur.need(key, eq);
       cfg.device = parse_flag_int<int>(key, val);
       cfg.engine_options.push_back("device=" + val);
@@ -314,6 +319,28 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "music3-no-preload") {
       cfg.music3.enabled = true;
       cfg.music3.preload = false;
+    } else if (key == "acemusic-flash" || key == "acemusic") {
+      cfg.acemusic.enabled = true;
+    } else if (key == "model") {
+      const std::string val = cur.need(key, eq);
+      if (val == "acemusic-flash") cfg.acemusic.enabled = true;
+      else push_engine_opt(cfg.engine_options, key, val);
+    } else if (key == "acemusic-model-dir") {
+      cfg.acemusic.enabled = true;
+      cfg.acemusic.model_dir = cur.need(key, eq);
+    } else if (key == "acemusic-lm-f32-resident" || key == "lm-f32-resident") {
+      cfg.acemusic.lm_f32 = true;
+    } else if (key == "acemusic-dit-f32-resident" || key == "dit-f32-resident") {
+      cfg.acemusic.dit_f32 = true;
+    } else if (key == "acemusic-max-duration") {
+      cfg.acemusic.enabled = true;
+      cfg.acemusic.max_duration = parse_flag_float(key, cur.need(key, eq));
+    } else if (key == "acemusic-allow-root") {
+      cfg.acemusic.enabled = true;
+      cfg.acemusic.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "acemusic-no-preload") {
+      cfg.acemusic.enabled = true;
+      cfg.acemusic.preload = false;
     } else if (key == "yue2") {
       cfg.yue2.enabled = true;
     } else if (key == "yue2-model") {
@@ -336,6 +363,9 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
       cfg.yue2.preload = false;
     } else push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
+  if (cfg.acemusic.enabled && !port_set) cfg.port = cli::k_acemusic_port;
+  if (cfg.acemusic.enabled && cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
+    usage("serve --acemusic-flash binds loopback only (127.0.0.1), got '" + cfg.host + "'");
   return cfg;
 }
 

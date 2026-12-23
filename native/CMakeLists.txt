@@ -202,7 +202,7 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
-add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp apps/h3/qwen21_serve.cpp apps/h3/longcat_cli.cpp apps/h3/longcat_serve.cpp apps/h3/qwen3_tts_cli.cpp apps/h3/qwen3_tts_serve.cpp apps/h3/acestep_cli.cpp apps/h3/acestep_serve.cpp apps/h3/music3_cli.cpp apps/h3/music3_serve.cpp apps/h3/yue2_cli.cpp apps/h3/yue2_serve.cpp)
+add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp apps/h3/qwen21_serve.cpp apps/h3/longcat_cli.cpp apps/h3/longcat_serve.cpp apps/h3/qwen3_tts_cli.cpp apps/h3/qwen3_tts_serve.cpp apps/h3/acestep_cli.cpp apps/h3/acestep_serve.cpp apps/h3/music3_cli.cpp apps/h3/music3_serve.cpp apps/h3/acemusic_serve.cpp apps/h3/yue2_cli.cpp apps/h3/yue2_serve.cpp)
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME h3)
 target_include_directories(h3-cli PRIVATE apps/h3)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
