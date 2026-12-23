@@ -479,7 +479,8 @@ void Injection::load(const std::filesystem::path& weights, int width, std::optio
     if (!std::all_of(v->begin(), v->end(), [](float x) { return std::isfinite(x); }))
       fail("the saved Flash injection contains nonfinite weights");
 
-  std::vector<float> scale(std::size_t(width)), decay(std::size_t(width));
+  std::vector<float> scale(static_cast<std::size_t>(width));
+  std::vector<float> decay(static_cast<std::size_t>(width));
   for (std::size_t i = 0; i < scale.size(); ++i) {
     const float step = dt_bias[i] > 20.0f ? dt_bias[i] : std::log1p(std::exp(dt_bias[i]));
     scale[i] = step;
