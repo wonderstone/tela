@@ -2,7 +2,13 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
+#include <cstdint>
+
 namespace h3::qwen35::ops {
+
+// y[i] = the FP32 value of BF16 bits x[i]; n a multiple of 4, x 8-byte and y 16-byte aligned.
+void widen(const std::uint16_t* x, std::size_t n, float* y, cudaStream_t stream);
 
 // Row r of a strided row set lives at base + (r / groups) * ld + (r % groups) * stride: per-head rows inside packed
 // per-token projections (q heads interleaved with their gates, k heads, value heads).

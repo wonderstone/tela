@@ -105,12 +105,14 @@ void describe_layer(std::vector<Upload>& u, const Safetensors& sf, const Config&
   want(u, sf, p + "mlp.down_proj.weight", {h, i}, l.down);
 }
 
-// Any other tensor under the layer prefix (biases, refiner buffers) changes the layer's math: refuse it.
+// Any other tensor under the layer prefix (biases, refiner buffers) changes the layer's math: refuse it, unless the
+// caller names it as foreign and loads it itself.
 void reject_extras(const Safetensors& sf, const std::string& prefix, const std::vector<Upload>& uploads,
-                   std::size_t first) {
+                   std::size_t first, const std::vector<std::string>& foreign) {
   std::set<std::string> known;
   for (std::size_t i = first; i < uploads.size(); ++i)
     for (const Part& p : uploads[i].parts) known.insert(p.name);
+  for (const std::string& name : foreign) known.insert(prefix + name);
   for (const std::string& name : sf.names())
     if (name.starts_with(prefix) && !known.contains(name)) fail("unsupported tensor " + name);
 }
@@ -135,6 +137,72 @@ void* upload(Arena& arena, const Safetensors& sf, const std::vector<Upload>& upl
     }
   }
   return extra_bytes ? b.alloc<std::byte>(extra_bytes) : nullptr;
+}
+
+constexpr std::size_t k_stage_align_elems = 128;
+
+struct Blocks {
+  const std::uint16_t* packed = nullptr;
+  float* slot = nullptr;
+  std::vector<std::size_t> begin, elems;
+};
+
+// Uploads [bounds[l], bounds[l + 1]) become BF16 block l, each tensor at the element offset it widens to in the slot;
+// the uploads past bounds.back() (the final norm) stay FP32.
+Blocks pack(Arena& arena, const Safetensors& sf, const std::vector<Upload>& uploads,
+            std::span<const std::size_t> bounds, cudaStream_t stream) {
+  Blocks out;
+  std::vector<std::size_t> offset(uploads.size());
+  std::size_t total = 0, slot = 0;
+  for (std::size_t l = 0; l + 1 < bounds.size(); ++l) {
+    std::size_t at = 0;
+    for (std::size_t u = bounds[l]; u < bounds[l + 1]; ++u) {
+      offset[u] = at;
+      at += round_up(uploads[u].count, k_stage_align_elems);
+    }
+    out.begin.push_back(total);
+    out.elems.push_back(at);
+    total += at;
+    slot = std::max(slot, at);
+  }
+  Bump m = Bump::measure();
+  m.alloc<std::uint16_t>(total);
+  m.alloc<float>(slot);
+  for (std::size_t u = bounds.back(); u < uploads.size(); ++u) m.alloc<float>(uploads[u].count);
+  arena.resize(m.bytes());
+  CUDA_CHECK(cudaMemsetAsync(arena.at(0), 0, arena.capacity(), stream));
+
+  Bump b = Bump::over(arena.at(0), arena.capacity());
+  std::uint16_t* packed = b.alloc<std::uint16_t>(total);
+  out.packed = packed;
+  out.slot = b.alloc<float>(slot);
+  for (std::size_t l = 0; l + 1 < bounds.size(); ++l) {
+    for (std::size_t u = bounds[l]; u < bounds[l + 1]; ++u) {
+      std::uint16_t* dst = packed + out.begin[l] + offset[u];
+      *uploads[u].target = out.slot + offset[u];
+      for (const Part& p : uploads[u].parts) {
+        const TensorView& view = sf.at(p.name);
+        if (view.dtype != Dtype::bf16)
+          fail(p.name + " is " + dtype_name(view.dtype) + ", BF16 storage needs BF16 tensors");
+        const std::size_t count = elems_of(view.shape);
+        CUDA_CHECK(cudaMemcpyAsync(dst, view.data, count * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+        dst += count;
+      }
+    }
+  }
+  std::vector<float> staged;
+  for (std::size_t u = bounds.back(); u < uploads.size(); ++u) {
+    float* dst = b.alloc<float>(uploads[u].count);
+    *uploads[u].target = dst;
+    for (const Part& p : uploads[u].parts) {
+      const std::size_t count = elems_of(sf.at(p.name).shape);
+      staged.resize(count);
+      read_into(sf, p.name, staged.data(), count);
+      CUDA_CHECK(cudaMemcpyAsync(dst, staged.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream));
+      dst += count;
+    }
+  }
+  return out;
 }
 
 std::uint32_t alignment_of(const void* p) {
@@ -333,11 +401,12 @@ void validate(const Config& c) {
 }
 
 void Weights::load(const Safetensors& sf, const Config& cfg, const std::string& prefix, std::span<const int> indices,
-                   const std::string& final_norm, cudaStream_t stream) {
+                   const std::string& final_norm, cudaStream_t stream, const LoadOptions& options) {
   release();
   validate(cfg);
   layers_.resize(indices.size());
   std::vector<Upload> uploads;
+  std::vector<std::size_t> bounds{0};
   for (std::size_t i = 0; i < indices.size(); ++i) {
     const int index = indices[i];
     if (index < 0 || index >= int(cfg.layers.size())) fail("layer index " + std::to_string(index) + " out of range");
@@ -345,10 +414,20 @@ void Weights::load(const Safetensors& sf, const Config& cfg, const std::string& 
     layers_[i].mixer = cfg.layers[std::size_t(index)];
     const std::size_t first = uploads.size();
     describe_layer(uploads, sf, cfg, p, layers_[i]);
-    reject_extras(sf, p, uploads, first);
+    reject_extras(sf, p, uploads, first, options.foreign);
+    bounds.push_back(uploads.size());
   }
   if (!final_norm.empty()) want(uploads, sf, final_norm, {cfg.hidden}, final_norm_);
-  upload(arena_, sf, uploads, 0, stream);
+  if (options.storage == Storage::f32) {
+    upload(arena_, sf, uploads, 0, stream);
+  } else {
+    Blocks blocks = pack(arena_, sf, uploads, bounds, stream);
+    packed_ = blocks.packed;
+    slot_ = blocks.slot;
+    block_begin_ = std::move(blocks.begin);
+    block_elems_ = std::move(blocks.elems);
+  }
+  storage_ = options.storage;
   gpu::sync_setup(stream);
 }
 
@@ -356,6 +435,17 @@ void Weights::release() {
   arena_.release();
   layers_.clear();
   final_norm_ = nullptr;
+  storage_ = Storage::f32;
+  packed_ = nullptr;
+  slot_ = nullptr;
+  block_begin_.clear();
+  block_elems_.clear();
+}
+
+const Layer& Weights::stage(std::size_t index, cudaStream_t stream) const {
+  const Layer& layer = layers_.at(index);
+  if (storage_ == Storage::bf16) ops::widen(packed_ + block_begin_[index], block_elems_[index], slot_, stream);
+  return layer;
 }
 
 void Cache::plan(const Config& cfg, std::span<const Mixer> visits, int capacity, cudaStream_t stream) {
@@ -447,9 +537,15 @@ void mix(const Config& cfg, const Layer& layer, Workspace& ws, const float* x, c
 
 void forward(const Config& cfg, const Layer& layer, Workspace& ws, float* hidden, const Pass& pass) {
   check_pass(cfg, layer, ws, pass);
-  const int rows = pass.rows, inter = cfg.intermediate;
-  norm(cfg, layer.input_norm, hidden, rows, ws.normed, ws.stream);
+  norm(cfg, layer.input_norm, hidden, pass.rows, ws.normed, ws.stream);
   mix(cfg, layer, ws, ws.normed, pass, hidden, 1.0f);
+  mlp(cfg, layer, ws, hidden, pass.rows);
+}
+
+void mlp(const Config& cfg, const Layer& layer, Workspace& ws, float* hidden, int rows) {
+  if (rows <= 0 || rows > ws.max_rows) fail("mlp rows outside (0, workspace rows]");
+  if (!ws.proj || !layer.gate_up || !layer.down) fail("mlp before load/plan");
+  const int inter = cfg.intermediate;
   norm(cfg, layer.post_norm, hidden, rows, ws.normed, ws.stream);
   project(ws, rows, 2 * inter, cfg.hidden, ws.normed, layer.gate_up, ws.proj, 0.0f);
   ops::silu_mul(ws.proj, rows, inter, ws.core, ws.stream);

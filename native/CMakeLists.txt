@@ -122,7 +122,7 @@ endif()
 
 # The encoder and decoder models, each one library at the model level that only engine/codecs.cpp calls.
 # Each spec maps target suffix -> folder under src/models/ so test auto-discovery stays unchanged.
-foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "audio_codec:models/audio_codec" "acestep:models/acestep" "music3:models/music3" "yue2:models/yue2" "acemusic_decoder:models/acemusic" "qwen35:models/qwen35" "qwen21_vae:models/vae/qwen21" "qwen21_dit:models/qwen21" "longcat_vae:models/vae/longcat" "longcat_dit:models/longcat" "qwen3_tts:models/qwen3_tts")
+foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "audio_codec:models/audio_codec" "acestep:models/acestep" "music3:models/music3" "yue2:models/yue2" "acemusic_decoder:models/acemusic" "qwen35:models/qwen35" "acemusic_dit:models/acemusic_dit" "qwen21_vae:models/vae/qwen21" "qwen21_dit:models/qwen21" "longcat_vae:models/vae/longcat" "longcat_dit:models/longcat" "qwen3_tts:models/qwen3_tts")
   string(REPLACE ":" ";" pair ${spec})
   list(GET pair 0 target)
   list(GET pair 1 folder)
@@ -148,6 +148,9 @@ endif()
 if(TARGET h3_acemusic_decoder AND TARGET h3_audio_codec)
   target_link_libraries(h3_acemusic_decoder PUBLIC h3_audio_codec)  # write_wav reuses audio_codec::write_audio
 endif()
+if(TARGET h3_acemusic_dit AND TARGET h3_qwen35)
+  target_link_libraries(h3_acemusic_dit PUBLIC h3_qwen35)  # the text and flow towers run qwen35 layers
+endif()
 
 add_library(h3 SHARED $<TARGET_OBJECTS:h3_engine>)  # the C API for servers and other languages
 target_include_directories(h3 PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -158,7 +161,7 @@ if(_h3_cg_dir)
     target_link_libraries(h3 PRIVATE m pthread)
   endif()
 endif()
-foreach(target text_encoder vae audio_vae audio_codec acestep music3 yue2 acemusic_decoder qwen35 qwen21_vae qwen21_dit longcat_vae longcat_dit qwen3_tts)
+foreach(target text_encoder vae audio_vae audio_codec acestep music3 yue2 acemusic_decoder qwen35 acemusic_dit qwen21_vae qwen21_dit longcat_vae longcat_dit qwen3_tts)
   if(TARGET h3_${target})
     target_link_libraries(h3 PRIVATE h3_${target})
   endif()
@@ -277,6 +280,9 @@ endif()
 
 if(TARGET test_kernels_w4a4_c)
   target_link_libraries(test_kernels_w4a4_c PRIVATE tela_w4a4)
+endif()
+if(TARGET test_acemusic_dit_parity AND TARGET h3_acemusic_decoder)
+  target_link_libraries(test_acemusic_dit_parity PRIVATE h3_acemusic_decoder)  # --out-wav decodes the sampled latent
 endif()
 if(TARGET test_engine_options)
   add_dependencies(test_engine_options h3-cli)

@@ -2,8 +2,10 @@
 
 #include "core/check.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -264,11 +266,31 @@ __global__ void inject_kernel(const float* state, const float* __restrict__ deca
   }
 }
 
+__global__ void widen_kernel(const uint2* __restrict__ x, std::size_t quads, float4* __restrict__ y) {
+  const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < quads; i += stride) {
+    const uint2 v = x[i];
+    y[i] = make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u), __uint_as_float(v.y << 16),
+                       __uint_as_float(v.y & 0xffff0000u));
+  }
+}
+
 void require(bool ok, const char* what) {
   if (!ok) throw std::invalid_argument(std::string("qwen35::ops: ") + what);
 }
 
 }  // namespace
+
+void widen(const std::uint16_t* x, std::size_t n, float* y, cudaStream_t stream) {
+  require(x && y && n % 4 == 0, "widen needs x, y and n a multiple of 4");
+  require(reinterpret_cast<std::uintptr_t>(x) % 8 == 0 && reinterpret_cast<std::uintptr_t>(y) % 16 == 0,
+          "widen needs 8-byte aligned x and 16-byte aligned y");
+  if (n == 0) return;
+  const std::size_t quads = n / 4;
+  const unsigned blocks = unsigned(std::min<std::size_t>(blocks_for(quads), 4096));
+  widen_kernel<<<blocks, k_threads, 0, stream>>>(reinterpret_cast<const uint2*>(x), quads, reinterpret_cast<float4*>(y));
+  launched();
+}
 
 void rms_norm(Rows x, Rows y, const float* w, bool unit_offset, int rows, int cols, float eps, cudaStream_t stream) {
   require(x.base && y.base && w && cols > 0 && rows >= 0, "rms_norm needs x, y, w and cols > 0");

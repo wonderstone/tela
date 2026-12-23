@@ -62,22 +62,39 @@ struct Layer {
   const float* down = nullptr;
 };
 
+// f32 keeps every layer FP32 on the GPU. bf16 keeps the checkpoint's BF16 bits and widens one layer at a time into a
+// shared FP32 slot; widening is exact, so both run the same FP32 math.
+enum class Storage : std::uint8_t { f32, bf16 };
+
+struct LoadOptions {
+  Storage storage = Storage::f32;
+  std::vector<std::string> foreign;  // per-layer tensor names (after the layer prefix) that the caller loads itself
+};
+
 class Weights {
  public:
   // Loads `<prefix><index>.` for each index (e.g. prefix "lyrics_encoder.transformer.layers."), checking every shape;
   // final_norm names the tower's last RMSNorm weight, empty to skip it.
   void load(const Safetensors& sf, const Config& cfg, const std::string& prefix, std::span<const int> indices,
-            const std::string& final_norm, cudaStream_t stream);
+            const std::string& final_norm, cudaStream_t stream, const LoadOptions& options = {});
   void release();
+
+  // Layer i ready to run. With bf16 storage every layer's pointers alias the one slot: valid until the next stage().
+  const Layer& stage(std::size_t index, cudaStream_t stream) const;
 
   std::span<const Layer> layers() const { return layers_; }
   const float* final_norm() const { return final_norm_; }
+  Storage storage() const { return storage_; }
   std::size_t bytes() const { return arena_.capacity(); }
 
  private:
   Arena arena_;
   std::vector<Layer> layers_;
   const float* final_norm_ = nullptr;
+  Storage storage_ = Storage::f32;
+  const std::uint16_t* packed_ = nullptr;
+  float* slot_ = nullptr;
+  std::vector<std::size_t> block_begin_, block_elems_;
 };
 
 // Per-sequence decode state of one logical layer visit: conv tail [conv_width, K - 1] and recurrent state
@@ -144,6 +161,9 @@ void mix(const Config& cfg, const Layer& layer, Workspace& ws, const float* x, c
 
 // hidden = hidden + mixer(input_norm(hidden)); hidden = hidden + mlp(post_norm(hidden)).
 void forward(const Config& cfg, const Layer& layer, Workspace& ws, float* hidden, const Pass& pass);
+
+// hidden = hidden + down(silu(gate) * up)(post_norm(hidden)), the second half of forward().
+void mlp(const Config& cfg, const Layer& layer, Workspace& ws, float* hidden, int rows);
 
 // y = rms_norm(x) * (1 + w), the zero-centered Qwen3_5RMSNorm (in place when x == y).
 void norm(const Config& cfg, const float* w, const float* x, int rows, float* y, cudaStream_t stream);
