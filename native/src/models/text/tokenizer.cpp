@@ -21,6 +21,7 @@ namespace h3::text_encoder {
 namespace {
 
 #include "models/text/unicode.inc"
+#include "models/text/marks.inc"
 
 std::string read_file(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -226,6 +227,9 @@ bool is_number(std::uint32_t cp) {
   return in_ranges(cp, number_ranges);
 }
 
+// \p{M}: Qwen3.5's pre-tokenizer keeps combining marks in letter runs ([\p{L}\p{M}]+), Qwen2's does not.
+bool is_mark(std::uint32_t cp) { return cp >= 0x300 && in_ranges(cp, mark_ranges); }
+
 bool is_space(std::uint32_t cp) {
   if (cp < 0x80) return cp == ' ' || (cp >= '\t' && cp <= '\r');
   return in_ranges(cp, space_ranges);
@@ -405,8 +409,10 @@ std::string unbyte_piece(std::string_view piece) {
 
 std::uint32_t ascii_lower(std::uint32_t cp) { return (cp >= 'A' && cp <= 'Z') ? cp + 32 : cp; }
 
+// marks selects the Qwen3.5 regex: letter runs take combining marks and punctuation runs exclude them.
 template <class Emit>
-void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
+void pretokenize(std::span<const std::uint32_t> cps, bool marks, Emit&& emit) {
+  const auto is_word = [marks](std::uint32_t cp) { return is_letter(cp) || (marks && is_mark(cp)); };
   const std::size_t n = cps.size();
   std::size_t i = 0;
   while (i < n) {
@@ -428,16 +434,16 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       }
     }
 
-    if (is_letter(cps[i])) {
+    if (is_word(cps[i])) {
       std::size_t j = i + 1;
-      while (j < n && is_letter(cps[j])) ++j;
+      while (j < n && is_word(cps[j])) ++j;
       emit(cps.subspan(i, j - i));
       i = j;
       continue;
     }
-    if (cps[i] != '\r' && cps[i] != '\n' && !is_number(cps[i]) && i + 1 < n && is_letter(cps[i + 1])) {
+    if (cps[i] != '\r' && cps[i] != '\n' && !is_number(cps[i]) && i + 1 < n && is_word(cps[i + 1])) {
       std::size_t j = i + 2;
-      while (j < n && is_letter(cps[j])) ++j;
+      while (j < n && is_word(cps[j])) ++j;
       emit(cps.subspan(i, j - i));
       i = j;
       continue;
@@ -449,7 +455,7 @@ void pretokenize(std::span<const std::uint32_t> cps, Emit&& emit) {
       continue;
     }
 
-    const auto is_punct = [](std::uint32_t cp) { return !is_space(cp) && !is_letter(cp) && !is_number(cp); };
+    const auto is_punct = [&](std::uint32_t cp) { return !is_space(cp) && !is_word(cp) && !is_number(cp); };
     if (is_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_punct(cps[i + 1]))) {
       std::size_t j = (cps[i] == ' ') ? i + 2 : i + 1;
       while (j < n && is_punct(cps[j])) ++j;
@@ -540,11 +546,11 @@ void bpe_encode(std::span<const std::uint32_t> cps, const VocabMap& vocab,
 }
 
 template <class VocabMap>
-void encode_chunk(std::string_view chunk, const VocabMap& vocab,
+void encode_chunk(std::string_view chunk, bool marks, const VocabMap& vocab,
                   const std::unordered_map<std::string, int>& ranks, std::vector<std::int32_t>& out) {
   if (chunk.empty()) return;
   const std::vector<std::uint32_t> cps = nfc(chunk);
-  pretokenize(cps, [&](std::span<const std::uint32_t> tok) { bpe_encode(tok, vocab, ranks, out); });
+  pretokenize(cps, marks, [&](std::span<const std::uint32_t> tok) { bpe_encode(tok, vocab, ranks, out); });
 }
 
 
@@ -556,6 +562,7 @@ struct TokenizerJsonSax : nlohmann::json::json_sax_t {
 
   int depth = 0;
   std::string key_d1, key_d2, key_d3;
+  bool marks = false;  // a pre_tokenizer regex with \p{M} (Qwen3.5)
 
   // added_tokens item state (object at depth 2 inside depth-1 array "added_tokens")
   bool in_added_arr = false;
@@ -593,6 +600,7 @@ struct TokenizerJsonSax : nlohmann::json::json_sax_t {
   }
   bool number_float(number_float_t, const string_t&) override { return true; }
   bool string(string_t& val) override {
+    if (depth >= 2 && key_d1 == "pre_tokenizer" && val.find("\\p{M}") != std::string::npos) marks = true;
     if (in_added_obj && depth == 3 && key_d3 == "content") {
       cur_content = std::move(val);
       has_content = true;
@@ -733,6 +741,7 @@ Tokenizer Tokenizer::from_json_str(std::string_view json_text, bool add_h3_extra
   if (!nlohmann::json::sax_parse(json_text, &sax) || sax.depth != 0) {
     throw std::runtime_error("tokenizer: malformed tokenizer.json");
   }
+  tok.marks_ = sax.marks;
   tok.finalize(add_h3_extras, "tokenizer.json");
   return tok;
 }
@@ -814,7 +823,7 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
         }
       }
       if (hit) {
-        encode_chunk(text.substr(chunk_start, i - chunk_start), vocab_, ranks_, out);
+        encode_chunk(text.substr(chunk_start, i - chunk_start), marks_, vocab_, ranks_, out);
         out.push_back(hit->second);
         i += hit->first;
         chunk_start = i;
@@ -823,7 +832,7 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text) const {
     }
     ++i;
   }
-  encode_chunk(text.substr(chunk_start), vocab_, ranks_, out);
+  encode_chunk(text.substr(chunk_start), marks_, vocab_, ranks_, out);
   return out;
 }
 
@@ -858,7 +867,7 @@ std::vector<std::string> qwen2_pretokenize_nfc(std::string_view text) {
   std::vector<std::string> pieces;
   if (text.empty()) return pieces;
   const std::vector<std::uint32_t> cps = nfc(text);
-  pretokenize(cps, [&](std::span<const std::uint32_t> tok) {
+  pretokenize(cps, false, [&](std::span<const std::uint32_t> tok) {
     std::string utf8;
     utf8.reserve(tok.size() * 2);
     for (std::uint32_t cp : tok) append_utf8(cp, utf8);

@@ -40,6 +40,8 @@ class Tokenizer {
   std::optional<std::int32_t> token_to_id(std::string_view token) const;
   std::optional<std::string_view> id_to_token(std::int32_t id) const;
   std::size_t vocab_size() const noexcept { return decode_table_.size(); }
+  // tokenizer.json's pre_tokenizer regex keeps combining marks in letter runs (\p{M}, the Qwen3.5 regex).
+  bool letter_marks() const noexcept { return marks_; }
 
  private:
   void finalize(bool add_h3_extras, std::string_view label);
@@ -57,6 +59,7 @@ class Tokenizer {
   std::array<bool, 256> starts_added_{};
   std::array<std::vector<std::size_t>, 256> added_lens_{};
   std::vector<DecodeEntry> decode_table_;
+  bool marks_ = false;
 };
 
 std::vector<std::string> qwen2_pretokenize_nfc(std::string_view text);
