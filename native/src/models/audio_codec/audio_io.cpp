@@ -50,11 +50,15 @@ void write_u32_le(std::ostream& out, std::uint32_t v) {
   out.write(reinterpret_cast<const char*>(b), 4);
 }
 
-AudioBuffer read_wav_native(const std::filesystem::path& path) {
+// limits (nullable): the file size is checked before the read buffer, the format and decoded bytes before the PCM.
+AudioBuffer read_wav_native(const std::filesystem::path& path, const ReadLimits* limits = nullptr) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) throw std::runtime_error("audio_io: cannot open " + path.string());
   const std::streamsize fsize = in.tellg();
   if (fsize < 44) throw std::runtime_error("audio_io: wav file too short: " + path.string());
+  if (limits && static_cast<std::uintmax_t>(fsize) > limits->max_file_bytes)
+    throw std::invalid_argument("audio_io: " + std::to_string(fsize) + " byte file above the " +
+                                std::to_string(limits->max_file_bytes) + " byte limit");
   in.seekg(0);
   std::vector<std::uint8_t> buf(static_cast<std::size_t>(fsize));
   if (!in.read(reinterpret_cast<char*>(buf.data()), fsize)) {
@@ -105,6 +109,12 @@ AudioBuffer read_wav_native(const std::filesystem::path& path) {
     throw std::runtime_error("audio_io: invalid wav sample width in " + path.string());
   }
 
+  if (limits) {
+    check_stream(channels, sample_rate > 0x7FFFFFFFu ? 0 : static_cast<int>(sample_rate), *limits);
+    if (data_bytes / frame_bytes * channels > limits->max_decoded_bytes / sizeof(float))
+      throw std::invalid_argument("audio_io: decoded PCM above the " + std::to_string(limits->max_decoded_bytes) +
+                                  " byte limit");
+  }
   const int frames = static_cast<int>(data_bytes / frame_bytes);
   AudioBuffer out;
   out.channels = channels;
@@ -333,6 +343,68 @@ AudioBuffer read_audio(const std::filesystem::path& path) {
   for (int t = 0; t < frames; ++t) {
     for (int c = 0; c < channels; ++c) {
       out.planar[std::size_t(c) * frames + t] = inter[std::size_t(t) * channels + c];
+    }
+  }
+  return out;
+}
+
+AudioBuffer read_audio(const std::filesystem::path& path, const ReadLimits& limits) {
+  if (!limits.max_file_bytes || !limits.max_decoded_bytes || limits.min_rate <= 0 ||
+      limits.max_rate < limits.min_rate || limits.max_channels <= 0)
+    throw std::logic_error("audio_io: read_audio needs every ReadLimits bound");
+  std::error_code ec;
+  const std::uintmax_t size = std::filesystem::file_size(path, ec);
+  if (ec) throw std::runtime_error("audio_io: cannot stat " + path.string() + ": " + ec.message());
+  if (size > limits.max_file_bytes)
+    throw std::invalid_argument("audio_io: " + std::to_string(size) + " byte file above the " +
+                                std::to_string(limits.max_file_bytes) + " byte limit");
+  std::string format;
+  {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("audio_io: cannot open " + path.string());
+    char head[12] = {};
+    in.read(head, sizeof head);
+    format = sniff_container(std::string_view(head, static_cast<std::size_t>(in.gcount())));
+  }
+  if (format.empty()) throw std::invalid_argument("audio_io: not a WAV, FLAC, OGG or MP3 file: " + path.string());
+  if (format == "wav") return read_wav_native(path, &limits);
+
+  os::Process probe(ffprobe_argv(path, format), false, true, false);
+  const auto probe_bytes = probe.read_all(4096);
+  if (probe.finish() != 0 || probe_bytes.size() > 4096)
+    throw std::invalid_argument("audio_io: ffprobe rejected " + path.string() + " as " + format);
+  const std::string probe_str(reinterpret_cast<const char*>(probe_bytes.data()), probe_bytes.size());
+  int channels = 0;
+  int sample_rate = 0;
+  {
+    std::istringstream iss(probe_str);
+    std::string line;
+    while (std::getline(iss, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.starts_with("channels=")) channels = std::atoi(line.c_str() + 9);
+      else if (line.starts_with("sample_rate=")) sample_rate = std::atoi(line.c_str() + 12);
+    }
+  }
+  check_stream(channels, sample_rate, limits);
+
+  os::Process dec(ffmpeg_decode_argv(path, format, channels, sample_rate), false, true, false);
+  const auto pcm_bytes = dec.read_all(limits.max_decoded_bytes);
+  if (pcm_bytes.size() > limits.max_decoded_bytes)
+    throw std::invalid_argument("audio_io: decoded PCM above the " + std::to_string(limits.max_decoded_bytes) +
+                                " byte limit");
+  if (dec.finish() != 0) throw std::runtime_error("audio_io: ffmpeg failed decoding " + path.string());
+  const std::size_t frame_bytes = static_cast<std::size_t>(channels) * sizeof(float);
+  const int frames = static_cast<int>(pcm_bytes.size() / frame_bytes);
+  AudioBuffer out;
+  out.channels = channels;
+  out.frames = frames;
+  out.sample_rate = sample_rate;
+  out.planar.resize(static_cast<std::size_t>(channels) * static_cast<std::size_t>(frames));
+  for (int t = 0; t < frames; ++t) {
+    for (int c = 0; c < channels; ++c) {
+      float v = 0.0f;
+      std::memcpy(&v, pcm_bytes.data() + (static_cast<std::size_t>(t) * channels + c) * sizeof(float), sizeof v);
+      out.planar[static_cast<std::size_t>(c) * frames + t] = v;
     }
   }
   return out;

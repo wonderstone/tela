@@ -404,12 +404,12 @@ void Process::write_all(const void* data, std::size_t bytes) const {
 #endif
 }
 
-std::vector<std::uint8_t> Process::read_all() const {
+std::vector<std::uint8_t> Process::read_all(std::size_t limit) const {
   std::vector<std::uint8_t> out;
   std::uint8_t chunk[1 << 16];
 #ifdef _WIN32
   if (!out_) throw std::logic_error(name_ + ": stdout pipe is not open");
-  for (;;) {
+  while (out.size() <= limit) {
     DWORD got = 0;
     const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, sizeof(chunk), &got, nullptr);
     if (got > 0) out.insert(out.end(), chunk, chunk + got);
@@ -422,7 +422,7 @@ std::vector<std::uint8_t> Process::read_all() const {
   }
 #else
   if (out_ < 0) throw std::logic_error(name_ + ": stdout pipe is not open");
-  for (;;) {
+  while (out.size() <= limit) {
     const ssize_t n = ::read(out_, chunk, sizeof(chunk));
     if (n == 0) break;
     if (n < 0) {

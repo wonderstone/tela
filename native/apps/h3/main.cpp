@@ -10,6 +10,7 @@
 #include "qwen3_tts_cli.h"
 #include "preview.h"
 #include "serve.h"
+#include "soulxsinger_http.h"
 
 #include <algorithm>
 #include <chrono>
@@ -66,6 +67,7 @@ std::string usage_text() {
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela serve --acemusic-flash --acemusic-model-dir <models> [--listen 127.0.0.1:18650] [--lm-f32-resident] [--dit-f32-resident] [--acemusic-allow-root <dir> ...] [--acemusic-max-duration 600] [--acemusic-no-preload]\n"
       "       tela serve --diffrhythm2 --diffrhythm2-model-dir <dr2_tela> [--listen 127.0.0.1:18710] [--diffrhythm2-dtype f32|bf16|f16] [--diffrhythm2-dit <dir>] [--diffrhythm2-vocoder <dir>] [--diffrhythm2-allow-root <dir> ...] [--diffrhythm2-max-duration 600] [--diffrhythm2-no-preload]\n"
+      "       tela serve --soulxsinger --model-dir <models/soulxsinger> [--listen 127.0.0.1:18690] [--dtype fp32|bf16] [--peer-yields default|<port,...>] [--peer-yield-path /free] [--soulxsinger-allow-root <dir> ...] [--soulxsinger-max-seconds 300] [--soulxsinger-max-prompt-seconds 30] [--soulxsinger-no-preload]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -204,6 +206,7 @@ Cli parse_render(const std::vector<std::string>& args) {
 cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
   cli::ServeConfig cfg;
   bool port_set = false;
+  std::string generic_model_dir, generic_dtype, peer_yields;  // --model-dir / --dtype / --peer-yields: soulxsinger's
   for (FlagCursor cur{args, 0, false}; !cur.done();) {
     auto [key, eq] = cur.next();
     if (key == "port") {
@@ -326,7 +329,35 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
       const std::string val = cur.need(key, eq);
       if (val == "acemusic-flash") cfg.acemusic.enabled = true;
       else if (val == "diffrhythm2") cfg.diffrhythm2.enabled = true;
+      else if (val == "soulxsinger" || val == "soulxsinger-svc") cfg.soulxsinger.enabled = true;
       else push_engine_opt(cfg.engine_options, key, val);
+    } else if (key == "soulxsinger" || key == "soulxsinger-svc") {
+      cfg.soulxsinger.enabled = true;
+    } else if (key == "soulxsinger-model-dir") {
+      cfg.soulxsinger.enabled = true;
+      cfg.soulxsinger.model_dir = cur.need(key, eq);
+    } else if (key == "model-dir") {
+      generic_model_dir = cur.need(key, eq);
+    } else if (key == "dtype") {
+      generic_dtype = cur.need(key, eq);
+    } else if (key == "peer-yields") {
+      peer_yields = cur.need(key, eq);
+    } else if (key == "peer-yield-path") {
+      cfg.soulxsinger.peer_yield_path = cur.need(key, eq);
+      if (cfg.soulxsinger.peer_yield_path.empty() || cfg.soulxsinger.peer_yield_path.front() != '/')
+        usage("--peer-yield-path must start with '/'");
+    } else if (key == "soulxsinger-allow-root") {
+      cfg.soulxsinger.enabled = true;
+      cfg.soulxsinger.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "soulxsinger-max-seconds") {
+      cfg.soulxsinger.enabled = true;
+      cfg.soulxsinger.max_target_seconds = parse_flag_float(key, cur.need(key, eq));
+    } else if (key == "soulxsinger-max-prompt-seconds") {
+      cfg.soulxsinger.enabled = true;
+      cfg.soulxsinger.max_prompt_seconds = parse_flag_float(key, cur.need(key, eq));
+    } else if (key == "soulxsinger-no-preload") {
+      cfg.soulxsinger.enabled = true;
+      cfg.soulxsinger.preload = false;
     } else if (key == "acemusic-model-dir") {
       cfg.acemusic.enabled = true;
       cfg.acemusic.model_dir = cur.need(key, eq);
@@ -394,9 +425,28 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
   if (cfg.acemusic.enabled && cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
     usage("serve --acemusic-flash binds loopback only (127.0.0.1), got '" + cfg.host + "'");
   if (cfg.diffrhythm2.enabled && cfg.acemusic.enabled) usage("serve takes --diffrhythm2 or --acemusic-flash, not both");
+  if (cfg.diffrhythm2.enabled && cfg.soulxsinger.enabled) usage("serve takes --diffrhythm2 or --soulxsinger, not both");
   if (cfg.diffrhythm2.enabled && !port_set) cfg.port = cli::k_diffrhythm2_port;
   if (cfg.diffrhythm2.enabled && cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
     usage("serve --diffrhythm2 binds loopback only (127.0.0.1), got '" + cfg.host + "'");
+  if (cfg.soulxsinger.enabled) {
+    if (!port_set) cfg.port = cli::k_soulxsinger_port;
+    if (cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
+      usage("serve --soulxsinger binds loopback only (127.0.0.1), got '" + cfg.host + "'");
+    if (cfg.soulxsinger.model_dir.empty()) cfg.soulxsinger.model_dir = generic_model_dir;
+    if (cfg.soulxsinger.model_dir.empty()) usage("serve --soulxsinger: --model-dir <dir> is required");
+    if (!generic_dtype.empty() && !soulxsinger::parse_storage(generic_dtype, cfg.soulxsinger.storage))
+      usage("serve --soulxsinger: --dtype must be fp32 or bf16, got '" + generic_dtype + "'");
+    try {
+      cfg.soulxsinger.peer_ports = cli::soulx::parse_peer_ports(peer_yields, cfg.port);
+    } catch (const std::exception& e) {
+      usage(std::string("--peer-yields: ") + e.what());
+    }
+  } else {
+    if (!generic_model_dir.empty()) push_engine_opt(cfg.engine_options, "model-dir", generic_model_dir);
+    if (!generic_dtype.empty()) push_engine_opt(cfg.engine_options, "dtype", generic_dtype);
+    if (!peer_yields.empty()) usage("--peer-yields is only supported by serve --soulxsinger");
+  }
   return cfg;
 }
 

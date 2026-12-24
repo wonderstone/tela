@@ -1,0 +1,57 @@
+{
+  "service": "soulxsinger",
+  "model": "soulxsinger-svc",
+  "mode": "svc",
+  "host": "127.0.0.1",
+  "port": 18690,
+  "models": "E:/TelaModels/soulxsinger",
+  "dtype": "fp32",
+  "command": [
+    "h3", "serve", "--soulxsinger",
+    "--model-dir", "E:/TelaModels/soulxsinger",
+    "--listen", "127.0.0.1:18690",
+    "--dtype", "fp32",
+    "--peer-yields", "18620,18630,18640,18650,18660,18670,18680,18700,18710",
+    "--soulxsinger-allow-root", "E:/TelaOut",
+    "--soulxsinger-allow-root", "E:/TelaModels"
+  ],
+  "allow_roots": ["E:/TelaOut", "E:/TelaModels"],
+  "peer_yields": [18620, 18630, 18640, 18650, 18660, 18670, 18680, 18700, 18710],
+  "peer_yield_path": "/free",
+  "endpoints": {
+    "health": "GET /health",
+    "yield": "POST /yield",
+    "free": "POST /free",
+    "load": "POST /v1/soulxsinger/load",
+    "convert": "POST /convert",
+    "convert_alias": "POST /v1/audio/svc"
+  },
+  "components": {
+    "svc": "svc",
+    "rmvpe": "rmvpe",
+    "whisper": "whisper",
+    "dit": "dit",
+    "vocoder": "vocoder"
+  },
+  "f0": {
+    "extractor": "rmvpe",
+    "sample_rate": 16000,
+    "threshold": 0.03
+  },
+  "defaults": {
+    "pitch_shift": 0,
+    "auto_shift": true,
+    "steps": 32,
+    "cfg": 3.0,
+    "seed": 0
+  },
+  "limits": {
+    "max_prompt_seconds": 30,
+    "max_target_seconds": 300
+  },
+  "output": {
+    "sample_rate": 24000,
+    "format": "pcm16",
+    "peak_dbfs": -1.0
+  }
+}
