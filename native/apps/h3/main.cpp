@@ -68,6 +68,7 @@ std::string usage_text() {
       "       tela serve --acemusic-flash --acemusic-model-dir <models> [--listen 127.0.0.1:18650] [--lm-f32-resident] [--dit-f32-resident] [--acemusic-allow-root <dir> ...] [--acemusic-max-duration 600] [--acemusic-no-preload]\n"
       "       tela serve --diffrhythm2 --diffrhythm2-model-dir <dr2_tela> [--listen 127.0.0.1:18710] [--diffrhythm2-dtype f32|bf16|f16] [--diffrhythm2-dit <dir>] [--diffrhythm2-vocoder <dir>] [--diffrhythm2-allow-root <dir> ...] [--diffrhythm2-max-duration 600] [--diffrhythm2-no-preload]\n"
       "       tela serve --soulxsinger --model-dir <models/soulxsinger> [--listen 127.0.0.1:18690] [--dtype fp32|bf16] [--peer-yields default|<port,...>] [--peer-yield-path /free] [--soulxsinger-allow-root <dir> ...] [--soulxsinger-max-seconds 300] [--soulxsinger-max-prompt-seconds 30] [--soulxsinger-no-preload]\n"
+      "       tela serve --songgen --songgen-model-dir <songgen_root> [--listen 127.0.0.1:18700] [--songgen-dtype bf16|f16|f32] [--songgen-allow-root <dir> ...] [--songgen-max-duration 150] [--songgen-no-preload]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -330,6 +331,7 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
       if (val == "acemusic-flash") cfg.acemusic.enabled = true;
       else if (val == "diffrhythm2") cfg.diffrhythm2.enabled = true;
       else if (val == "soulxsinger" || val == "soulxsinger-svc") cfg.soulxsinger.enabled = true;
+      else if (val == "songgen" || val == "songgen-levo") cfg.songgen.enabled = true;
       else push_engine_opt(cfg.engine_options, key, val);
     } else if (key == "soulxsinger" || key == "soulxsinger-svc") {
       cfg.soulxsinger.enabled = true;
@@ -399,6 +401,25 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "diffrhythm2-no-preload") {
       cfg.diffrhythm2.enabled = true;
       cfg.diffrhythm2.preload = false;
+    } else if (key == "songgen") {
+      cfg.songgen.enabled = true;
+    } else if (key == "songgen-model-dir") {
+      cfg.songgen.enabled = true;
+      cfg.songgen.model_dir = cur.need(key, eq);
+    } else if (key == "songgen-dtype") {
+      cfg.songgen.enabled = true;
+      cfg.songgen.dtype = cur.need(key, eq);
+      if (cfg.songgen.dtype != "f32" && cfg.songgen.dtype != "bf16" && cfg.songgen.dtype != "f16")
+        usage("--songgen-dtype must be f32, bf16 or f16");
+    } else if (key == "songgen-max-duration") {
+      cfg.songgen.enabled = true;
+      cfg.songgen.max_duration = parse_flag_float(key, cur.need(key, eq));
+    } else if (key == "songgen-allow-root") {
+      cfg.songgen.enabled = true;
+      cfg.songgen.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "songgen-no-preload") {
+      cfg.songgen.enabled = true;
+      cfg.songgen.preload = false;
     } else if (key == "yue2") {
       cfg.yue2.enabled = true;
     } else if (key == "yue2-model") {
@@ -429,6 +450,12 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
   if (cfg.diffrhythm2.enabled && !port_set) cfg.port = cli::k_diffrhythm2_port;
   if (cfg.diffrhythm2.enabled && cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
     usage("serve --diffrhythm2 binds loopback only (127.0.0.1), got '" + cfg.host + "'");
+  if (cfg.songgen.enabled && cfg.acemusic.enabled) usage("serve takes --songgen or --acemusic-flash, not both");
+  if (cfg.songgen.enabled && cfg.diffrhythm2.enabled) usage("serve takes --songgen or --diffrhythm2, not both");
+  if (cfg.songgen.enabled && cfg.soulxsinger.enabled) usage("serve takes --songgen or --soulxsinger, not both");
+  if (cfg.songgen.enabled && !port_set) cfg.port = cli::k_songgen_port;
+  if (cfg.songgen.enabled && cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
+    usage("serve --songgen binds loopback only (127.0.0.1), got '" + cfg.host + "'");
   if (cfg.soulxsinger.enabled) {
     if (!port_set) cfg.port = cli::k_soulxsinger_port;
     if (cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")

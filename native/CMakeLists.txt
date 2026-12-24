@@ -122,7 +122,7 @@ endif()
 
 # The encoder and decoder models, each one library at the model level that only engine/codecs.cpp calls.
 # Each spec maps target suffix -> folder under src/models/ so test auto-discovery stays unchanged.
-foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "audio_codec:models/audio_codec" "acestep:models/acestep" "music3:models/music3" "yue2:models/yue2" "acemusic_decoder:models/acemusic" "qwen35:models/qwen35" "acemusic_dit:models/acemusic_dit" "acemusic_lm:models/acemusic_lm" "qwen21_vae:models/vae/qwen21" "qwen21_dit:models/qwen21" "longcat_vae:models/vae/longcat" "longcat_dit:models/longcat" "qwen3_tts:models/qwen3_tts" "diffrhythm2:models/diffrhythm2" "soulxsinger:models/soulxsinger")
+foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "audio_codec:models/audio_codec" "acestep:models/acestep" "music3:models/music3" "yue2:models/yue2" "acemusic_decoder:models/acemusic" "qwen35:models/qwen35" "acemusic_dit:models/acemusic_dit" "acemusic_lm:models/acemusic_lm" "qwen21_vae:models/vae/qwen21" "qwen21_dit:models/qwen21" "longcat_vae:models/vae/longcat" "longcat_dit:models/longcat" "qwen3_tts:models/qwen3_tts" "diffrhythm2:models/diffrhythm2" "soulxsinger:models/soulxsinger" "songgen:models/songgen")
   string(REPLACE ":" ";" pair ${spec})
   list(GET pair 0 target)
   list(GET pair 1 folder)
@@ -160,6 +160,9 @@ endif()
 if(TARGET h3_diffrhythm2 AND TARGET h3_qwen35 AND TARGET h3_audio_codec)
   target_link_libraries(h3_diffrhythm2 PUBLIC h3_qwen35 h3_audio_codec)  # qwen35 norm/rope/softmax ops, write_audio
 endif()
+if(TARGET h3_songgen AND TARGET h3_audio_codec)
+  target_link_libraries(h3_songgen PUBLIC h3_audio_codec)  # the Stable Audio VAE runs audio_codec::AutoencoderOobleck
+endif()
 
 add_library(h3 SHARED $<TARGET_OBJECTS:h3_engine>)  # the C API for servers and other languages
 target_include_directories(h3 PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -170,7 +173,7 @@ if(_h3_cg_dir)
     target_link_libraries(h3 PRIVATE m pthread)
   endif()
 endif()
-foreach(target text_encoder vae audio_vae audio_codec acestep music3 yue2 acemusic_decoder qwen35 acemusic_dit acemusic_lm qwen21_vae qwen21_dit longcat_vae longcat_dit qwen3_tts diffrhythm2 soulxsinger)
+foreach(target text_encoder vae audio_vae audio_codec acestep music3 yue2 acemusic_decoder qwen35 acemusic_dit acemusic_lm qwen21_vae qwen21_dit longcat_vae longcat_dit qwen3_tts diffrhythm2 soulxsinger songgen)
   if(TARGET h3_${target})
     target_link_libraries(h3 PRIVATE h3_${target})
   endif()
@@ -208,7 +211,7 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
-add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp apps/h3/qwen21_serve.cpp apps/h3/longcat_cli.cpp apps/h3/longcat_serve.cpp apps/h3/qwen3_tts_cli.cpp apps/h3/qwen3_tts_serve.cpp apps/h3/acestep_cli.cpp apps/h3/acestep_serve.cpp apps/h3/music3_cli.cpp apps/h3/music3_serve.cpp apps/h3/acemusic_serve.cpp apps/h3/diffrhythm2_serve.cpp apps/h3/soulxsinger_serve.cpp apps/h3/yue2_cli.cpp apps/h3/yue2_serve.cpp)
+add_executable(h3-cli apps/h3/main.cpp apps/h3/serve.cpp apps/h3/preview.cpp apps/h3/qwen21_serve.cpp apps/h3/longcat_cli.cpp apps/h3/longcat_serve.cpp apps/h3/qwen3_tts_cli.cpp apps/h3/qwen3_tts_serve.cpp apps/h3/acestep_cli.cpp apps/h3/acestep_serve.cpp apps/h3/music3_cli.cpp apps/h3/music3_serve.cpp apps/h3/acemusic_serve.cpp apps/h3/diffrhythm2_serve.cpp apps/h3/soulxsinger_serve.cpp apps/h3/songgen_serve.cpp apps/h3/yue2_cli.cpp apps/h3/yue2_serve.cpp)
 set_target_properties(h3-cli PROPERTIES OUTPUT_NAME h3)
 target_include_directories(h3-cli PRIVATE apps/h3)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)

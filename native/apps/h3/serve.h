@@ -9,6 +9,7 @@
 #include "acemusic_serve.h"
 #include "diffrhythm2_serve.h"
 #include "soulxsinger_serve.h"
+#include "songgen_serve.h"
 #include "yue2_serve.h"
 #include "qwen3_tts_serve.h"
 #include "h3/engine.h"
@@ -48,6 +49,7 @@ struct ServeConfig {
   AceMusicServeConfig acemusic;
   Diffrhythm2ServeConfig diffrhythm2;
   SoulXSingerServeConfig soulxsinger;
+  SonggenServeConfig songgen;
   YuE2ServeConfig yue2;
 };
 

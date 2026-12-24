@@ -1,0 +1,56 @@
+{
+  "_comment": "Template for the resident SongGeneration (LeVo) service (h3 serve --songgen). Every sibling h3 serve mode answers POST /free with a full GPU release; this service also answers POST /yield. There is no native lyric / description / prompt-audio frontend: /generate takes a conditions safetensors (tools/dump_songgen_parity.py --conditions) or vocal + bgm codes. Paths are examples for Win3090.",
+  "service": "songgen",
+  "model": "songgen-levo",
+  "port": 18700,
+  "bind": "127.0.0.1",
+  "launch": {
+    "exe": "E:\\TelaBuild\\build-489-sm86\\h3.exe",
+    "args": [
+      "serve", "--songgen",
+      "--songgen-model-dir", "E:\\TelaModels\\songgen",
+      "--songgen-dtype", "bf16",
+      "--songgen-allow-root", "E:\\tela_out",
+      "--songgen-allow-root", "E:\\TelaParity\\songgen",
+      "--songgen-max-duration", "150",
+      "--listen", "127.0.0.1:18700"
+    ],
+    "lazy_args": ["--songgen-no-preload"],
+    "fp32_tier_args": ["--songgen-dtype", "f32"]
+  },
+  "endpoints": {
+    "health": {"method": "GET", "path": "/health", "aliases": ["/v1/songgen/health"], "ready_field": "ready", "state_field": "state"},
+    "yield": {"method": "POST", "path": "/yield", "aliases": ["/free", "/v1/songgen/unload"], "body": {"peer": "<caller port>", "reason": "gpu lease"}},
+    "load": {"method": "POST", "path": "/v1/songgen/load"},
+    "generate": {"method": "POST", "path": "/generate", "aliases": ["/v1/audio/generations", "/v1/songgen/generate"]}
+  },
+  "request": {
+    "sources": {
+      "conditions_path": "safetensors with cond_prefix / cond_track [rows, 1536] (+ uncond_prefix / uncond_track for cfg_scale != 1, optional banned_mixed)",
+      "codes": "vocal_codes + bgm_codes, int arrays of equal length (25 per second), decoded by Flow1dVAE + VAE only"
+    },
+    "rejected_without_frontend": ["lyrics", "description", "prompt", "style", "prompt_audio_path", "auto_prompt"],
+    "output_mode": ["mixed", "vocal", "bgm", "separate"],
+    "separate_files": "<output_path> (mixed), <stem>_vocal<ext>, <stem>_bgm<ext>; base64: audio_base64, vocal_base64, bgm_base64"
+  },
+  "defaults": {"duration_s": 150, "steps": 10, "cfg_scale": 1.5, "flow_cfg_scale": 1.5, "output_mode": "mixed", "sample_rate": 48000, "channels": 2, "peak_dbfs": -1.0},
+  "gpu_lease": {
+    "mode": "single_gpu_exclusive",
+    "device": 0,
+    "before_generate": "POST every peer_yields entry, then send the request (this service reloads lazily on it)",
+    "on_peer_request": "POST /yield (waits for a song in flight, then frees the LM, the flow decoder and the VAE)",
+    "reload": "lazy_on_next_generate",
+    "resident_vram_mib_estimate": {"bf16_or_f16": 8200, "f32": 13800, "lm_kv_during_song": "planned per song from --songgen-max-duration and freed after the LM stage", "note": "estimate; read vram_mib / weights from GET /health on Win3090"}
+  },
+  "peer_yields": [
+    {"port": 18620, "method": "POST", "url": "http://127.0.0.1:18620/free"},
+    {"port": 18630, "method": "POST", "url": "http://127.0.0.1:18630/free"},
+    {"port": 18640, "method": "POST", "url": "http://127.0.0.1:18640/free"},
+    {"port": 18650, "method": "POST", "url": "http://127.0.0.1:18650/free", "service": "acemusic-flash"},
+    {"port": 18660, "method": "POST", "url": "http://127.0.0.1:18660/free"},
+    {"port": 18670, "method": "POST", "url": "http://127.0.0.1:18670/free"},
+    {"port": 18680, "method": "POST", "url": "http://127.0.0.1:18680/free"},
+    {"port": 18690, "method": "POST", "url": "http://127.0.0.1:18690/free"},
+    {"port": 18710, "method": "POST", "url": "http://127.0.0.1:18710/free", "service": "diffrhythm2"}
+  ]
+}
