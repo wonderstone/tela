@@ -144,6 +144,21 @@ Layer carve_layer(Bump& b) {
   return l;
 }
 
+using Shape = std::vector<std::int64_t>;
+
+std::string shape_text(const Shape& s) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < s.size(); ++i) out += (i ? ", " : "") + std::to_string(s[i]);
+  return out + "]";
+}
+
+// post_quant_conv may be saved as Linear [24, 24] or as a 1x1(x1) conv [24, 24, 1, ...]; crispvae.py reshapes it.
+bool squeezes_to(const Shape& got, const Shape& want) {
+  if (got.size() < want.size() || !std::equal(want.begin(), want.end(), got.begin())) return false;
+  return std::all_of(got.begin() + std::ptrdiff_t(want.size()), got.end(), [](std::int64_t d) { return d == 1; });
+}
+
+// Every tensor is checked against the exact torch parameter shape of crispvae.py before a byte is copied.
 struct Loader {
   const Safetensors& st;
 
@@ -153,82 +168,100 @@ struct Loader {
     throw std::runtime_error("crispvae: checkpoint has no tensor " + name);
   }
 
-  void tensor(const std::string& name, bf16* dst, std::size_t count) const {
+  void tensor(const std::string& name, bf16* dst, const Shape& want, bool squeeze = false) const {
     const std::string k = key(name);
-    if (st.at(k).dtype == Dtype::i8)
+    const TensorView& v = st.at(k);
+    if (v.dtype == Dtype::i8)
       throw std::runtime_error("crispvae: " + k + " is int8 (ConvRot); only the bf16 checkpoint decodes natively so far");
+    if (squeeze ? !squeezes_to(v.shape, want) : v.shape != want)
+      throw std::runtime_error("crispvae: " + k + " has shape " + shape_text(v.shape) + ", expected " +
+                               shape_text(want) + (squeeze ? " (trailing 1s allowed)" : ""));
+    std::size_t count = 1;
+    for (std::int64_t d : want) count *= std::size_t(d);
     read_into(st, k, dst, count);
   }
 
-  void linear(const std::string& name, const Linear& l) const {
-    tensor(name + ".weight", l.w, std::size_t(l.n) * l.k);
-    if (l.b) tensor(name + ".bias", l.b, std::size_t(l.n));
+  void bias(const std::string& name, const Linear& l) const {
+    if (l.b) tensor(name + ".bias", l.b, {l.n});
+  }
+
+  // nn.Linear: weight [n, k].
+  void fc(const std::string& name, const Linear& l) const {
+    tensor(name + ".weight", l.w, {l.n, l.k});
+    bias(name, l);
+  }
+
+  // nn.Conv2d with a kxk kernel carved as n x (cin * k * k): weight [n, cin, k, k] (depthwise: cin = 1).
+  void conv(const std::string& name, const Linear& l, int k) const {
+    tensor(name + ".weight", l.w, {l.n, l.k / (k * k), k, k});
+    bias(name, l);
   }
 
   void dense(const std::string& name, const DenseBlock& d) const {
-    linear(name + ".conv", d.conv);
-    linear(name + ".tconv.mix", d.mix);
-    tensor(name + ".norm.weight", d.gn_w, std::size_t(d.conv.n));
-    tensor(name + ".norm.bias", d.gn_b, std::size_t(d.conv.n));
+    conv(name + ".conv", d.conv, 3);
+    conv(name + ".tconv.mix", d.mix, 1);
+    tensor(name + ".norm.weight", d.gn_w, {d.conv.n});
+    tensor(name + ".norm.bias", d.gn_b, {d.conv.n});
   }
 };
 
 void load_anchor(const Loader& ld, const Statics& s) {
-  ld.linear("anchor.k_proj", s.k_proj);
-  ld.tensor("anchor.query", s.query, std::size_t(k_anchor_heads) * k_anchor_key);
-  ld.linear("anchor.proj", s.a_proj);
+  ld.fc("anchor.k_proj", s.k_proj);
+  ld.tensor("anchor.query", s.query, {k_anchor_heads, k_anchor_key});
+  ld.fc("anchor.proj", s.a_proj);
   for (int i = 0; i < 3; ++i) {
     const std::string n = std::to_string(i);
-    ld.linear("anchor.convs." + n, s.a_conv[std::size_t(i)]);
-    ld.tensor("anchor.norms." + n + ".weight", s.a_gn_w[std::size_t(i)], k_anchor_ch);
-    ld.tensor("anchor.norms." + n + ".bias", s.a_gn_b[std::size_t(i)], k_anchor_ch);
+    ld.conv("anchor.convs." + n, s.a_conv[std::size_t(i)], 3);
+    ld.tensor("anchor.norms." + n + ".weight", s.a_gn_w[std::size_t(i)], {k_anchor_ch});
+    ld.tensor("anchor.norms." + n + ".bias", s.a_gn_b[std::size_t(i)], {k_anchor_ch});
   }
   for (int i = 0; i < 2; ++i) {
-    ld.linear("tap_gate." + std::to_string(i), s.tap_gate[std::size_t(i)]);
-    ld.linear("tap_up." + std::to_string(i), s.tap_up[std::size_t(i)]);
+    ld.fc("tap_gate." + std::to_string(i), s.tap_gate[std::size_t(i)]);
+    ld.fc("tap_up." + std::to_string(i), s.tap_up[std::size_t(i)]);
   }
 }
 
 void load_detail(const Loader& ld, const Statics& s) {
-  ld.linear("detail.detail_in", s.detail_in);
-  ld.linear("detail.rgb_q_proj", s.rgb_q);
+  ld.fc("detail.detail_in", s.detail_in);
+  ld.conv("detail.rgb_q_proj", s.rgb_q, 1);
   for (std::size_t i = 0; i < s.q_blocks.size(); ++i) ld.dense("detail.q_blocks." + std::to_string(i), s.q_blocks[i]);
-  ld.linear("detail.up_h", s.up_h);
-  ld.linear("detail.rgb_h_proj", s.rgb_h);
+  ld.conv("detail.up_h", s.up_h, 1);
+  ld.conv("detail.rgb_h_proj", s.rgb_h, 1);
   for (std::size_t i = 0; i < s.h_blocks.size(); ++i) ld.dense("detail.h_blocks." + std::to_string(i), s.h_blocks[i]);
-  ld.linear("detail.up_f", s.up_f);
-  ld.linear("detail.rgb_f_proj", s.rgb_f);
+  ld.conv("detail.up_f", s.up_f, 1);
+  ld.conv("detail.rgb_f_proj", s.rgb_f, 1);
   for (std::size_t i = 0; i < s.f_blocks.size(); ++i) {
     const std::string p = "detail.f_blocks." + std::to_string(i);
-    ld.linear(p + ".dw", s.f_blocks[i].dw);
-    ld.tensor(p + ".tdw.w", s.f_blocks[i].tdw, 3 * k_f_ch);
-    ld.linear(p + ".pw1", s.f_blocks[i].pw1);
-    ld.linear(p + ".pw2", s.f_blocks[i].pw2);
+    ld.conv(p + ".dw", s.f_blocks[i].dw, 3);
+    ld.tensor(p + ".tdw.w", s.f_blocks[i].tdw, {3, k_f_ch, 1, 1});
+    ld.conv(p + ".pw1", s.f_blocks[i].pw1, 1);
+    ld.conv(p + ".pw2", s.f_blocks[i].pw2, 1);
   }
-  ld.linear("detail.out_conv", s.out_conv);
+  ld.conv("detail.out_conv", s.out_conv, 3);
 }
 
 void load_statics(const Loader& ld, const Statics& s, const Config& c) {
-  ld.linear("post_quant_conv", s.post_q);
-  ld.linear("x_embedder", s.x_emb);
-  ld.tensor("register_tokens", s.reg, std::size_t(k_registers) * k_dim);
-  ld.tensor("norm_out.weight", s.norm_out_w, k_dim);
-  ld.tensor("norm_out.bias", s.norm_out_b, k_dim);
-  ld.linear("proj_out", s.proj_out);
+  ld.tensor("post_quant_conv.weight", s.post_q.w, {s.post_q.n, s.post_q.k}, true);
+  ld.bias("post_quant_conv", s.post_q);
+  ld.fc("x_embedder", s.x_emb);
+  ld.tensor("register_tokens", s.reg, {1, k_registers, k_dim});
+  ld.tensor("norm_out.weight", s.norm_out_w, {k_dim});
+  ld.tensor("norm_out.bias", s.norm_out_b, {k_dim});
+  ld.fc("proj_out", s.proj_out);
   if (c.use_anchor) load_anchor(ld, s);
   if (c.use_detail) load_detail(ld, s);
 }
 
 void load_layer(const Loader& ld, const Layer& l, int index) {
   const std::string p = "blocks." + std::to_string(index);
-  ld.tensor(p + ".norm1.weight", l.norm1, k_dim);
-  ld.tensor(p + ".scale1", l.scale1, k_dim);
-  ld.tensor(p + ".norm2.weight", l.norm2, k_dim);
-  ld.tensor(p + ".scale2", l.scale2, k_dim);
-  ld.linear(p + ".attn.to_qkv", l.qkv);
-  ld.linear(p + ".attn.to_out", l.out);
-  ld.linear(p + ".ff.w1", l.w1);
-  ld.linear(p + ".ff.w2", l.w2);
+  ld.tensor(p + ".norm1.weight", l.norm1, {k_dim});
+  ld.tensor(p + ".scale1", l.scale1, {k_dim});
+  ld.tensor(p + ".norm2.weight", l.norm2, {k_dim});
+  ld.tensor(p + ".scale2", l.scale2, {k_dim});
+  ld.fc(p + ".attn.to_qkv", l.qkv);
+  ld.fc(p + ".attn.to_out", l.out);
+  ld.fc(p + ".ff.w1", l.w1);
+  ld.fc(p + ".ff.w2", l.w2);
 }
 
 struct Event {
@@ -411,6 +444,21 @@ struct Decoder::Impl {
   const Geometry& geometry(int T, int H, int W) const {
     if (!geo || geo->T != T || geo->H != H || geo->W != W) geo = std::make_unique<Geometry>(build_geometry(T, H, W));
     return *geo;
+  }
+
+  // Arena bytes one decode needs (weights stay resident in the arena next to the scratch), held to vram_budget.
+  // No tiled fallback exists, so an over-budget decode fails before the arena grows.
+  std::size_t arena_bytes(const Geometry& g, bool with_f32) const {
+    Bump b = Bump::measure();
+    carve_scratch(b, sizes(), g, with_f32);
+    const std::size_t need = b.bytes();
+    if (vram_budget == 0 || need <= vram_budget) return need;
+    auto mib = [](std::size_t bytes) { return std::to_string((bytes + (std::size_t(1) << 20) - 1) >> 20); };
+    throw std::runtime_error("crispvae: decoding latent " + std::to_string(g.T) + "x" + std::to_string(g.H) + "x" +
+                             std::to_string(g.W) + " needs " + std::to_string(need) + " bytes (" + mib(need) +
+                             " MiB: " + mib(weights_bytes()) + " MiB weights + " + mib(need - weights_bytes()) +
+                             " MiB scratch) but the VRAM budget is " + std::to_string(vram_budget) + " bytes (" +
+                             mib(vram_budget) + " MiB)");
   }
 
   std::byte* ensure_io(std::size_t slot_bytes) const {
@@ -689,35 +737,41 @@ const Config& Decoder::config() const { return impl_->cfg; }
 void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget = bytes; }
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w, bool with_f32) const {
-  const Geometry& g = impl_->geometry(t == 1 ? k_block : t, h, w);
-  Bump b = Bump::measure();
-  carve_scratch(b, impl_->sizes(), g, with_f32);
-  return b.bytes();
+  if (t <= 0) throw std::invalid_argument("crispvae: latent_t must be positive");
+  return impl_->arena_bytes(impl_->geometry(t == 1 ? k_block : t, h, w), with_f32);
 }
 
 std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h, int w, void* scratch,
                                           std::size_t scratch_bytes, cudaStream_t stream,
                                           std::vector<float>* frames_f32) const {
-  if (latent == nullptr || t <= 0 || h <= 0 || w <= 0) throw std::invalid_argument("crispvae: invalid latent");
+  if (latent == nullptr) throw std::invalid_argument("crispvae: null latent");
   const bool still = t == 1;
+  check_dims(still ? k_block : t, h, w);
+  const Geometry& g = impl_->geometry(still ? k_block : t, h, w);
+  const std::size_t need = impl_->arena_bytes(g, frames_f32 != nullptr);
+  if (scratch_bytes < need)
+    throw std::runtime_error("crispvae: scratch arena holds " + std::to_string(scratch_bytes) + " bytes, decode needs " +
+                             std::to_string(need));
+  const int total = output_frames(t);
+  const std::size_t frame_bytes = checked_mul(std::size_t(256) * std::size_t(g.HW), 3, "output frame bytes");
+  const std::size_t out_bytes = checked_mul(std::size_t(total), frame_bytes, "output bytes");
+  if (frames_f32) checked_mul(out_bytes, sizeof(float), "f32 output bytes");
+
   std::vector<float> repeated;
   const float* z = latent;
   if (still) {
-    const std::size_t plane = std::size_t(h) * w;
-    repeated.resize(std::size_t(k_latent) * k_block * plane);
+    const std::size_t plane = std::size_t(h) * std::size_t(w);
+    repeated.resize(checked_mul(std::size_t(k_latent) * k_block, plane, "still latent repeat"));
     for (int c = 0; c < k_latent; ++c)
       for (int k = 0; k < k_block; ++k)
         std::memcpy(repeated.data() + (std::size_t(c) * k_block + k) * plane, latent + std::size_t(c) * plane,
                     plane * sizeof(float));
     z = repeated.data();
   }
-  const Geometry& g = impl_->geometry(still ? k_block : t, h, w);
   Bump b = Bump::over(scratch, scratch_bytes);
   const Scratch s = carve_scratch(b, impl_->sizes(), g, frames_f32 != nullptr);
 
-  const int total = output_frames(t);
-  const std::size_t frame_bytes = std::size_t(256) * g.HW * 3;
-  std::vector<std::uint8_t> out(static_cast<std::size_t>(total) * frame_bytes);
+  std::vector<std::uint8_t> out(out_bytes);
   if (frames_f32) frames_f32->assign(out.size(), 0.f);
   DrainGuard guard{stream};
   Stager stager(impl_->ensure_io(std::size_t(k_block_frames_max) * frame_bytes), std::size_t(k_block_frames_max) * frame_bytes);

@@ -102,8 +102,11 @@ int main() {
 
     const crisp::Metadata meta{{"tela.arch", "h3_perceiver_fast_vae"}, {"tela.num_layers", "24"}, {"tela.tap_at", "20"},
                                {"tela.use_anchor", "1"}, {"tela.use_detail", "1"}};
-    std::vector<std::string> names{"anchor.query", "detail.out_conv.weight"};
-    for (int l = 0; l < 24; ++l) names.push_back("blocks." + std::to_string(l) + ".attn.to_qkv.weight");
+    std::vector<std::string> names{"anchor.query", "anchor.k_proj.weight", "tap_gate.0.weight", "tap_up.1.bias",
+                                   "detail.out_conv.weight", "detail.h_blocks.0.conv.weight",
+                                   "detail.h_blocks.1.conv.weight", "detail.f_blocks.0.dw.weight"};
+    for (int i = 0; i < 4; ++i) names.push_back("detail.q_blocks." + std::to_string(i) + ".conv.weight");
+    for (int l = 0; l < 24; ++l) names.push_back("decoder.blocks." + std::to_string(l) + ".attn.to_qkv.weight");
     check::require(crisp::is_crisp(meta, names) && crisp::is_crisp({}, names), "crisp detected by metadata or names");
     check::require(!crisp::is_crisp({}, {"decoder.transformer_blocks.0.attn.to_qkv.weight", "latents_mean"}),
                    "stock 36L is not crisp");
@@ -111,8 +114,62 @@ int main() {
     check::require(c.layers == 24 && c.tap_at == 20 && c.use_anchor && c.use_detail &&
                        c.q_dil == std::vector<int>{1, 1, 2, 4} && c.f_depth == 1,
                    "crisp config");
+    check::require(crisp::read_config({}, names).q_dil == std::vector<int>{1, 1, 2, 4}, "untagged config by tensors");
     check::require(!check::error_of([&] { crisp::read_config({{"tela.num_layers", "36"}}, names); }).empty(),
                    "layer count mismatch throws");
+
+    // Blocker 1: a tag and the tensors must agree; metadata parses strictly and must match the saved components.
+    auto with = [&](std::string key, std::string value) {
+      crisp::Metadata m = meta;
+      m[key] = value;
+      return m;
+    };
+    auto rejects = [](const std::string& tag, auto fn) {
+      const std::string err = check::error_of(fn);
+      check::require(!err.empty(), tag + " must throw");
+    };
+    rejects("foreign tela.arch with crisp tensors", [&] { crisp::is_crisp(with("tela.arch", "sol_h3_vae"), names); });
+    rejects("foreign tela.arch in read_config", [&] { crisp::read_config(with("tela.arch", "sol_h3_vae"), names); });
+    rejects("crisp tag without crisp tensors",
+            [&] { crisp::is_crisp(meta, {"decoder.transformer_blocks.0.attn.to_qkv.weight"}); });
+    check::require(!crisp::is_crisp({{"tela.arch", "sol_h3_vae"}}, {"decoder.transformer_blocks.0.attn.to_qkv.weight"}),
+                   "foreign tag without crisp tensors stays stock");
+    {
+      const std::string err = check::error_of([&] { crisp::read_config(with("tela.use_anchor", "0"), names); });
+      check::require(err.find("use_anchor") != std::string::npos, "use_anchor=0 with anchor tensors: " + err);
+    }
+    {
+      const std::string err = check::error_of([&] { crisp::read_config(with("tela.q_dil", "1,1,2"), names); });
+      check::require(err.find("q_blocks") != std::string::npos, "truncated q_dil: " + err);
+    }
+    rejects("use_detail=0 with detail tensors", [&] { crisp::read_config(with("tela.use_detail", "0"), names); });
+    rejects("f_depth=2 with one f block", [&] { crisp::read_config(with("tela.f_depth", "2"), names); });
+    rejects("num_layers trailing garbage", [&] { crisp::read_config(with("tela.num_layers", "24x"), names); });
+    rejects("tap_at empty", [&] { crisp::read_config(with("tela.tap_at", ""), names); });
+    rejects("use_anchor not 0/1", [&] { crisp::read_config(with("tela.use_anchor", "yes"), names); });
+    rejects("q_dil trailing comma", [&] { crisp::read_config(with("tela.q_dil", "1,1,2,4,"), names); });
+    rejects("q_dil garbage", [&] { crisp::read_config(with("tela.q_dil", "1,1,2,4abc"), names); });
+    rejects("q_dil zero dilation", [&] { crisp::read_config(with("tela.q_dil", "1,0,2,4"), names); });
+    check::require(crisp::read_config(with("tela.q_dil", "1, 1, 2, 4"), names).q_dil == std::vector<int>{1, 1, 2, 4},
+                   "q_dil tolerates blanks like Python int()");
+    {
+      std::vector<std::string> gap = names;
+      gap.push_back("blocks.30.attn.to_qkv.weight");
+      rejects("non-contiguous block ids", [&] { crisp::read_config({}, gap); });
+    }
+
+    // Blocker 4: derived sizes are checked in 64 bits before anything narrows to int.
+    {
+      const std::string err = check::error_of([] { crisp::build_geometry(2, 32768, 65536); });
+      check::require(err.find("too large") != std::string::npos, "H*W overflow rejected: " + err);
+    }
+    rejects("output pixels overflow", [] { crisp::check_dims(1, 4096, 4096); });
+    rejects("token count overflow", [] { crisp::check_dims(1 << 20, 64, 64); });
+    rejects("output frame overflow", [] { crisp::output_frames(0x7fffffff); });
+    rejects("non-positive dims", [] { crisp::check_dims(5, 0, 8); });
+    crisp::check_dims(47, 44, 80);
+    crisp::check_dims(5, 2048, 2048);
+    rejects("size_t multiply overflow", [] { crisp::checked_mul(std::size_t(1) << 40, std::size_t(1) << 40, "t"); });
     check::require(crisp::parse_arch("auto") == crisp::Arch::automatic && crisp::parse_arch("crispvae") == crisp::Arch::crisp &&
                        crisp::parse_arch("stock36") == crisp::Arch::stock36,
                    "arch names");

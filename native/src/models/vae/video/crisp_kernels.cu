@@ -583,7 +583,11 @@ void launch_embed_prep(const float* z, int T, int HW, const bf16* post_w, const 
                        cudaStream_t stream) {
   LatentStats ls{};
   for (int c = 0; c < k_latent; ++c) ls.mean[c] = float(k_lat_mean[c]), ls.stdv[c] = float(k_lat_std[c]);
-  const int n = T * HW;
+  const long long tokens = (long long)T * HW;
+  if (T <= 0 || HW <= 0 || tokens > 0x7fffffffLL)
+    throw std::invalid_argument("crispvae: embed of " + std::to_string(T) + "x" + std::to_string(HW) +
+                                " tokens exceeds the int32 index range");
+  const int n = int(tokens);
   embed_prep_kernel<<<grid_for(n), k_threads, 0, stream>>>(z, n, post_w, post_b, ls, out);
   launched();
 }

@@ -1,9 +1,13 @@
 #include "models/vae/video/crisp_geometry.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace h3::vae::crisp {
@@ -20,37 +24,95 @@ bool has_name(const std::vector<std::string>& names, std::string_view want) {
   return std::any_of(names.begin(), names.end(), [&](const std::string& n) { return strip_prefix(n) == want; });
 }
 
-int count_blocks(const std::vector<std::string>& names) {
+bool has_prefix(const std::vector<std::string>& names, std::string_view want) {
+  return std::any_of(names.begin(), names.end(), [&](const std::string& n) { return strip_prefix(n).starts_with(want); });
+}
+
+std::string_view trim(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return s;
+}
+
+// The whole text must be one base-10 int (surrounding blanks allowed, as Python's int() allows them).
+int parse_int(std::string_view raw, std::string_view what) {
+  const std::string_view text = trim(raw);
+  int v = 0;
+  const char* end = text.data() + text.size();
+  const auto [ptr, ec] = std::from_chars(text.data(), end, v);
+  if (text.empty() || ec != std::errc{} || ptr != end)
+    throw std::runtime_error("crispvae: " + std::string(what) + " = '" + std::string(raw) + "' is not an integer");
+  return v;
+}
+
+std::vector<int> parse_ints(std::string_view csv, std::string_view what) {
+  std::vector<int> out;
+  std::size_t at = 0;
+  for (;;) {
+    const std::size_t comma = csv.find(',', at);
+    const std::size_t len = comma == std::string_view::npos ? std::string_view::npos : comma - at;
+    out.push_back(parse_int(csv.substr(at, len), what));
+    if (comma == std::string_view::npos) return out;
+    at = comma + 1;
+  }
+}
+
+// Distinct <prefix><i>.* indices among the tensor names; a non-integer index is a malformed checkpoint.
+std::set<int> indices(const std::vector<std::string>& names, std::string_view prefix) {
   std::set<int> ids;
   for (const std::string& raw : names) {
     const std::string_view n = strip_prefix(raw);
-    if (!n.starts_with("blocks.")) continue;
-    const std::string_view rest = n.substr(7);
-    const std::size_t dot = rest.find('.');
-    ids.insert(std::stoi(std::string(rest.substr(0, dot))));
+    if (!n.starts_with(prefix)) continue;
+    const std::string_view rest = n.substr(prefix.size());
+    const int id = parse_int(rest.substr(0, rest.find('.')), "index in tensor " + raw);
+    if (id < 0) throw std::runtime_error("crispvae: negative index in tensor " + raw);
+    ids.insert(id);
   }
-  return int(ids.size());
+  return ids;
+}
+
+// The checkpoint must hold exactly <prefix>0 .. <prefix>(want-1).
+void expect_indices(const std::vector<std::string>& names, std::string_view prefix, int want, std::string_view source) {
+  const std::set<int> ids = indices(names, prefix);
+  const bool dense = int(ids.size()) == want && (ids.empty() || (*ids.begin() == 0 && *ids.rbegin() == want - 1));
+  if (!dense)
+    throw std::runtime_error("crispvae: " + std::string(source) + " declares " + std::to_string(want) + " " +
+                             std::string(prefix) + "* entries, checkpoint holds " + std::to_string(ids.size()));
+}
+
+std::optional<std::string_view> meta(const Metadata& m, const char* key) {
+  const auto it = m.find(key);
+  if (it == m.end()) return std::nullopt;
+  return std::string_view(it->second);
 }
 
 int meta_int(const Metadata& m, const char* key, int fallback) {
-  const auto it = m.find(key);
-  return it == m.end() ? fallback : std::stoi(it->second);
+  const auto v = meta(m, key);
+  return v ? parse_int(*v, key) : fallback;
 }
 
 bool meta_flag(const Metadata& m, const char* key, bool fallback) {
-  const auto it = m.find(key);
-  return it == m.end() ? fallback : it->second == "1";
+  const auto v = meta(m, key);
+  if (!v) return fallback;
+  const std::string_view t = trim(*v);
+  if (t != "0" && t != "1")
+    throw std::runtime_error("crispvae: " + std::string(key) + " = '" + std::string(*v) + "' is not 0 or 1");
+  return t == "1";
 }
 
-std::vector<int> parse_ints(const std::string& csv) {
-  std::vector<int> out;
-  std::size_t at = 0;
-  while (at < csv.size()) {
-    const std::size_t comma = std::min(csv.find(',', at), csv.size());
-    out.push_back(std::stoi(csv.substr(at, comma - at)));
-    at = comma + 1;
-  }
-  return out;
+bool crisp_tensors(const std::vector<std::string>& names) {
+  return has_name(names, "anchor.query") || has_name(names, "blocks.0.attn.to_qkv.weight");
+}
+
+constexpr long long k_int_max = std::numeric_limits<std::int32_t>::max();
+
+// v is computed in 64 bits from operands already <= INT32_MAX, so it cannot itself wrap.
+long long fit(long long v, const char* what, int T, int H, int W) {
+  if (v > k_int_max)
+    throw std::invalid_argument("crispvae: latent " + std::to_string(T) + "x" + std::to_string(H) + "x" +
+                                std::to_string(W) + " is too large (" + what + " = " + std::to_string(v) +
+                                " exceeds the 32-bit index limit)");
+  return v;
 }
 
 std::vector<std::pair<int, int>> spans(int n, int shift, int size) {
@@ -147,31 +209,93 @@ const char* arch_name(Arch arch) {
   return "?";
 }
 
+// A tela.arch tag is authoritative: the CrispVAE tag must come with CrispVAE tensors, any other tag must not.
+// Untagged files are routed by their tensors alone.
 bool is_crisp(const Metadata& metadata, const std::vector<std::string>& names) {
-  if (const auto it = metadata.find("tela.arch"); it != metadata.end() && it->second == k_arch_tag) return true;
-  return has_name(names, "anchor.query") || has_name(names, "blocks.0.attn.to_qkv.weight");
+  const bool tensors = crisp_tensors(names);
+  const auto tag = meta(metadata, "tela.arch");
+  if (!tag) return tensors;
+  if (*tag == k_arch_tag) {
+    if (!tensors) throw std::runtime_error("crispvae: tela.arch says " + std::string(k_arch_tag) +
+                                           " but the checkpoint has no CrispVAE tensors (anchor.query / blocks.*)");
+    return true;
+  }
+  if (tensors)
+    throw std::runtime_error("crispvae: tela.arch = '" + std::string(*tag) + "' is not a CrispVAE arch (want " +
+                             std::string(k_arch_tag) + ") but the checkpoint holds CrispVAE tensors");
+  return false;
+}
+
+namespace {
+
+// Declared components must be exactly the ones the file holds, before any weight is allocated.
+void expect_components(const Config& c, const std::vector<std::string>& names) {
+  const bool anchor = has_name(names, "anchor.query");
+  const bool anchor_any = has_prefix(names, "anchor.") || has_prefix(names, "tap_gate.") || has_prefix(names, "tap_up.");
+  if (c.use_anchor && !anchor) throw std::runtime_error("crispvae: tela.use_anchor = 1 but the checkpoint has no anchor.query");
+  if (!c.use_anchor && anchor_any)
+    throw std::runtime_error("crispvae: tela.use_anchor = 0 but the checkpoint holds anchor.* / tap_* tensors");
+  const bool detail = has_name(names, "detail.out_conv.weight");
+  if (c.use_detail && !detail)
+    throw std::runtime_error("crispvae: tela.use_detail = 1 but the checkpoint has no detail.out_conv.weight");
+  if (!c.use_detail && has_prefix(names, "detail."))
+    throw std::runtime_error("crispvae: tela.use_detail = 0 but the checkpoint holds detail.* tensors");
+  if (!c.use_detail) return;
+  expect_indices(names, "detail.q_blocks.", int(c.q_dil.size()), "tela.q_dil");
+  expect_indices(names, "detail.h_blocks.", 2, "the DetailHead");
+  expect_indices(names, "detail.f_blocks.", c.f_depth, "tela.f_depth");
+}
+
 }
 
 Config read_config(const Metadata& metadata, const std::vector<std::string>& names) {
-  const bool has_anchor = has_name(names, "anchor.query");
-  const int blocks = count_blocks(names);
+  if (const auto tag = meta(metadata, "tela.arch"); tag && *tag != k_arch_tag)
+    throw std::runtime_error("crispvae: tela.arch = '" + std::string(*tag) + "' is not " + std::string(k_arch_tag));
+  const int blocks = int(indices(names, "blocks.").size());
   Config c;
   c.layers = meta_int(metadata, "tela.num_layers", blocks > 0 ? blocks : 24);
   c.tap_at = meta_int(metadata, "tela.tap_at", c.layers == 24 ? 20 : c.layers / 2);
   c.f_depth = meta_int(metadata, "tela.f_depth", 1);
-  if (const auto it = metadata.find("tela.q_dil"); it != metadata.end()) c.q_dil = parse_ints(it->second);
-  c.use_anchor = meta_flag(metadata, "tela.use_anchor", has_anchor);
+  if (const auto v = meta(metadata, "tela.q_dil")) c.q_dil = parse_ints(*v, "tela.q_dil");
+  c.use_anchor = meta_flag(metadata, "tela.use_anchor", has_name(names, "anchor.query"));
   c.use_detail = meta_flag(metadata, "tela.use_detail", has_name(names, "detail.out_conv.weight"));
-  if (c.layers <= 0 || blocks != c.layers)
-    throw std::runtime_error("crispvae: metadata says " + std::to_string(c.layers) + " layers, file holds " +
-                             std::to_string(blocks) + " blocks");
-  if (c.tap_at < 0 || c.tap_at > c.layers) throw std::runtime_error("crispvae: tap_at out of range");
-  if (c.q_dil.empty() || c.f_depth <= 0) throw std::runtime_error("crispvae: bad detail head shape in metadata");
+  if (c.layers <= 0) throw std::runtime_error("crispvae: tela.num_layers = " + std::to_string(c.layers) + " must be positive");
+  expect_indices(names, "blocks.", c.layers, "tela.num_layers");
+  if (c.tap_at < 0 || c.tap_at > c.layers)
+    throw std::runtime_error("crispvae: tela.tap_at = " + std::to_string(c.tap_at) + " outside [0, " +
+                             std::to_string(c.layers) + "]");
+  if (c.f_depth <= 0) throw std::runtime_error("crispvae: tela.f_depth = " + std::to_string(c.f_depth) + " must be positive");
+  for (int d : c.q_dil)
+    if (d <= 0) throw std::runtime_error("crispvae: tela.q_dil holds a non-positive dilation " + std::to_string(d));
+  expect_components(c, names);
   return c;
 }
 
+void check_dims(int T, int H, int W) {
+  if (T <= 0 || H <= 0 || W <= 0)
+    throw std::invalid_argument("crispvae: invalid latent shape " + std::to_string(T) + "x" + std::to_string(H) + "x" +
+                                std::to_string(W));
+  const long long hw = fit((long long)H * W, "H*W", T, H, W);
+  fit(256 * hw, "output pixels per frame", T, H, W);
+  fit(4LL * T, "output frames", T, H, W);
+  const long long tokens = fit((long long)T * hw, "T*H*W", T, H, W);
+  const long long blocks = (T + k_block - 1) / k_block;
+  fit(tokens + blocks * k_globals, "token rows", T, H, W);
+  fit(k_ring * (k_block * hw + k_globals), "ring slot rows", T, H, W);
+  // Per parity the window tables hold every token once plus, per window, the globals of at most two blocks.
+  const long long wins = (blocks + 1) * (H / k_window + 2) * (W / k_window + 2);
+  fit(tokens + wins * (2 * k_globals + 1), "window table rows", T, H, W);
+}
+
+std::size_t checked_mul(std::size_t a, std::size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a)
+    throw std::overflow_error("crispvae: " + std::string(what) + " overflows (" + std::to_string(a) + " x " +
+                              std::to_string(b) + ")");
+  return a * b;
+}
+
 Geometry build_geometry(int T, int H, int W) {
-  if (T <= 0 || H <= 0 || W <= 0) throw std::invalid_argument("crispvae: invalid latent shape");
+  check_dims(T, H, W);
   Geometry g;
   g.T = T, g.H = H, g.W = W, g.HW = H * W;
   g.blocks = (T + k_block - 1) / k_block;
@@ -190,6 +314,7 @@ int block_output_frames(int frames) { return frames * 4 - k_trim; }
 
 int output_frames(int T) {
   if (T <= 0) throw std::invalid_argument("crispvae: latent_t must be positive");
+  if (T > k_int_max / 4) throw std::invalid_argument("crispvae: latent_t " + std::to_string(T) + " overflows the frame count");
   if (T == 1) return 1;
   return T * 4 - k_trim * ((T + k_block - 1) / k_block);
 }

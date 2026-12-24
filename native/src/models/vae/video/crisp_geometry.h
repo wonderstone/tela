@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -26,7 +27,9 @@ struct Config {
 
 using Metadata = std::unordered_map<std::string, std::string>;
 
+// Throws when a tela.arch tag and the tensor signature disagree.
 bool is_crisp(const Metadata& metadata, const std::vector<std::string>& names);
+// Strictly parses tela.* metadata and throws unless the declared layers / anchor / detail blocks match the tensors.
 Config read_config(const Metadata& metadata, const std::vector<std::string>& names);
 
 struct Step {
@@ -54,6 +57,11 @@ struct Geometry {
   int block_tokens(int b) const { return block_frames(b) * HW; }
   int slot_of(int b) const { return (b % k_ring) * slot_rows; }
 };
+
+// Throws unless every size derived from a [T, H, W] latent (tokens, rows, ring slots, window tables, output pixels and
+// frames) fits the int32 indices and int launch/kernel arguments used downstream. Checked in 64 bits before narrowing.
+void check_dims(int T, int H, int W);
+std::size_t checked_mul(std::size_t a, std::size_t b, const char* what);
 
 Geometry build_geometry(int T, int H, int W);
 int output_frames(int T);
