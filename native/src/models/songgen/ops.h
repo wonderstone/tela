@@ -42,6 +42,51 @@ void bias_act(float* y, const float* bias, int rows, int cols, bool gelu, cudaSt
 void embed(const float* table, int table_rows, int cols, const std::int32_t* ids, int rows, bool accumulate,
            float* out, int* bad, cudaStream_t stream);
 
+// ---- Flow1dVAE estimator (GPT2 + adaLN-single, model_septoken.py) ----
+
+// y = LayerNorm(x; w, b, eps) * (1 + (scale_a + scale_b)) + (shift_a + shift_b) per row (torch: two-pass mean / biased
+// variance in FP32). The modulation vectors are [cols] (a = the block's scale_shift_table row, b = the timestep
+// projection slice); null scale_a / shift_a skips the modulation.
+struct AdaNorm {
+  const float* x = nullptr;
+  const float* w = nullptr;
+  const float* b = nullptr;
+  const float* scale_a = nullptr;
+  const float* scale_b = nullptr;
+  const float* shift_a = nullptr;
+  const float* shift_b = nullptr;
+  int rows = 0, cols = 0;
+  float eps = 1e-5f;
+  float* y = nullptr;
+};
+void ada_layer_norm(const AdaNorm& n, cudaStream_t stream);
+
+// Interleaved (complex-pair) RoPE: pairs (2i, 2i+1) of each head rotate by float(pos0 + r) * freq[i], row r of
+// x + r * ld, head h at h * head_dim (Flow1dVAE apply_rotary_emb / precompute_freqs_cis).
+void rope_pairs(float* x, int ld, int rows, int heads, int head_dim, int pos0, const float* freq, cudaStream_t stream);
+
+// h[r, c] = x[r, c] + table[r % period, c] (learned positions restarting every `period` rows).
+void add_positions(float* h, const float* x, const float* table, int rows, int period, int cols, cudaStream_t stream);
+
+// y[r, c] += bias[c], then silu_out[r, c] = silu(y[r, c]).
+void bias_silu(float* y, const float* bias, int rows, int cols, float* silu_out, cudaStream_t stream);
+
+// y[r, c] = gelu_tanh(y[r, c] + bias[c]) (HF gelu_new).
+void bias_gelu_tanh(float* y, const float* bias, int rows, int cols, cudaStream_t stream);
+
+// h[r, c] += (y[r, c] + bias[c]) * (gate_a[c] + gate_b[c])  (gated residual of an adaLN block).
+void gated_residual(float* h, const float* y, const float* bias, const float* gate_a, const float* gate_b, int rows,
+                    int cols, cudaStream_t stream);
+
+// solve_euler's update x[t, c] += dt * v[t, c]: with batches == 2, v = vu + guidance * (vc - vu) from rows t (uncond)
+// and frames + t (cond) of the velocity (stride ld); with batches == 1, v is row t.
+void euler_cfg(float* x, const float* v, int ld, int frames, int channels, int batches, float guidance, float dt,
+               cudaStream_t stream);
+
+// x[t, c] = (1 - (1 - sigma_min) * t_now) * noise[t, c] + t_now * target[t, c] for t < frames (in-context frames).
+void incontext_mix(float* x, const float* noise, const float* target, int frames, int channels, float t_now,
+                   float sigma_min, cudaStream_t stream);
+
 // out[r, c] = sum_q table_q[codes[q, r], c] for n_q codebooks of [rows_q, dim] (RVQ codebook gather).
 void gather_codes(const float* tables, int n_q, int table_rows, int dim, const std::int32_t* codes, int frames,
                   float* out, cudaStream_t stream);

@@ -1,12 +1,16 @@
 // SongGeneration (LeVo) parity against the FP32 Python reference fixtures of tools/dump_songgen_parity.py:
 //   test_songgen_parity [--lm <root/lm> --lm-ref songgen_lm_ref.safetensors]
 //                       [--vae <root/vae> --vae-ref songgen_vae_ref.safetensors]
-//                       [--flow-root <root> --rvq-ref songgen_rvq_ref.safetensors]
-//                       [--root <root> --conditions cond.safetensors --seconds 10 --tokens-out tokens.safetensors]
-// LM: call 0 (conditions + first column, raw inputs_embeds) and each recorded decode call (codes embedded here) must
-// match the reference's logits on every codebook (>= 55 dB, top-1 equal), and the bridge-derived secondary inputs
-// the reference's transformer2 inputs (>= 55 dB). A multi-row step must match the one-row decode (>= 55 dB).
-// VAE: Stable Audio decode of the reference latents (>= 55 dB). RVQ: from_codes features per group (>= 60 dB).
+//                       [--flow-root <root> --rvq-ref songgen_rvq_ref.safetensors --flow-ref songgen_flow_ref.safetensors]
+//                       [--root <root> --conditions songgen_conditions.safetensors --seconds 10
+//                        --tokens-out tokens.safetensors --audio-out audio.safetensors --tokens-only]
+// LM: call 0 (the reference's primary + track condition rows and the first column) and each recorded decode call
+// (codes embedded here) must match the reference's logits on every codebook (>= 55 dB, top-1 equal), and the
+// bridge-derived secondary inputs the reference's transformer2 inputs (>= 55 dB). A multi-row step must match the
+// one-row decode (>= 55 dB). VAE: Stable Audio decode of the reference latents (>= 55 dB). RVQ: from_codes features
+// per group (>= 60 dB). Flow1dVAESeparate: one estimator call on the reference inputs (>= 55 dB), the first call's
+// assembled inputs (>= 60 dB), inference_codes latents without / with 250 in-context frames under the reference noise
+// (>= 50 dB), and with --vae a full code2sound decode (chunked VAE + crossfade) against the reference audio (>= 40 dB).
 // Sections run when their flags are given; without any (or $SONGGEN_ROOT / $SONGGEN_REF unset) the test skips.
 #include "check.h"
 #include "core/os.h"
@@ -38,11 +42,15 @@ constexpr double k_logits_db = 55.0;
 constexpr double k_rows_db = 55.0;
 constexpr double k_audio_db = 55.0;
 constexpr double k_features_db = 60.0;
+constexpr double k_velocity_db = 55.0;
+constexpr double k_latents_db = 50.0;  // 10 Euler steps of a 16-layer estimator: FP32 reassociation compounds
+constexpr double k_song_db = 40.0;     // windows x (10 steps + chunked VAE decode)
 
 struct Args {
-  fs::path lm, lm_ref, vae, vae_ref, flow_root, rvq_ref, root, conditions, tokens_out;
+  fs::path lm, lm_ref, vae, vae_ref, flow_root, rvq_ref, flow_ref, root, conditions, tokens_out, audio_out;
   double seconds = 10.0;
   std::uint64_t seed = 1234;
+  bool tokens_only = false;
 };
 
 Args parse(int argc, char** argv) {
@@ -59,9 +67,12 @@ Args parse(int argc, char** argv) {
     else if (flag == "--vae-ref") a.vae_ref = next();
     else if (flag == "--flow-root") a.flow_root = next();
     else if (flag == "--rvq-ref") a.rvq_ref = next();
+    else if (flag == "--flow-ref") a.flow_ref = next();
     else if (flag == "--root") a.root = next();
     else if (flag == "--conditions") a.conditions = next();
     else if (flag == "--tokens-out") a.tokens_out = next();
+    else if (flag == "--audio-out") a.audio_out = next();
+    else if (flag == "--tokens-only") a.tokens_only = true;
     else if (flag == "--seconds") a.seconds = std::stod(next());
     else if (flag == "--seed") a.seed = std::stoull(next());
     else throw std::runtime_error("unknown flag " + flag);
@@ -74,6 +85,7 @@ Args parse(int argc, char** argv) {
     a.vae_ref = fs::path(ref) / "songgen_vae_ref.safetensors";
     a.flow_root = root;
     a.rvq_ref = fs::path(ref) / "songgen_rvq_ref.safetensors";
+    a.flow_ref = fs::path(ref) / "songgen_flow_ref.safetensors";
   }
   return a;
 }
@@ -174,8 +186,11 @@ bool check_slot(lm::Model& model, const h3::Safetensors& ref, int b, int calls) 
   const int r0 = int(s0[1]);
   const int keep0 = std::min<int>(int(shape_of(ref, "call0.logits")[2]), r0);
   const std::vector<float> p0 = batch_rows(h3::read_as<float>(ref, "call0.primary_in"), s0, b, 0, r0);
+  const std::vector<std::int64_t> st = shape_of(ref, "call0.track_in");  // re-run the dumper if absent (R2)
+  check::require(st == s0, "call0.track_in: expected the shape of call0.primary_in");
+  const std::vector<float> t0 = batch_rows(h3::read_as<float>(ref, "call0.track_in"), st, b, 0, r0);
   const std::string tag = "[b" + std::to_string(b) + "] ";
-  std::vector<float> logits = model.append(b, p0, {}, {}, keep0);
+  std::vector<float> logits = model.append(b, p0, t0, keep0);
   if (ref.has("call0.secondary_in")) {
     const std::vector<float> s_ref =
         batch_rows(h3::read_as<float>(ref, "call0.secondary_in"), shape_of(ref, "call0.secondary_in"), b, 0, r0);
@@ -202,6 +217,12 @@ bool check_slot(lm::Model& model, const h3::Safetensors& ref, int b, int calls) 
     const std::vector<float> p_ref = batch_rows(h3::read_as<float>(ref, c + ".primary_in"), sp, b, int(sp[1]) - 1, 1);
     ok &= compare(tag + c + " primary_in (embed)", model.taps().primary_in.data(), p_ref.data(), p_ref.size(),
                   k_rows_db).ok;
+    if (ref.has(c + ".track_in")) {
+      const std::vector<std::int64_t> sk = shape_of(ref, c + ".track_in");
+      const std::vector<float> k_ref = batch_rows(h3::read_as<float>(ref, c + ".track_in"), sk, b, int(sk[1]) - 1, 1);
+      ok &= compare(tag + c + " track_in (embed)", model.taps().track_in.data(), k_ref.data(), k_ref.size(),
+                    k_rows_db).ok;
+    }
     if (ref.has(c + ".secondary_in")) {
       const std::vector<std::int64_t> sq = shape_of(ref, c + ".secondary_in");
       const std::vector<float> s_ref = batch_rows(h3::read_as<float>(ref, c + ".secondary_in"), sq, b, int(sq[1]) - 1, 1);
@@ -215,7 +236,7 @@ bool check_slot(lm::Model& model, const h3::Safetensors& ref, int b, int calls) 
   model.taps().enabled = false;
   if (calls > 2) {  // the same columns as one multi-row step over the same prefix
     model.reset(b);
-    model.append(b, p0, {}, {}, 0);
+    model.append(b, p0, t0, 0);
     const int n = calls - 1;
     const std::vector<float> multi = model.step(b, columns, n);
     ok &= compare(tag + "multi-row step vs decode", multi.data(), stepped.data(), stepped.size(), k_logits_db).ok;
@@ -286,22 +307,119 @@ bool run_rvq(const Args& a) {
   return ok;
 }
 
+std::vector<float> slice(const std::vector<float>& all, std::size_t first, std::size_t n) {
+  check::require(first + n <= all.size(), "fixture slice out of range");
+  return std::vector<float>(all.begin() + std::ptrdiff_t(first), all.begin() + std::ptrdiff_t(first + n));
+}
+
+bool run_flow(const Args& a) {
+  std::printf("Flow1dVAE parity: %s vs %s\n", (a.flow_root / "flow_septoken").string().c_str(),
+              a.flow_ref.string().c_str());
+  fv::Flow flow;
+  flow.load(a.flow_root / "flow_septoken");
+  const fv::FlowConfig& cfg = flow.config();
+  check::require(cfg.has_estimator, "flow_septoken has no estimator: re-run tools/convert_songgen_weights.py");
+  const int l = cfg.latent_dim;
+  std::printf("  weights_mib=%.0f normfeat_counts=%.0f steps=%d guidance=%.2f\n", flow.weights_bytes() / 1048576.0,
+              cfg.normfeat_counts, cfg.steps, cfg.guidance);
+  const h3::Safetensors ref(a.flow_ref);
+  const std::vector<std::int64_t> ns = shape_of(ref, "flow.noise");
+  check::require(ns.size() == 2 && ns[1] == l, "flow.noise: expected [T, latent_dim]");
+  const int frames = int(ns[0]);
+  const std::vector<std::int32_t> cv = read_i32(ref, "flow.codes_vocal"), cb = read_i32(ref, "flow.codes_bgm");
+  check::require(int(cv.size()) == frames && int(cb.size()) == frames, "flow codes must have T frames");
+  bool ok = true;
+
+  // One estimator call on the reference's own inputs isolates the GPT2 + adaLN stack.
+  const std::vector<std::int64_t> is = shape_of(ref, "flow.est_in");
+  check::require(is.size() == 2 && is[0] == 2 * frames, "flow.est_in: expected [2T, width]");
+  const std::vector<float> est_in = h3::read_as<float>(ref, "flow.est_in");
+  const std::vector<float> est_v = h3::read_as<float>(ref, "flow.est_v");
+  const float t0 = h3::read_as<float>(ref, "flow.est_t").at(0);
+  auto start = std::chrono::steady_clock::now();
+  const std::vector<float> v = flow.velocity(est_in, 2, frames, t0);
+  const double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  std::printf("  frames=%d width=%lld t=%.4f velocity_ms=%.1f\n", frames, static_cast<long long>(is[1]), t0, v_ms);
+  check::require(v.size() == est_v.size(), "velocity size differs from flow.est_v");
+  ok &= compare("estimator velocity (ref inputs)", v.data(), est_v.data(), v.size(), k_velocity_db).ok;
+
+  // inference_codes without in-context frames: input assembly (RVQ, normfeat, mask_emb) and the CFG Euler ODE.
+  const std::vector<float> noise = h3::read_as<float>(ref, "flow.noise");
+  flow.taps().enabled = true;
+  start = std::chrono::steady_clock::now();
+  const std::vector<float> lat = flow.window(cv, cb, frames, {}, 0, noise);
+  const double w_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  flow.taps().enabled = false;
+  std::printf("  window_ms=%.1f (%d steps, CFG batch 2)\n", w_ms, cfg.steps);
+  check::require(flow.taps().input.size() == est_in.size(), "window input tap size differs from flow.est_in");
+  ok &= compare("window step-0 inputs", flow.taps().input.data(), est_in.data(), est_in.size(), k_features_db).ok;
+  ok &= compare("window step-0 velocity", flow.taps().velocity.data(), est_v.data(), est_v.size(), k_velocity_db).ok;
+  const std::vector<float> want = h3::read_as<float>(ref, "flow.latents");
+  check::require(lat.size() == want.size(), "latents size differs from flow.latents");
+  ok &= compare("inference_codes latents", lat.data(), want.data(), want.size(), k_latents_db).ok;
+
+  if (ref.has("flow.latents2")) {  // the next-window case: 250 in-context frames pinned and mixed into x
+    const std::vector<std::int64_t> cs = shape_of(ref, "flow.incontext");
+    check::require(cs.size() == 2 && cs[0] == l, "flow.incontext: expected [latent_dim, frames]");
+    const std::vector<float> lat2 = flow.window(cv, cb, frames, h3::read_as<float>(ref, "flow.incontext"), int(cs[1]),
+                                                h3::read_as<float>(ref, "flow.noise2"));
+    const std::vector<float> want2 = h3::read_as<float>(ref, "flow.latents2");
+    check::require(lat2.size() == want2.size(), "latents2 size differs from flow.latents2");
+    ok &= compare("inference_codes latents (in-context)", lat2.data(), want2.data(), want2.size(), k_latents_db).ok;
+  }
+
+  if (ref.has("audio.wav") && ready(a.vae, a.flow_ref)) {  // Tango.code2sound end to end under the reference noise
+    fv::Vae vae;
+    vae.load(a.vae);
+    const std::vector<std::int32_t> av = read_i32(ref, "audio.codes_vocal"), ab = read_i32(ref, "audio.codes_bgm");
+    const std::vector<std::int64_t> ws = shape_of(ref, "audio.noise");
+    check::require(ws.size() == 3 && ws[1] == cfg.window && ws[2] == l, "audio.noise: expected [W, window, latent]");
+    const std::vector<float> all = h3::read_as<float>(ref, "audio.noise");
+    fv::DecodeOptions opt;
+    const std::size_t per = std::size_t(cfg.window) * std::size_t(l);
+    for (std::int64_t w = 0; w < ws[0]; ++w) opt.noise.push_back(slice(all, std::size_t(w) * per, per));
+    const fv::DecodeResult res = fv::decode_tracks(flow, vae, av, ab, int(av.size()), opt);
+    std::printf("  code2sound: frames=%zu windows=%d samples=%d flow_ms=%.0f vae_ms=%.0f\n", av.size(), res.windows,
+                res.samples, res.flow_ms, res.vae_ms);
+    check::require(res.windows == int(ws[0]), "decode_tracks ran a different window count than the reference");
+    const std::vector<float> wav = h3::read_as<float>(ref, "audio.wav");
+    check::require(res.audio.size() == wav.size(), "decoded song length differs from audio.wav");
+    ok &= compare("code2sound audio", res.audio.data(), wav.data(), wav.size(), k_song_db).ok;
+  }
+  return ok;
+}
+
+void write_audio(const fs::path& file, const std::vector<float>& planar, int samples) {
+  const std::vector<std::pair<std::string, h3::TensorView>> tensors = {
+      {"audio", h3::TensorView{h3::Dtype::f32, {std::int64_t(planar.size() / std::size_t(samples)), samples},
+                               reinterpret_cast<const std::byte*>(planar.data()), planar.size() * sizeof(float)}}};
+  h3::write_safetensors(file, tensors);
+}
+
 void run_e2e(const Args& a) {
   h3::songgen::Pipeline pipeline;
-  pipeline.load(a.root, {.lm = {}, .load_vae = true, .load_flows = false});
+  h3::songgen::PipelineOptions options;
+  options.load_vae = !a.tokens_only;
+  options.load_flow = !a.tokens_only;
+  pipeline.load(a.root, options);
   h3::songgen::SongRequest req;
   req.conditions = a.conditions;
   req.duration_seconds = a.seconds;
   req.seed = a.seed;
+  req.decode_audio = !a.tokens_only;
+  req.decode.seed = a.seed;
   const auto t0 = std::chrono::steady_clock::now();
   const h3::songgen::SongResult res = pipeline.generate(req);
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   std::printf("E2E: frames=%d finish=%s steps=%d prefill_ms=%.0f decode_ms=%.0f (%.2f ms/step) total_ms=%.0f stage=%s\n",
               res.tokens.frames, res.tokens.finish.c_str(), res.tokens.steps, res.tokens.prefill_ms,
               res.tokens.decode_ms, res.tokens.decode_ms / std::max(1, res.tokens.steps), ms, res.stage_reached.c_str());
-  std::printf("  note: %s\n", res.note.c_str());
+  if (res.samples > 0)
+    std::printf("  audio: samples=%d (%.2f s at %d Hz) flow_ms=%.0f vae_ms=%.0f\n", res.samples,
+                double(res.samples) / res.sample_rate, res.sample_rate, res.flow_ms, res.vae_ms);
   if (!a.tokens_out.empty())
     h3::songgen::write_tokens(a.tokens_out, res.tokens, pipeline.lm().config().frame_rate);
+  if (!a.audio_out.empty() && res.samples > 0) write_audio(a.audio_out, res.audio, res.samples);
 }
 
 }  // namespace
@@ -312,15 +430,18 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&devs) != cudaSuccess || devs <= 0) throw check::Skip{"no CUDA GPU"};
     const Args a = parse(argc, argv);
     const bool do_lm = ready(a.lm, a.lm_ref), do_vae = ready(a.vae, a.vae_ref), do_rvq = ready(a.flow_root, a.rvq_ref);
+    const bool do_flow = ready(a.flow_root, a.flow_ref);
     const bool do_e2e = !a.root.empty() && !a.conditions.empty();
-    if (!do_lm && !do_vae && !do_rvq && !do_e2e)
-      throw check::Skip{"pass --lm/--lm-ref, --vae/--vae-ref, --flow-root/--rvq-ref or --root/--conditions "
+    if (!do_lm && !do_vae && !do_rvq && !do_flow && !do_e2e)
+      throw check::Skip{"pass --lm/--lm-ref, --vae/--vae-ref, --flow-root/--rvq-ref/--flow-ref or --root/--conditions "
                         "(or set SONGGEN_ROOT and SONGGEN_REF)"};
     bool ok = true;
     if (do_vae) ok &= run_vae(a);
     if (do_rvq) ok &= run_rvq(a);
+    if (do_flow) ok &= run_flow(a);
     if (do_lm) ok &= run_lm(a);
     if (do_e2e) run_e2e(a);
-    check::require(ok, "SongGeneration parity below its bars (logits/rows 55 dB, top-1 equal, audio 55 dB, RVQ 60 dB)");
+    check::require(ok, "SongGeneration parity below its bars (logits/rows 55 dB, top-1 equal, VAE 55 dB, RVQ 60 dB, "
+                       "flow velocity 55 / inputs 60 / latents 50 dB, code2sound 40 dB)");
   });
 }

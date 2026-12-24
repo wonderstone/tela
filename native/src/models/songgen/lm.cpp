@@ -77,6 +77,9 @@ Config read_config(const fs::path& lm_dir) {
     c.temperature = s.value("temperature", c.temperature);
     c.top_k = s.value("top_k", c.top_k);
     c.top_p = s.value("top_p", c.top_p);
+    c.residual_top_k = s.value("residual_top_k", c.residual_top_k);
+    c.record_window = s.value("record_window", c.record_window);
+    c.repetition_penalty = s.value("repetition_penalty", c.repetition_penalty);
   }
   if (j.contains("bridge")) {
     const auto& b = j.at("bridge");
@@ -87,7 +90,9 @@ Config read_config(const fs::path& lm_dir) {
     c.hidden_normed = b.value("hidden", std::string("normed")) == "normed";
     if (b.value("activation", std::string("gelu_erf")) != "gelu_erf") fail("bridge.activation must be gelu_erf");
   }
-  c.secondary_prefix_bridge = j.value("secondary_prefix", std::string("bridge")) == "bridge";
+  if (j.value("secondary_prefix", std::string()) != "bridge_track_rows")
+    fail("config.json secondary_prefix is not bridge_track_rows (written before R2: re-run "
+         "tools/convert_songgen_weights.py)");
   if (c.code_depth < 2 || int(c.delays.size()) != c.code_depth) fail("delays must list code_depth (>= 2) entries");
   if (int(c.track_codebooks.size()) != c.code_depth - 1) fail("track_codebooks must list code_depth - 1 codebooks");
   for (int k : c.track_codebooks)
@@ -133,7 +138,7 @@ struct Model::Impl {
   void load_tables(const Safetensors& sf);
   void plan_work();
   void check_slot(int slot) const;
-  void run_chunk(int slot, int rows, bool derive_secondary, const unsigned char* valid);
+  void run_chunk(int slot, int rows);
   void score(int first_row, int keep_rows, float* host_out, int out_row0);
   void tap(std::vector<float>& dst, const float* src, int rows);
 };
@@ -213,31 +218,27 @@ void Model::Impl::tap(std::vector<float>& dst, const float* src, int rows) {
   gpu::sync_diagnostic(stream);
 }
 
-// hidden_p (primary input) and, unless derive_secondary, hidden_s are filled; track holds the bridge's track rows.
-void Model::Impl::run_chunk(int slot, int rows, bool derive_secondary, const unsigned char* valid) {
+// hidden_p holds the primary input and track the bridge's track rows (LmModel.forward: transformer2 runs on
+// mlp(cat([fused_input2, transformer(...).hidden_states])) over every row, condition rows included).
+void Model::Impl::run_chunk(int slot, int rows) {
   const perf::Range range("songgen_lm_chunk");
   const int d = cfg.dim;
-  if (valid) {
-    cache_primary[slot].mask(valid, rows, stream);
-    cache_secondary[slot].mask(valid, rows, stream);
-  }
   tap(taps.primary_in, hidden_p, rows);
+  tap(taps.track_in, track, rows);
   llama::forward(primary, ws_primary, hidden_p, rows, cache_primary[slot]);
   ops::rms_norm(hidden_p, primary.norm(), rows, d, cfg.eps, normed, stream);
-  if (derive_secondary) {
-    const float* hidden = cfg.hidden_normed ? normed : hidden_p;
-    const std::size_t row = std::size_t(d) * sizeof(float), pitch = 2 * row;
-    float* first = concat;
-    float* second = concat + d;
-    CUDA_CHECK(cudaMemcpy2DAsync(cfg.track_first ? first : second, pitch, track, row, row, rows,
-                                 cudaMemcpyDeviceToDevice, stream));
-    CUDA_CHECK(cudaMemcpy2DAsync(cfg.track_first ? second : first, pitch, hidden, row, row, rows,
-                                 cudaMemcpyDeviceToDevice, stream));
-    llama::project(ws_secondary, rows, d, 2 * d, concat, fc1_w, track, 0.0f);
-    ops::bias_act(track, fc1_b, rows, d, true, stream);
-    llama::project(ws_secondary, rows, d, d, track, fc2_w, hidden_s, 0.0f);
-    ops::bias_act(hidden_s, fc2_b, rows, d, false, stream);
-  }
+  const float* hidden = cfg.hidden_normed ? normed : hidden_p;
+  const std::size_t row = std::size_t(d) * sizeof(float), pitch = 2 * row;
+  float* first = concat;
+  float* second = concat + d;
+  CUDA_CHECK(cudaMemcpy2DAsync(cfg.track_first ? first : second, pitch, track, row, row, rows,
+                               cudaMemcpyDeviceToDevice, stream));
+  CUDA_CHECK(cudaMemcpy2DAsync(cfg.track_first ? second : first, pitch, hidden, row, row, rows,
+                               cudaMemcpyDeviceToDevice, stream));
+  llama::project(ws_secondary, rows, d, 2 * d, concat, fc1_w, track, 0.0f);
+  ops::bias_act(track, fc1_b, rows, d, true, stream);
+  llama::project(ws_secondary, rows, d, d, track, fc2_w, hidden_s, 0.0f);
+  ops::bias_act(hidden_s, fc2_b, rows, d, false, stream);
   tap(taps.secondary_in, hidden_s, rows);
   llama::forward(secondary, ws_secondary, hidden_s, rows, cache_secondary[slot]);
   ops::rms_norm(hidden_s, secondary.norm(), rows, d, cfg.eps, hidden_s, stream);
@@ -326,32 +327,25 @@ void Model::reset(int slot) {
   impl_->cache_secondary[slot].reset(impl_->stream);
 }
 
-std::vector<float> Model::append(int slot, std::span<const float> primary, std::span<const float> secondary,
-                                 std::span<const unsigned char> valid, int keep) {
+std::vector<float> Model::append(int slot, std::span<const float> primary, std::span<const float> track, int keep) {
   Impl& m = *impl_;
   m.check_slot(slot);
   const std::size_t d = std::size_t(m.cfg.dim);
   if (primary.empty() || primary.size() % d != 0) fail("append: primary rows must be [rows, dim]");
   const int rows = int(primary.size() / d);
-  if (!secondary.empty() && secondary.size() != primary.size()) fail("append: secondary rows differ from primary");
-  if (secondary.empty() && !m.cfg.secondary_prefix_bridge) fail("append: config needs explicit secondary rows");
-  if (!valid.empty() && int(valid.size()) != rows) fail("append: valid must hold one byte per row");
+  if (track.size() != primary.size()) fail("append: track rows must match the primary rows");
   if (keep < 0 || keep > rows || keep > m.chunk) fail("append: keep outside [0, min(rows, chunk_rows)]");
   if (m.cache_primary[slot].length() + rows > m.capacity) fail("append: sequence exceeds the cache capacity");
   m.taps.primary_in.clear();
+  m.taps.track_in.clear();
   m.taps.secondary_in.clear();
   std::vector<float> out(std::size_t(keep) * m.cfg.code_depth * m.cfg.vocab_out);
   for (int r0 = 0; r0 < rows; r0 += m.chunk) {
     const int n = std::min(m.chunk, rows - r0);
     const std::size_t bytes = std::size_t(n) * d * sizeof(float);
     CUDA_CHECK(cudaMemcpyAsync(m.hidden_p, primary.data() + std::size_t(r0) * d, bytes, cudaMemcpyHostToDevice, m.stream));
-    if (secondary.empty()) {
-      CUDA_CHECK(cudaMemcpyAsync(m.track, primary.data() + std::size_t(r0) * d, bytes, cudaMemcpyHostToDevice, m.stream));
-    } else {
-      CUDA_CHECK(cudaMemcpyAsync(m.hidden_s, secondary.data() + std::size_t(r0) * d, bytes, cudaMemcpyHostToDevice,
-                                 m.stream));
-    }
-    m.run_chunk(slot, n, secondary.empty(), valid.empty() ? nullptr : valid.data() + r0);
+    CUDA_CHECK(cudaMemcpyAsync(m.track, track.data() + std::size_t(r0) * d, bytes, cudaMemcpyHostToDevice, m.stream));
+    m.run_chunk(slot, n);
     const int keep_from = rows - keep;
     const int lo = std::max(keep_from, r0), hi = r0 + n;
     if (keep > 0 && lo < hi) m.score(lo - r0, hi - lo, out.data(), lo - keep_from);
@@ -369,6 +363,7 @@ std::vector<float> Model::step(int slot, std::span<const std::int32_t> columns, 
   if (keep < 0 || keep > rows || keep > m.chunk) fail("step: keep outside [0, min(steps, chunk_rows)]");
   if (m.cache_primary[slot].length() + rows > m.capacity) fail("step: sequence exceeds the cache capacity");
   m.taps.primary_in.clear();
+  m.taps.track_in.clear();
   m.taps.secondary_in.clear();
   std::vector<float> out(std::size_t(keep) * depth * m.cfg.vocab_out);
   std::vector<std::int32_t> planar(std::size_t(depth) * m.chunk);
@@ -385,7 +380,7 @@ std::vector<float> Model::step(int slot, std::span<const std::int32_t> columns, 
     for (std::size_t i = 0; i < m.cfg.track_codebooks.size(); ++i)
       ops::embed(m.embed_track[i], m.cfg.vocab_in, d, m.ids + std::size_t(m.cfg.track_codebooks[i]) * n, n, i > 0,
                  m.track, m.bad, m.stream);
-    m.run_chunk(slot, n, true, nullptr);
+    m.run_chunk(slot, n);
     const int keep_from = rows - keep;
     const int lo = std::max(keep_from, r0), hi = r0 + n;
     if (keep > 0 && lo < hi) m.score(lo - r0, hi - lo, out.data(), lo - keep_from);

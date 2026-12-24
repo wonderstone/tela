@@ -14,7 +14,7 @@ Output layout (consumed by h3_songgen):
     manifest.json                        inventory of every source tensor + mapping decisions
     lm/config.json, lm/model.safetensors   canonical LeLM (primary + secondary Llama stacks, bridge, heads, conditioners)
     vae/config.json, vae/diffusion_pytorch_model.safetensors   diffusers AutoencoderOobleck layout (audio_codec loader)
-    flow_1rvq/{config.json,model.safetensors}, flow_septoken/{config.json,model.safetensors}
+    flow_1rvq/{config.json,model.safetensors}, flow_septoken/{config.json,model.safetensors}   (decode tensors only)
     prompt_encoder/{config.json,model.safetensors}   encode-s12k.pt (prompt audio tokenizer encoder)
     auto_prompt/auto_prompt.safetensors   new_auto_prompt.pt style tokens, skipped when it is a Git LFS pointer
 """
@@ -31,6 +31,7 @@ from pathlib import Path
 import torch
 
 LM_FORMAT = "tela.songgen.lm/1"
+RMS_NORM_EPS = 1e-5  # lm_levo.py hardcodes LlamaConfig(rms_norm_eps=1e-5) for both stacks (config.yaml has no field)
 VAE_FORMAT = "tela.songgen.vae/1"
 FLOW_FORMAT = "tela.songgen.flow/1"
 LFS_MAGIC = b"version https://git-lfs"
@@ -50,11 +51,17 @@ LLAMA_LAYER = {
 LAYER_LEAVES = tuple(LLAMA_LAYER.values())
 
 # Source LM key (after the 'audiolm.' strip) -> canonical name. First match wins; None drops the key on purpose.
-# Edit here, not in C++, when the inventory in manifest.json shows a different release layout.
+# Verified against songgeneration_base_new/model.pt (386 tensors) and codeclm/models/lm_levo.py LmModel.forward:
+#   emb.0 embeds codebook 0; layer2_emb.k (k >= 1) are summed into the secondary input (layer2_emb.0 is never read);
+#   transformer.lm_head scores codebook 0, linears.{0,1} codebooks 1, 2 (transformer2.lm_head is never read);
+#   out_norm is in the checkpoint but its use is commented out in forward; both embed_tokens tables are bypassed
+#   (the stacks run on inputs_embeds).
 LM_RULES: list[tuple[str, str | None]] = [
     (r"^(.*\.)?rotary_emb\.inv_freq$", None),
     (r"^emb\.0\.weight$", "embed.mixed"),
+    (r"^layer2_emb\.0\.weight$", None),
     (r"^layer2_emb\.(\d+)\.weight$", r"embed.track.\1"),
+    (r"^out_norm\.(weight|bias)$", None),
     (r"^transformer\.model\.layers\.(\d+)\.(.+)$", "primary.layers.{0}.{1}"),
     (r"^transformer\.model\.norm\.weight$", "primary.norm"),
     (r"^transformer\.lm_head\.weight$", "primary.head"),
@@ -275,23 +282,31 @@ def convert_lm(ckpt_dir: Path, out: Path, dtype: str, manifest: dict, inspect_on
         "eos_token": head_rows - 1,
         "rope_theta": float(literal(lm_cfg, "rope_theta", 10000.0, prov, "lm")),
         "rope_theta_sub": float(literal(lm_cfg, "rope_theta_sub", 10000.0, prov, "lm")),
-        "rms_norm_eps": float(literal(lm_cfg, "rms_norm_eps", 1e-6, prov, "lm")),
+        "rms_norm_eps": RMS_NORM_EPS,
         "max_position_embeddings": int(literal(lm_cfg, "max_position_embeddings", 8196, prov, "lm")),
         "max_position_embeddings_sub": int(literal(lm_cfg, "max_position_embeddings_sub", 10000, prov, "lm")),
         "delays": [int(d) for d in delays],
         "track_codebooks": track_codebooks,
+        # LmModel.forward: mlp(cat([fused_input2, transformer(...).hidden_states])); hidden_states is after model.norm.
         "bridge": {"concat": ["track", "hidden"], "hidden": "normed", "activation": "gelu_erf"},
-        "secondary_prefix": "bridge",
+        # Condition rows reach transformer2 through the same bridge, with the conditioner's second output as their
+        # track part (QuantizedEmbeddingConditioner: layer2_EOT_emb + sum emb[1..]; text conditioners repeat row 1).
+        "secondary_prefix": "bridge_track_rows",
         "cfg_coef": float(literal(cfg_free, "inference_coef", 1.5, prov, "classifier_free_guidance")),
-        "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 0.0, "record_window": 50},
+        # generate.py generate_lowmem (the 24 GB path): temp 0.9, top_k 50, top_p 0, cfg 1.5, record_window 50
+        # (generate() on > 24 GB uses temp 0.8, top_k 5000). _sample_next_token: tokens seen in the window get
+        # logits /= 1.1 per codebook; codebook 0 samples top-k, codebooks >= 1 top-1; prompt codebook-0 tokens banned.
+        "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 0.0, "record_window": 50, "repetition_penalty": 1.1,
+                     "residual_top_k": 1},
+        "eos": "per_codebook",
         "frame_rate": int(literal(cfg_yaml, "audio_tokenizer_frame_rate", 25, prov, "root")),
         "sample_rate": int(literal(cfg_yaml, "sample_rate", 48000, prov, "root")),
         "max_dur": float(literal(cfg_yaml, "max_dur", 150, prov, "root")),
         "prompt_len": float(literal(cfg_yaml, "prompt_len", 10, prov, "root")),
         "conditioners": sorted({n.split(".")[1] for n in mapped if n.startswith("cond.")}),
         "provenance": prov,
-        "unverified": ["bridge.concat order", "bridge.hidden (normed vs pre-norm)", "secondary_prefix",
-                       "sampling defaults (generate.py set_generation_params)"],
+        "verified": "R2: release source (lm_levo.py, levo.py, conditioners.py, pattern.py, codeclm.py, generate.py) "
+                    "and the checkpoint inventory",
     }
     if lm_cfg.get("num_kv_heads") or lm_cfg.get("kv_repeat"):
         config["num_kv_heads_hint"] = lm_cfg.get("num_kv_heads") or lm_cfg.get("kv_repeat")
@@ -458,8 +473,27 @@ def top_groups(state: dict) -> dict:
     return groups
 
 
+# Flow1dVAE tensors the token -> latent decode reads (model_septoken.py PromptCondAudioDiffusion.inference_codes):
+# the GPT2 flow estimator, the RVQ dequantizers, the latent normalizer and the mask embedding. The MusicFM (bestrq)
+# and HuBERT encoders only tokenize audio (prompt / training) and the cfm_wrapper.mlp is a training head.
+FLOW_KEEP = ("cfm_wrapper.estimator.", "rvq_", "normfeat.", "mask_emb.", "zero_cond_embedding1")
+
+# model_septoken.py: GPT2Config(n_positions=1000, n_layer=16, n_head=20, n_embd=2200, n_inner=4400), activation
+# gelu_new, LayerNorm eps 1e-5, eager attention with interleaved RoPE (theta 10000) over each 110-wide head, no mask
+# (every latent_masks entry is >= 1 in inference). generate_septoken.py Tango.code2sound: 1000-frame windows, hop 750,
+# 10 Euler steps, guidance 1.5; codeclm.py generate_audio fills the silent track with codes 3142 (vocal) / 9670 (bgm).
+SEPTOKEN_FLOW = {
+    "estimator": {"heads": 20, "layer_norm_eps": 1e-5, "rope_theta": 10000.0, "activation": "gelu_tanh",
+                  "timestep_channels": 512, "timestep_scale": 1000.0},
+    "latent_dim": 64,
+    "tracks": {"vocal": "rvq_bestrq_emb", "bgm": "rvq_bestrq_bgm_emb"},
+    "fill_codes": {"vocal": 3142, "bgm": 9670},
+    "decode": {"window": 1000, "hop": 750, "steps": 10, "guidance": 1.5, "sigma_min": 1e-4},
+}
+
+
 def convert_named(name: str, path: Path, out: Path, dtype: str, manifest: dict, inspect_only: bool,
-                  strip: tuple[str, ...] = ("module.", "model.")) -> None:
+                  strip: tuple[str, ...] = ("module.", "model."), keep: tuple[str, ...] | None = None) -> None:
     log(f"{name}: {path}")
     raw = load_state(path)
     manifest["sources"][name] = {"file": str(path), "tensors": inventory(raw)}
@@ -467,6 +501,10 @@ def convert_named(name: str, path: Path, out: Path, dtype: str, manifest: dict, 
         return
     common = next((p for p in strip if all(k.startswith(p) for k in raw)), "")
     state = OrderedDict((k[len(common):], v) for k, v in raw.items())
+    if keep is not None:
+        dropped = [k for k in state if not k.startswith(keep)]
+        state = OrderedDict((k, v) for k, v in state.items() if k.startswith(keep))
+        manifest.setdefault("flow_dropped", {})[name] = top_groups({k: raw[common + k] for k in dropped})
     config = {
         "format": FLOW_FORMAT,
         "kind": name,
@@ -474,8 +512,14 @@ def convert_named(name: str, path: Path, out: Path, dtype: str, manifest: dict, 
         "groups": top_groups(state),
         "rvq": find_rvq(state),
         "cond_feature_emb": [k for k in state if re.search(r"(^|\.)cond_feature_emb\.weight$", k)],
-        "unverified": ["estimator wiring (M2)", "ODE steps / guidance defaults"],
     }
+    if name == "flow_septoken":
+        missing = [k for k in ("cfm_wrapper.estimator.wpe.weight", "mask_emb.weight", "normfeat.sum_x",
+                               "cfm_wrapper.estimator.adaln_single.linear.weight") if k not in state]
+        if missing:
+            fail(f"{name}: missing estimator tensors {missing}")
+        config.update(SEPTOKEN_FLOW)
+        config["normfeat_counts"] = float(state["normfeat.counts"].reshape(-1)[0])
     write_json(config, out / name / "config.json")
     save({k: cast(v, dtype) for k, v in state.items()}, out / name / "model.safetensors", {"format": FLOW_FORMAT})
 
@@ -536,7 +580,7 @@ def main() -> int:
             if name in args.only:
                 d = ckpt_root / folder
                 convert_named(name, first(list(d.glob("*.safetensors")) + list(d.glob("*.pt")), f"checkpoint in {d}"),
-                              args.out, args.dtype, manifest, args.inspect_only)
+                              args.out, args.dtype, manifest, args.inspect_only, keep=FLOW_KEEP)
         if "prompt_encoder" in args.only:
             p = ckpt_root / "encode-s12k.pt"
             if p.exists():

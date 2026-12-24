@@ -160,6 +160,94 @@ __global__ void gather_codes_kernel(const float* __restrict__ tables, int n_q, i
   out[idx] = acc;
 }
 
+__global__ void ada_layer_norm_kernel(AdaNorm n) {
+  __shared__ float red[k_threads / 32];
+  const float* xr = n.x + std::size_t(blockIdx.x) * n.cols;
+  float* yr = n.y + std::size_t(blockIdx.x) * n.cols;
+  float s = 0.0f;
+  for (int c = threadIdx.x; c < n.cols; c += k_threads) s += xr[c];
+  const float mean = block_sum<k_threads>(s, red) / float(n.cols);
+  float ss = 0.0f;
+  for (int c = threadIdx.x; c < n.cols; c += k_threads) {
+    const float e = xr[c] - mean;
+    ss += e * e;
+  }
+  const float inv = rsqrtf(block_sum<k_threads>(ss, red) / float(n.cols) + n.eps);
+  for (int c = threadIdx.x; c < n.cols; c += k_threads) {
+    float v = (xr[c] - mean) * inv * n.w[c] + n.b[c];
+    if (n.scale_a) v = v * (1.0f + (n.scale_a[c] + n.scale_b[c])) + (n.shift_a[c] + n.shift_b[c]);
+    yr[c] = v;
+  }
+}
+
+__global__ void rope_pairs_kernel(float* x, int ld, int rows, int heads, int head_dim, int pos0,
+                                  const float* __restrict__ freq) {
+  const int half = head_dim / 2;
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(rows) * heads * half) return;
+  const int i = int(idx % half);
+  const int h = int((idx / half) % heads);
+  const int r = int(idx / (std::size_t(half) * heads));
+  float* p = x + std::size_t(r) * ld + std::size_t(h) * head_dim + 2 * i;
+  const float angle = float(pos0 + r) * freq[i];
+  const float c = cosf(angle), s = sinf(angle);
+  const float a = p[0], b = p[1];
+  p[0] = a * c - b * s;
+  p[1] = a * s + b * c;
+}
+
+__global__ void add_positions_kernel(float* h, const float* __restrict__ x, const float* __restrict__ table, int rows,
+                                     int period, int cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(rows) * cols) return;
+  const std::size_t r = idx / cols, c = idx % cols;
+  h[idx] = x[idx] + table[(r % std::size_t(period)) * cols + c];
+}
+
+__global__ void bias_silu_kernel(float* y, const float* __restrict__ bias, int rows, int cols, float* silu_out) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(rows) * cols) return;
+  const float v = y[idx] + bias[idx % cols];
+  y[idx] = v;
+  silu_out[idx] = v / (1.0f + expf(-v));
+}
+
+__global__ void bias_gelu_tanh_kernel(float* y, const float* __restrict__ bias, int rows, int cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(rows) * cols) return;
+  const float v = y[idx] + bias[idx % cols];
+  y[idx] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+}
+
+__global__ void gated_residual_kernel(float* h, const float* __restrict__ y, const float* __restrict__ bias,
+                                      const float* __restrict__ gate_a, const float* __restrict__ gate_b, int rows,
+                                      int cols) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(rows) * cols) return;
+  const std::size_t c = idx % cols;
+  h[idx] = (y[idx] + bias[c]) * (gate_a[c] + gate_b[c]) + h[idx];
+}
+
+__global__ void euler_cfg_kernel(float* x, const float* __restrict__ v, int ld, int frames, int channels, int batches,
+                                 float guidance, float dt) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(frames) * channels) return;
+  const std::size_t t = idx / channels, c = idx % channels;
+  float vel = v[t * ld + c];
+  if (batches == 2) {
+    const float vc = v[(std::size_t(frames) + t) * ld + c];
+    vel = vel + guidance * (vc - vel);
+  }
+  x[idx] = x[idx] + dt * vel;
+}
+
+__global__ void incontext_mix_kernel(float* x, const float* __restrict__ noise, const float* __restrict__ target,
+                                     int frames, int channels, float t_now, float sigma_min) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(frames) * channels) return;
+  x[idx] = (1.0f - (1.0f - sigma_min) * t_now) * noise[idx] + t_now * target[idx];
+}
+
 void require(bool ok, const char* what) {
   if (!ok) throw std::runtime_error(std::string("songgen ops: ") + what);
 }
@@ -213,6 +301,62 @@ void embed(const float* table, int table_rows, int cols, const std::int32_t* ids
   require(table && ids && out && table_rows > 0 && cols > 0 && rows > 0, "embed: bad arguments");
   embed_kernel<<<blocks_for(std::size_t(rows) * cols), k_threads, 0, stream>>>(table, table_rows, cols, ids, rows,
                                                                                accumulate, out, bad);
+  launched();
+}
+
+void ada_layer_norm(const AdaNorm& n, cudaStream_t stream) {
+  require(n.x && n.w && n.b && n.y && n.rows > 0 && n.cols > 0, "ada_layer_norm: bad arguments");
+  require(!n.scale_a == !n.shift_a && (!n.scale_a || (n.scale_b && n.shift_b)), "ada_layer_norm: partial modulation");
+  ada_layer_norm_kernel<<<n.rows, k_threads, 0, stream>>>(n);
+  launched();
+}
+
+void rope_pairs(float* x, int ld, int rows, int heads, int head_dim, int pos0, const float* freq, cudaStream_t stream) {
+  require(x && freq && rows > 0 && heads > 0 && head_dim % 2 == 0 && pos0 >= 0, "rope_pairs: bad arguments");
+  const std::size_t n = std::size_t(rows) * heads * (head_dim / 2);
+  rope_pairs_kernel<<<blocks_for(n), k_threads, 0, stream>>>(x, ld, rows, heads, head_dim, pos0, freq);
+  launched();
+}
+
+void add_positions(float* h, const float* x, const float* table, int rows, int period, int cols, cudaStream_t stream) {
+  require(h && x && table && rows > 0 && period > 0 && cols > 0, "add_positions: bad arguments");
+  add_positions_kernel<<<blocks_for(std::size_t(rows) * cols), k_threads, 0, stream>>>(h, x, table, rows, period, cols);
+  launched();
+}
+
+void bias_silu(float* y, const float* bias, int rows, int cols, float* silu_out, cudaStream_t stream) {
+  require(y && bias && silu_out && rows > 0 && cols > 0, "bias_silu: bad arguments");
+  bias_silu_kernel<<<blocks_for(std::size_t(rows) * cols), k_threads, 0, stream>>>(y, bias, rows, cols, silu_out);
+  launched();
+}
+
+void bias_gelu_tanh(float* y, const float* bias, int rows, int cols, cudaStream_t stream) {
+  require(y && bias && rows > 0 && cols > 0, "bias_gelu_tanh: bad arguments");
+  bias_gelu_tanh_kernel<<<blocks_for(std::size_t(rows) * cols), k_threads, 0, stream>>>(y, bias, rows, cols);
+  launched();
+}
+
+void gated_residual(float* h, const float* y, const float* bias, const float* gate_a, const float* gate_b, int rows,
+                    int cols, cudaStream_t stream) {
+  require(h && y && bias && gate_a && gate_b && rows > 0 && cols > 0, "gated_residual: bad arguments");
+  gated_residual_kernel<<<blocks_for(std::size_t(rows) * cols), k_threads, 0, stream>>>(h, y, bias, gate_a, gate_b,
+                                                                                         rows, cols);
+  launched();
+}
+
+void euler_cfg(float* x, const float* v, int ld, int frames, int channels, int batches, float guidance, float dt,
+               cudaStream_t stream) {
+  require(x && v && frames > 0 && channels > 0 && (batches == 1 || batches == 2), "euler_cfg: bad arguments");
+  euler_cfg_kernel<<<blocks_for(std::size_t(frames) * channels), k_threads, 0, stream>>>(x, v, ld, frames, channels,
+                                                                                          batches, guidance, dt);
+  launched();
+}
+
+void incontext_mix(float* x, const float* noise, const float* target, int frames, int channels, float t_now,
+                   float sigma_min, cudaStream_t stream) {
+  require(x && noise && target && frames > 0 && channels > 0, "incontext_mix: bad arguments");
+  incontext_mix_kernel<<<blocks_for(std::size_t(frames) * channels), k_threads, 0, stream>>>(
+      x, noise, target, frames, channels, t_now, sigma_min);
   launched();
 }
 

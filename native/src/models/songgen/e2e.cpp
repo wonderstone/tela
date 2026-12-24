@@ -2,6 +2,7 @@
 
 #include "core/safetensors.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -25,29 +26,31 @@ std::vector<float> read_rows(const Safetensors& sf, const std::string& name, int
   return read_as<float>(sf, name);
 }
 
-std::vector<unsigned char> read_mask(const Safetensors& sf, const std::string& name, std::size_t rows) {
+std::vector<std::int32_t> read_ids(const Safetensors& sf, const std::string& name) {
   if (!sf.has(name)) return {};
   const TensorView& v = sf.at(name);
   std::size_t n = 1;
   for (auto d : v.shape) n *= std::size_t(d);
-  if (n != rows) fail(name + ": one entry per prefix row expected");
-  std::vector<unsigned char> out(n);
+  std::vector<std::int32_t> out(n);
   for (std::size_t i = 0; i < n; ++i) {
-    if (v.dtype == Dtype::u8 || v.dtype == Dtype::i8) {
-      out[i] = v.data[i] != std::byte{0};
-    } else if (v.dtype == Dtype::i32) {
-      std::int32_t x = 0;
-      std::memcpy(&x, v.data + 4 * i, 4);
-      out[i] = x != 0;
+    if (v.dtype == Dtype::i32) {
+      std::memcpy(&out[i], v.data + 4 * i, 4);
     } else if (v.dtype == Dtype::i64) {
       std::int64_t x = 0;
       std::memcpy(&x, v.data + 8 * i, 8);
-      out[i] = x != 0;
+      out[i] = std::int32_t(x);
     } else {
-      fail(name + ": mask must be U8, I32 or I64");
+      fail(name + ": must be I32 or I64");
     }
   }
   return out;
+}
+
+// Row k of codes [depth, frames].
+std::vector<std::int32_t> track_row(const lm::Result& r, int k) {
+  if (k < 0 || k >= r.code_depth) fail("codebook outside the tokens");
+  const auto first = r.codes.begin() + std::ptrdiff_t(std::size_t(k) * r.frames);
+  return std::vector<std::int32_t>(first, first + r.frames);
 }
 
 }  // namespace
@@ -73,11 +76,19 @@ const char* output_name(Output output) {
 
 void read_conditions(const fs::path& file, int dim, lm::Request& request) {
   const Safetensors sf(file);
-  if (!sf.has("cond_prefix")) fail(file.string() + " lacks cond_prefix");
+  for (const char* name : {"cond_prefix", "cond_track"})
+    if (!sf.has(name)) fail(file.string() + " lacks " + name + " (write it with tools/dump_songgen_parity.py --conditions)");
   request.cond_prefix = read_rows(sf, "cond_prefix", dim);
-  request.uncond_prefix = sf.has("uncond_prefix") ? read_rows(sf, "uncond_prefix", dim) : std::vector<float>{};
-  request.cond_valid = read_mask(sf, "cond_valid", request.cond_prefix.size() / std::size_t(dim));
-  request.uncond_valid = read_mask(sf, "uncond_valid", request.uncond_prefix.size() / std::size_t(dim));
+  request.cond_track = read_rows(sf, "cond_track", dim);
+  if (sf.has("uncond_prefix")) {
+    if (!sf.has("uncond_track")) fail(file.string() + " has uncond_prefix without uncond_track");
+    request.uncond_prefix = read_rows(sf, "uncond_prefix", dim);
+    request.uncond_track = read_rows(sf, "uncond_track", dim);
+  }
+  if (request.cond_track.size() != request.cond_prefix.size() ||
+      request.uncond_track.size() != request.uncond_prefix.size())
+    fail(file.string() + ": track rows must match their prefix rows");
+  request.banned_mixed = read_ids(sf, "banned_mixed");
 }
 
 void write_tokens(const fs::path& file, const lm::Result& result, int frame_rate) {
@@ -96,17 +107,29 @@ void Pipeline::load(const fs::path& root, const PipelineOptions& options) {
   release();
   lm_.load(root / "lm", options.lm);
   if (options.load_vae) vae_.load(root / "vae");
-  if (options.load_flows) {
-    if (fs::exists(root / "flow_1rvq" / "config.json")) flow_mixed_.load(root / "flow_1rvq");
-    if (fs::exists(root / "flow_septoken" / "config.json")) flow_tracks_.load(root / "flow_septoken");
+  if (options.load_flow) {
+    flow_.load(root / "flow_septoken");
+    if (!flow_.config().has_estimator)
+      fail((root / "flow_septoken").string() + " has no estimator config (re-run tools/convert_songgen_weights.py)");
   }
 }
 
 void Pipeline::release() {
   lm_.release();
   vae_.release();
-  flow_mixed_.release();
-  flow_tracks_.release();
+  flow_.release();
+}
+
+flow_vae::DecodeResult Pipeline::decode(const lm::Result& tokens, Output output,
+                                        const flow_vae::DecodeOptions& options) {
+  if (output == Output::separate) fail("decode: pick mixed, vocal or bgm");
+  if (tokens.code_depth < 3 || tokens.frames <= 0) fail("decode: tokens need the vocal and bgm codebooks");
+  const flow_vae::FlowConfig& fc = flow_.config();
+  std::vector<std::int32_t> vocal = track_row(tokens, 1), bgm = track_row(tokens, 2);
+  // codeclm.py generate_audio: 'bgm' silences the vocal track with code 3142, 'vocal' the bgm track with 9670.
+  if (output == Output::bgm) std::fill(vocal.begin(), vocal.end(), fc.fill_vocal);
+  if (output == Output::vocal) std::fill(bgm.begin(), bgm.end(), fc.fill_bgm);
+  return flow_vae::decode_tracks(flow_, vae_, vocal, bgm, tokens.frames, options);
 }
 
 SongResult Pipeline::generate(const SongRequest& request) {
@@ -123,8 +146,23 @@ SongResult Pipeline::generate(const SongRequest& request) {
   out.tokens = lm::generate(lm_, lr);
   out.stage_reached = "tokens";
   out.sample_rate = vae_.loaded() ? vae_.sample_rate() : cfg.sample_rate;
-  out.note = std::string("output=") + output_name(request.output) +
-             ": the Flow1dVAE estimator is not ported yet (M2), so the run stops at tokens";
+  if (!request.decode_audio) return out;
+  if (!vae_.loaded() || !flow_.loaded()) fail("audio needs the VAE and flow_septoken (PipelineOptions)");
+  const auto run = [&](Output o) {
+    flow_vae::DecodeResult d = decode(out.tokens, o, request.decode);
+    out.flow_ms += d.flow_ms;
+    out.vae_ms += d.vae_ms;
+    out.samples = d.samples;
+    return std::move(d.audio);
+  };
+  if (request.output == Output::separate) {
+    out.audio = run(Output::mixed);
+    out.vocal_audio = run(Output::vocal);
+    out.bgm_audio = run(Output::bgm);
+  } else {
+    out.audio = run(request.output);
+  }
+  out.stage_reached = "audio";
   return out;
 }
 
