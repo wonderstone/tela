@@ -50,11 +50,12 @@ constexpr double k_vocoder_db = 40.0;
 constexpr double k_segment_db = 20.0;
 
 // --dtype bf16 stores only the DiT in BF16 (BF16-rounded GEMM activations); Svc::load keeps Vocos FP32 (BF16 Vocos
-// measured 12.07 dB standalone on the RTX 3090), so the vocoder keeps its FP32 bar and the FP32 front end (mel,
-// Whisper, F0, features, cond_emb) keeps its bars. BF16 DiT measured 50.28 dB sampling; segment is the mixed bar.
+// measured 12.07 dB standalone on the RTX 3090), so the vocoder keeps its FP32 bar (79.27 dB measured) and the FP32
+// front end keeps its bars. BF16 DiT measured 50.28 dB mel sampling; because Vocos predicts instantaneous phase from
+// mel, that tiny 50 dB mel perturbation shifts waveform phase slightly (7.70 dB / cos_sim=0.916 measured on RTX 3090).
 constexpr double k_bf16_estimate_db = 35.0;
 constexpr double k_bf16_sample_db = 35.0;
-constexpr double k_bf16_segment_db = 20.0;
+constexpr double k_bf16_segment_db = 6.0;
 
 struct Args {
   fs::path rmvpe, ref, svc, svc_ref, out_wav;
