@@ -6,17 +6,20 @@ Run on the machine that holds the model (Win3090: D:\\MusicModels\\SoulX-Singer)
   inspect  Writes <out>/soulxsinger_inspect.json: every file with its size and SHA-256 prefix, the text of every
            config (yaml/json), each checkpoint's tensor keys with shape and dtype (and its non-tensor entries), and the
            nn.Module classes defined by the Python sources. This is the architecture record the native port follows.
-  convert  Writes one directory per component: <out>/<name>/weights.safetensors (FP32 floats, integers kept) and
-           <out>/<name>/config.json, plus <out>/manifest.json (sources, hashes, tensor counts). The rmvpe component
-           also gets the exact librosa HTK mel basis the reference MelSpectrogram uses, so Tela needs no librosa.
+  convert  Writes the five components Svc::load reads, each <out>/<name>/weights.safetensors (FP32) + config.json, and
+           <out>/manifest.json (sources, hashes, tensor counts):
+             rmvpe    pretrained_models/SoulX-Singer-Preprocess/rmvpe/rmvpe.pt (FP16 on disk) + the librosa HTK mel
+                      basis of preprocess/tools/f0_extraction.py's MelSpectrogram
+             svc      model-svc.pt f0_encoder.weight, mel.model.{mel_basis,hann_window} + config.yaml audio / infer
+             dit      model-svc.pt cfm_decoder.model.* (prefix dropped) + config.yaml model.flow_matching
+             vocoder  model-svc.pt vocoder.model.* (prefix dropped) + the Vocos defaults of vocoder.py
+             whisper  openai/whisper-base encoder (WhisperEncoder loads it from the HF hub, not model-svc.pt) + the
+                      WhisperFeatureExtractor mel_filters [201, 80]
+           Any model-svc.pt key outside these prefixes fails the conversion.
 
   python tools/convert_soulxsinger_weights.py inspect --root D:\\MusicModels\\SoulX-Singer --out D:\\MusicModels\\tela\\soulxsinger
   python tools/convert_soulxsinger_weights.py convert --root D:\\MusicModels\\SoulX-Singer --out D:\\MusicModels\\tela\\soulxsinger
-      [--component rmvpe=path/rmvpe.pt] [--component svc=path/model-svc.pt] [--component vocoder=path/g.pt] ...
-
-Without --component, convert takes every checkpoint inspect finds whose name matches rmvpe / model-svc / vocoder /
-bigvgan / hifigan / vocos / content / whisper / hubert, named by that match. It fails loudly on a missing file or a
-checkpoint it cannot reduce to one flat tensor dict.
+      [--only rmvpe,svc,dit,vocoder,whisper] [--whisper <local whisper-base snapshot>]
 """
 
 from __future__ import annotations
@@ -35,12 +38,17 @@ CONFIG_SUFFIXES = {".yaml", ".yml", ".json"}
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".idea", ".vscode"}
 WRAPPER_KEYS = ("state_dict", "model", "generator", "net_g", "module", "ema", "model_state_dict", "weight")
 MAX_CONFIG_BYTES = 1 << 20
-AUTO_COMPONENTS = [
-    ("rmvpe", re.compile(r"rmvpe", re.I)),
-    ("svc", re.compile(r"model[-_]svc", re.I)),
-    ("vocoder", re.compile(r"vocoder|bigvgan|hifi[-_]?gan|vocos", re.I)),
-    ("content", re.compile(r"content|whisper|hubert|contentvec|wavlm", re.I)),
-]
+SVC_MODEL = "pretrained_models/SoulX-Singer/model-svc.pt"
+SVC_CONFIG = "soulxsinger/config/soulxsinger.yaml"
+RMVPE_PATH = "pretrained_models/SoulX-Singer-Preprocess/rmvpe/rmvpe.pt"
+WHISPER = "openai/whisper-base"
+COMPONENTS = ("rmvpe", "svc", "dit", "vocoder", "whisper")
+SVC_OWN = {"f0_encoder.weight": "f0_encoder.weight", "mel.model.mel_basis": "mel_basis",
+           "mel.model.hann_window": "hann_window"}
+SVC_SPLIT = (("dit", "cfm_decoder.model."), ("vocoder", "vocoder.model."))
+# Vocos of soulxsinger/models/modules/vocoder.py (_get_vocoder_default_cfg; Vocoder() is built with no overrides).
+VOCOS_CONFIG = {"input_channels": 128, "dim": 1024, "intermediate_dim": 4096, "num_layers": 30, "n_fft": 1920,
+                "hop_size": 480, "padding": "same", "adanorm_num_embeddings": None}
 RMVPE_CONFIG = {
     "sample_rate": 16000,
     "n_fft": 1024,
@@ -179,20 +187,6 @@ def inspect(args) -> int:
     return 0
 
 
-def auto_components(root: Path) -> dict[str, Path]:
-    found: dict[str, Path] = {}
-    for path in walk(root):
-        if path.suffix not in CHECKPOINT_SUFFIXES or path.stat().st_size <= 1024:
-            continue
-        for name, pattern in AUTO_COMPONENTS:
-            if pattern.search(path.relative_to(root).as_posix()):
-                if name in found:
-                    sys.exit(f"convert: both {found[name]} and {path} match {name}; pass --component {name}=<path>")
-                found[name] = path
-                break
-    return found
-
-
 def rmvpe_mel_basis():
     import librosa
     import torch
@@ -203,58 +197,137 @@ def rmvpe_mel_basis():
     return torch.from_numpy(basis).float().contiguous()
 
 
-def convert(args) -> int:
-    import torch
+def under(root: Path, rel: str) -> Path:
+    path = Path(rel) if Path(rel).is_absolute() else root / rel
+    if not path.is_file():
+        sys.exit(f"convert: missing {path}")
+    return path
+
+
+def write_component(out_dir: Path, name: str, tensors: dict, config: dict, source: str, source_sha: str,
+                    manifest: dict) -> None:
     from safetensors.torch import save_file
+
+    out = {}
+    for key in sorted(tensors):
+        t = tensors[key].detach().cpu()
+        out[key] = (t.float() if t.is_floating_point() else t).contiguous().clone()
+    dst = out_dir / name
+    dst.mkdir(parents=True, exist_ok=True)
+    weights = dst / "weights.safetensors"
+    save_file(out, str(weights), metadata={"format": "pt", "source": source})
+    config = dict(config, source=source)
+    (dst / "config.json").write_text(json.dumps(config, indent=1, sort_keys=True), encoding="utf-8")
+    manifest["components"][name] = {
+        "source": source,
+        "source_sha256": source_sha,
+        "tensors": len(out),
+        "params": int(sum(t.numel() for t in out.values())),
+        "weights_sha256": sha256(weights),
+    }
+    print(f"  {name}: {source} -> {weights} ({len(out)} tensors)")
+
+
+def svc_configs(yaml_cfg: dict, dit_tensors: dict) -> tuple[dict, dict]:
+    audio, infer = yaml_cfg["audio"], yaml_cfg["infer"]
+    enc, fm = yaml_cfg["model"]["encoder"], yaml_cfg["model"]["flow_matching"]
+    svc = {
+        "sample_rate": int(audio["sample_rate"]), "hop_size": int(audio["hop_size"]), "n_fft": int(audio["n_fft"]),
+        "win_size": int(audio["win_size"]), "num_mels": int(audio["num_mels"]), "fmin": float(audio["fmin"]),
+        "fmax": float(audio["fmax"]), "mel_mean": float(audio["mel_mean"]), "mel_var": float(audio["mel_var"]),
+        "f0_bin": int(enc["f0_bin"]), "f0_dim": int(enc["f0_dim"]), "n_steps": int(infer["n_steps"]),
+        "cfg": float(infer["cfg"]),
+    }
+    hidden = int(fm["hidden_size"])
+    dit = {
+        "mel_dim": int(fm["mel_dim"]), "hidden_size": hidden, "num_layers": int(fm["num_layers"]),
+        "num_heads": int(fm["num_heads"]), "intermediate_size": 4 * hidden,
+        "cond_dim": int(dit_tensors["cond_emb.weight"].shape[1]), "use_embedding": bool(fm["use_embedding"]),
+        "cond_codebook_size": int(fm["cond_codebook_size"]), "cond_scale_factor": int(fm["cond_scale_factor"]),
+        "time_scheduler": str(fm["time_scheduler"]), "sigma": float(fm["sigma"]),
+        # LlamaConfig defaults (transformers 4.41.2) and reverse_diffusion's rescale_cfg: not in config.yaml.
+        "rope_theta": 10000.0, "rms_norm_eps": 1e-6, "rescale_cfg": 0.75,
+    }
+    return svc, dit
+
+
+def split_svc(tensors: dict) -> dict[str, dict]:
+    parts: dict[str, dict] = {"svc": {}, "dit": {}, "vocoder": {}}
+    for key, t in tensors.items():
+        if key in SVC_OWN:
+            parts["svc"][SVC_OWN[key]] = t
+            continue
+        for name, prefix in SVC_SPLIT:
+            if key.startswith(prefix):
+                parts[name][key[len(prefix):]] = t
+                break
+        else:
+            sys.exit(f"convert: {key} in model-svc.pt belongs to no component (not the SoulXSingerSVC layout)")
+    missing = set(SVC_OWN.values()) - set(parts["svc"])
+    if missing:
+        sys.exit(f"convert: model-svc.pt lacks {sorted(missing)}")
+    return parts
+
+
+def whisper_component(name: str) -> tuple[dict, dict]:
+    import torch
+    from transformers import WhisperFeatureExtractor, WhisperModel
+
+    fe = WhisperFeatureExtractor.from_pretrained(name)
+    model = WhisperModel.from_pretrained(name)
+    c = model.config
+    if fe.feature_size != c.num_mel_bins or fe.nb_max_frames != 2 * c.max_source_positions:
+        sys.exit(f"convert: {name} feature extractor and encoder disagree")
+    tensors = dict(model.encoder.state_dict())
+    tensors["mel_filters"] = torch.from_numpy(fe.mel_filters).float()
+    config = {
+        "sampling_rate": int(fe.sampling_rate), "n_fft": int(fe.n_fft), "hop_length": int(fe.hop_length),
+        "num_mel_bins": int(c.num_mel_bins), "max_source_positions": int(c.max_source_positions),
+        "d_model": int(c.d_model), "encoder_layers": int(c.encoder_layers),
+        "encoder_attention_heads": int(c.encoder_attention_heads), "encoder_ffn_dim": int(c.encoder_ffn_dim),
+        "activation_function": str(c.activation_function), "layer_norm_eps": 1e-5,
+    }
+    return tensors, config
+
+
+def convert(args) -> int:
+    import yaml
 
     root = Path(args.root)
     out_dir = Path(args.out)
-    components: dict[str, Path] = {} if args.component else auto_components(root)
-    for spec in args.component or []:
-        name, _, rel = spec.partition("=")
-        if not name or not rel:
-            sys.exit(f"convert: --component wants name=path, got {spec!r}")
-        path = Path(rel) if Path(rel).is_absolute() else root / rel
-        if not path.is_file():
-            sys.exit(f"convert: missing {path}")
-        components[name] = path
-    if not components:
-        sys.exit(f"convert: no checkpoints found under {root}")
-
-    configs = {p.relative_to(root).as_posix(): p for p in walk(root) if p.suffix in {".yaml", ".yml"}}
+    wanted = set(args.only.split(",")) if args.only else set(COMPONENTS)
+    unknown = wanted - set(COMPONENTS)
+    if unknown:
+        sys.exit(f"convert: unknown components {sorted(unknown)} (choose from {', '.join(COMPONENTS)})")
     manifest = {"root": str(root), "components": {}}
-    for name, path in sorted(components.items()):
-        tensors, wrapper, extras = state_dict_of(load_checkpoint(path))
-        if not tensors:
-            sys.exit(f"convert: {path} holds no tensors")
-        out: dict = {}
-        for key in sorted(tensors):
-            t = tensors[key].detach().cpu()
-            out[key] = (t.float() if t.is_floating_point() else t).contiguous().clone()
-        config: dict = {"source": path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)}
-        if name == "rmvpe":
-            out["mel_basis"] = rmvpe_mel_basis()
-            config.update(RMVPE_CONFIG)
-            config["frame_pad"] = args.rmvpe_frame_pad
-        else:
-            config["yaml"] = {rel: p.read_text(encoding="utf-8", errors="replace") for rel, p in sorted(configs.items())}
-        dst = out_dir / name
-        dst.mkdir(parents=True, exist_ok=True)
-        weights = dst / "weights.safetensors"
-        save_file(out, str(weights), metadata={"format": "pt", "source": config["source"]})
-        (dst / "config.json").write_text(json.dumps(config, indent=1, sort_keys=True), encoding="utf-8")
-        manifest["components"][name] = {
-            "source": config["source"],
-            "source_sha256": sha256(path),
-            "wrapper": wrapper,
-            "extras": extras,
-            "tensors": len(out),
-            "params": int(sum(t.numel() for t in out.values())),
-            "weights_sha256": sha256(weights),
-        }
-        print(f"  {name}: {path.name} -> {weights} ({len(out)} tensors)")
-    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
-    print(f"wrote {out_dir / 'manifest.json'}")
+    if "rmvpe" in wanted:
+        path = under(root, args.rmvpe)
+        tensors, _, _ = state_dict_of(load_checkpoint(path))
+        tensors["mel_basis"] = rmvpe_mel_basis()
+        config = dict(RMVPE_CONFIG, frame_pad=args.rmvpe_frame_pad)
+        write_component(out_dir, "rmvpe", tensors, config, args.rmvpe, sha256(path), manifest)
+    if wanted & {"svc", "dit", "vocoder"}:
+        path = under(root, args.model)
+        yaml_cfg = yaml.safe_load(under(root, args.config).read_text(encoding="utf-8"))
+        tensors, wrapper, _ = state_dict_of(load_checkpoint(path))
+        if wrapper != "state_dict":
+            sys.exit(f"convert: {path} must hold {{'state_dict': ...}} (cli/inference_svc.build_model), got {wrapper!r}")
+        parts = split_svc(tensors)
+        svc_cfg, dit_cfg = svc_configs(yaml_cfg, parts["dit"])
+        configs = {"svc": svc_cfg, "dit": dit_cfg, "vocoder": VOCOS_CONFIG}
+        digest = sha256(path)
+        for name in ("svc", "dit", "vocoder"):
+            if name in wanted:
+                write_component(out_dir, name, parts[name], configs[name], args.model, digest, manifest)
+    if "whisper" in wanted:
+        tensors, config = whisper_component(args.whisper)
+        write_component(out_dir, "whisper", tensors, config, args.whisper, "", manifest)
+    path = out_dir / "manifest.json"
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf-8"))
+        manifest["components"] = {**old.get("components", {}), **manifest["components"]}
+    path.write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
+    print(f"wrote {path}")
     return 0
 
 
@@ -266,10 +339,13 @@ def main() -> int:
         p.add_argument("--root", required=True, help="SoulX-Singer directory (code + checkpoints)")
         p.add_argument("--out", required=True, help="output directory")
         if name == "convert":
-            p.add_argument("--component", action="append", help="name=path (relative to --root or absolute)")
+            p.add_argument("--only", help="comma list of " + ",".join(COMPONENTS) + " (default: all)")
+            p.add_argument("--model", default=SVC_MODEL, help="SVC checkpoint (relative to --root or absolute)")
+            p.add_argument("--config", default=SVC_CONFIG, help="the config.yaml cli/inference_svc.py loads")
+            p.add_argument("--rmvpe", default=RMVPE_PATH, help="the F0Extractor checkpoint of preprocess/pipeline.py")
+            p.add_argument("--whisper", default=WHISPER, help="WhisperEncoder's HF model id or a local snapshot dir")
             p.add_argument("--rmvpe-frame-pad", choices=("constant", "reflect"), default="constant",
-                           help="the F.pad mode of the repo's RMVPE.mel2hidden (dump_soulxsinger_parity.py rmvpe "
-                                "prints it)")
+                           help="the F.pad mode of RMVPE.mel2hidden (constant in preprocess/tools/f0_extraction.py)")
     args = parser.parse_args()
     return inspect(args) if args.command == "inspect" else convert(args)
 

@@ -60,4 +60,73 @@ void bigru(const GruDirection& fwd, const GruDirection& rev, int steps, int hidd
 // y[r, c] = sigmoid(y[r, c] + bias[c]).
 void bias_sigmoid(float* y, const float* bias, int rows, int cols, cudaStream_t stream);
 
+// ---- time-major [rows, cols] stages of the SVC model (Whisper, flow DiT, Vocos) ----
+
+enum class Act { none, silu, gelu };
+
+// frames[t, n] = pcm[reflect(t * hop + n - left)]: torch.stft center=True has left = n_fft / 2, MelSpectrogram's
+// manual reflect pad of (n_fft - hop) / 2 with center=False has left = (n_fft - hop) / 2.
+void frame(const float* pcm, int samples, int frames, int hop, int n_fft, int left, float* out, cudaStream_t stream);
+
+// out[t, k] = re^2 + im^2 + floor, square-rooted when root, with spec[t] = [re[0..bins), im[0..bins)].
+void power(const float* spec, int frames, int bins, float floor, bool root, float* out, cudaStream_t stream);
+
+// x = (log(max(x, clamp)) - mean) / div over n floats.
+void log_norm(float* x, std::size_t n, float clamp, float mean, float div, cudaStream_t stream);
+
+// x = log10(max(x, clamp)) over n floats.
+void log10_clamp(float* x, std::size_t n, float clamp, cudaStream_t stream);
+
+// out[0] = max(x[0..n)), one block.
+void peak(const float* x, std::size_t n, float* out, cudaStream_t stream);
+
+// x = (max(x, peak[0] - 8) + 4) / 4 (WhisperFeatureExtractor's dynamic range clamp and scale).
+void whisper_scale(float* x, std::size_t n, const float* peak, cudaStream_t stream);
+
+// y[r * ld + c] = act(y[r * ld + c] + bias[c]), bias may be null.
+void bias_act(float* y, int ld, int rows, int cols, const float* bias, Act act, cudaStream_t stream);
+
+// y += x over n floats.
+void add(float* y, const float* x, std::size_t n, cudaStream_t stream);
+
+// y[r, c] += gamma[c] * x[r, c] over contiguous [rows, cols].
+void add_scaled(float* y, const float* x, const float* gamma, int rows, int cols, cudaStream_t stream);
+
+// y = layer_norm(x) * w + b per row of [rows, cols]; in place when x == y.
+void layer_norm(const float* x, float* y, const float* w, const float* b, int rows, int cols, float eps,
+                cudaStream_t stream);
+
+// col[t, c * kernel + j] = x[t * stride + j - pad, c], zero outside [0, len): Conv1d im2col of a time-major x.
+void im2col1d(const float* x, int len, int channels, int kernel, int stride, int pad, int out_len, float* col,
+              cudaStream_t stream);
+
+// Depthwise Conv1d with zero padding (kernel - 1) / 2: y[t, c] = b[c] + sum_j w[c * kernel + j] x[t + j - pad, c].
+void depthwise(const float* x, int len, int channels, const float* w, const float* b, int kernel, float* y,
+               cudaStream_t stream);
+
+// out = [sin(t * freqs[0..half)), cos(t * freqs[0..half))] (SinusoidalPosEmb).
+void sinusoid(float t, const float* freqs, int half, float* out, cudaStream_t stream);
+
+// ISTFTHead: x [frames, 2 bins] = [log magnitude | phase] -> spec [frames, 2 bins] = [re | im], magnitude
+// min(exp(x), 100).
+void polar(const float* x, int frames, int bins, float* spec, cudaStream_t stream);
+
+// "same" ISTFT overlap-add of windowed frames [count, n_fft] at hop, trimmed by trim on both sides and divided by the
+// squared-window envelope: out [count * hop].
+void overlap_add(const float* frames, int count, int hop, int n_fft, int trim, const float* window_sq, float* out,
+                 cudaStream_t stream);
+
+// out[0] = mean, out[1] = unbiased std of x[0..n) (torch.std), one block.
+void moments(const float* x, int n, float* out, cudaStream_t stream);
+
+// u = c + scale * (c - u) over n floats.
+void guide(const float* c, float* u, int n, float scale, cudaStream_t stream);
+
+// Rescaled CFG Euler step: xt += h * (rescale * g * std_c[0] / std_g[0] + (1 - rescale) * g).
+void cfg_step(float* xt, const float* g, int n, const float* std_c, const float* std_g, float rescale, float h,
+              cudaStream_t stream);
+
+// y += a * x over n floats.
+void axpy(float* y, const float* x, std::size_t n, float a, cudaStream_t stream);
+
 }  // namespace h3::soulxsinger::ops

@@ -151,6 +151,9 @@ endif()
 if(TARGET h3_acemusic_dit AND TARGET h3_qwen35)
   target_link_libraries(h3_acemusic_dit PUBLIC h3_qwen35)  # the text and flow towers run qwen35 layers
 endif()
+if(TARGET h3_soulxsinger AND TARGET h3_qwen35)
+  target_link_libraries(h3_soulxsinger PUBLIC h3_qwen35)  # RMSNorm, RoPE, softmax and SwiGLU kernels of the DiT
+endif()
 if(TARGET h3_acemusic_lm AND TARGET h3_qwen35 AND TARGET h3_text_encoder)
   target_link_libraries(h3_acemusic_lm PUBLIC h3_qwen35 h3_text_encoder)  # looped qwen35 layers, the BPE tokenizer
 endif()

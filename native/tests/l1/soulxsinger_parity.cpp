@@ -1,21 +1,29 @@
 // SoulX-Singer parity against the FP32 PyTorch reference (CPU, TF32 off) written by tools/dump_soulxsinger_parity.py:
-// test_soulxsinger_parity --rmvpe <models/soulxsinger/rmvpe> --ref <soulxsinger_ref.safetensors> [--bench-seconds 30]
-// The ref holds F32 rmvpe.audio [N] (16 kHz), rmvpe.mel [T, 128], rmvpe.hidden [T, 360] (mel2hidden salience) and
-// rmvpe.f0 [T] (decode at rmvpe.threshold [1]). The salience bar runs on the reference mel, so each bar isolates its
-// stage. Without flags it reads $SOULXSINGER_RMVPE_DIR / $SOULXSINGER_REF and skips when they are unset.
+// test_soulxsinger_parity [--rmvpe <models/soulxsinger/rmvpe> --ref <soulxsinger_ref.safetensors>]
+//                         [--svc <models/soulxsinger> --svc-ref <svc_ref.safetensors>] [--bench-seconds 30]
+//                         [--out-wav converted.wav]
+// rmvpe: mel 60 dB, salience 50 dB (on the reference mel), f0 voicing / cents, each bar isolating its stage.
+// svc: every stage of SoulXSingerSVC.infer fed the reference's own input (prompt mel, Whisper features and rows,
+// F0 bins, content + F0 features, cond_emb, the conditioned and CFG diff_estimator calls, the 32-step sampler from the
+// reference noise, the vocoder on the reference mel) and then infer_segment end to end with the reference F0 and noise.
+// Unset flags fall back to $SOULXSINGER_RMVPE_DIR / $SOULXSINGER_REF / $SOULXSINGER_DIR / $SOULXSINGER_SVC_REF; the test
+// skips when neither pair is available.
 #include "check.h"
 #include "core/check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "h3/soulxsinger_rmvpe.h"
+#include "h3/soulxsinger_svc.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -29,8 +37,20 @@ constexpr double k_salience_snr_db = 50.0;
 constexpr double k_voicing_agreement = 0.99;
 constexpr double k_mean_cents = 2.0;
 
+// Prototype SVC bars, FP32 cuBLAS (no TF32) against the CPU reference; to be tightened to measured margins.
+constexpr double k_svc_mel_db = 60.0;
+constexpr double k_whisper_features_db = 50.0;
+constexpr double k_whisper_encoder_db = 50.0;
+constexpr double k_content_db = 40.0;
+constexpr double k_features_db = 40.0;
+constexpr double k_cond_db = 60.0;
+constexpr double k_estimate_db = 50.0;
+constexpr double k_sample_db = 30.0;
+constexpr double k_vocoder_db = 40.0;
+constexpr double k_segment_db = 20.0;
+
 struct Args {
-  fs::path rmvpe, ref;
+  fs::path rmvpe, ref, svc, svc_ref, out_wav;
   double bench_seconds = 0.0;
 };
 
@@ -44,15 +64,23 @@ Args parse(int argc, char** argv) {
     };
     if (flag == "--rmvpe") a.rmvpe = next();
     else if (flag == "--ref") a.ref = next();
+    else if (flag == "--svc") a.svc = next();
+    else if (flag == "--svc-ref") a.svc_ref = next();
     else if (flag == "--bench-seconds") a.bench_seconds = std::stod(next());
+    else if (flag == "--out-wav") a.out_wav = next();
     else throw std::runtime_error("unknown flag " + flag);
   }
   if (a.rmvpe.empty()) a.rmvpe = h3::os::env_var("SOULXSINGER_RMVPE_DIR");
   if (a.ref.empty()) a.ref = h3::os::env_var("SOULXSINGER_REF");
-  if (a.rmvpe.empty() || a.ref.empty())
-    throw check::Skip{"pass --rmvpe and --ref (or set SOULXSINGER_RMVPE_DIR / SOULXSINGER_REF)"};
-  if (!fs::exists(a.rmvpe)) throw check::Skip{"missing " + a.rmvpe.string()};
-  if (!fs::exists(a.ref)) throw check::Skip{"missing " + a.ref.string()};
+  if (a.svc.empty()) a.svc = h3::os::env_var("SOULXSINGER_DIR");
+  if (a.svc_ref.empty()) a.svc_ref = h3::os::env_var("SOULXSINGER_SVC_REF");
+  const bool has_rmvpe = !a.rmvpe.empty() && !a.ref.empty() && fs::exists(a.rmvpe) && fs::exists(a.ref);
+  const bool has_svc = !a.svc.empty() && !a.svc_ref.empty() && fs::exists(a.svc) && fs::exists(a.svc_ref);
+  if (!has_rmvpe) a.rmvpe.clear();
+  if (!has_svc) a.svc.clear();
+  if (!has_rmvpe && !has_svc)
+    throw check::Skip{"pass --rmvpe/--ref and/or --svc/--svc-ref (or set SOULXSINGER_RMVPE_DIR / SOULXSINGER_REF / "
+                      "SOULXSINGER_DIR / SOULXSINGER_SVC_REF) to existing paths"};
   return a;
 }
 
@@ -62,6 +90,8 @@ std::vector<float> read(const h3::Safetensors& sf, const std::string& name, std:
   check::require(!v.empty() && v.size() % cols == 0, name + ": expected [rows, " + std::to_string(cols) + "]");
   return v;
 }
+
+float scalar(const h3::Safetensors& sf, const std::string& name) { return read(sf, name, 1).at(0); }
 
 bool compare(const std::string& label, const std::vector<float>& got, const std::vector<float>& ref, double bar_db) {
   check::require(got.size() == ref.size(), label + ": size mismatch " + std::to_string(got.size()) + " vs " +
@@ -80,14 +110,16 @@ bool compare(const std::string& label, const std::vector<float>& got, const std:
   const double snr = noise > 0.0 ? 10.0 * std::log10(signal / noise) : 999.0;
   const double cos = dot / (std::sqrt(std::max(signal, 1e-30)) * std::sqrt(std::max(gg, 1e-30)));
   const bool ok = finite && snr >= bar_db;
-  std::printf("  %-12s SNR=%.2f dB (bar %.0f) max_abs_err=%.3e cos_sim=%.9f %s\n", label.c_str(), snr, bar_db, max_abs,
+  std::printf("  %-14s SNR=%.2f dB (bar %.0f) max_abs_err=%.3e cos_sim=%.9f %s\n", label.c_str(), snr, bar_db, max_abs,
               cos, ok ? "PASS" : "FAIL");
   return ok;
 }
 
 // F0 tracks agree when the voicing decisions match and co-voiced frames are within a few cents on average.
-bool compare_f0(const std::vector<float>& got, const std::vector<float>& ref) {
-  check::require(got.size() == ref.size(), "f0: frame count differs");
+bool compare_f0(const std::string& label, const std::vector<float>& got, const std::vector<float>& ref,
+                double agreement_bar, double cents_bar) {
+  check::require(got.size() == ref.size(), label + ": frame count differs " + std::to_string(got.size()) + " vs " +
+                                               std::to_string(ref.size()));
   std::size_t agree = 0, voiced = 0;
   double cents_sum = 0.0, cents_max = 0.0;
   for (std::size_t i = 0; i < ref.size(); ++i) {
@@ -101,14 +133,35 @@ bool compare_f0(const std::vector<float>& got, const std::vector<float>& ref) {
   }
   const double agreement = double(agree) / double(ref.size());
   const double mean = voiced ? cents_sum / double(voiced) : 0.0;
-  const bool ok = agreement >= k_voicing_agreement && mean <= k_mean_cents;
-  std::printf("  %-12s voicing_agreement=%.4f (bar %.2f) voiced=%zu mean_cents=%.4f (bar %.1f) max_cents=%.3f %s\n",
-              "f0", agreement, k_voicing_agreement, voiced, mean, k_mean_cents, cents_max, ok ? "PASS" : "FAIL");
+  const bool ok = agreement >= agreement_bar && mean <= cents_bar;
+  std::printf("  %-14s voicing_agreement=%.4f (bar %.2f) voiced=%zu mean_cents=%.4f (bar %.1f) max_cents=%.3f %s\n",
+              label.c_str(), agreement, agreement_bar, voiced, mean, cents_bar, cents_max, ok ? "PASS" : "FAIL");
   return ok;
 }
 
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void write_wav(const fs::path& path, const std::vector<float>& pcm, int rate) {
+  std::ofstream out(path, std::ios::binary);
+  check::require(bool(out), "cannot write " + path.string());
+  const std::uint32_t data = std::uint32_t(pcm.size() * 4);
+  auto u32 = [&](std::uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  auto u16 = [&](std::uint16_t v) { out.write(reinterpret_cast<const char*>(&v), 2); };
+  out.write("RIFF", 4);
+  u32(36 + data);
+  out.write("WAVEfmt ", 8);
+  u32(16);
+  u16(3);  // IEEE float
+  u16(1);
+  u32(std::uint32_t(rate));
+  u32(std::uint32_t(rate) * 4);
+  u16(4);
+  u16(32);
+  out.write("data", 4);
+  u32(data);
+  out.write(reinterpret_cast<const char*>(pcm.data()), std::streamsize(data));
 }
 
 void bench(sx::Rmvpe& rmvpe, const std::vector<float>& audio, double seconds) {
@@ -123,6 +176,138 @@ void bench(sx::Rmvpe& rmvpe, const std::vector<float>& audio, double seconds) {
               ms / 1000.0 / seconds, rmvpe.workspace_bytes() / 1048576.0);
 }
 
+bool run_rmvpe(const Args& args) {
+  sx::Rmvpe rmvpe;
+  auto t0 = std::chrono::steady_clock::now();
+  rmvpe.load(args.rmvpe);
+  std::printf("  rmvpe load_ms=%.1f weights_mib=%.1f threshold=%g frame_pad=%s\n", ms_since(t0),
+              rmvpe.weights_bytes() / 1048576.0, double(rmvpe.config().threshold),
+              rmvpe.config().reflect_pad ? "reflect" : "constant");
+
+  const h3::Safetensors ref(args.ref);
+  const std::vector<float> audio = read(ref, "rmvpe.audio", 1);
+  const std::vector<float> mel_ref = read(ref, "rmvpe.mel", std::size_t(rmvpe.config().mels));
+  const std::vector<float> hidden_ref = read(ref, "rmvpe.hidden", sx::Rmvpe::k_bins);
+  const std::vector<float> f0_ref = read(ref, "rmvpe.f0", 1);
+  const float threshold = ref.has("rmvpe.threshold") ? scalar(ref, "rmvpe.threshold") : rmvpe.config().threshold;
+  check::require(threshold == rmvpe.config().threshold, "ref threshold differs from rmvpe/config.json");
+  std::printf("  samples=%zu frames=%zu\n", audio.size(), f0_ref.size());
+
+  bool ok = true;
+  ok &= compare("mel", rmvpe.mel(audio), mel_ref, k_mel_snr_db);
+  t0 = std::chrono::steady_clock::now();
+  const std::vector<float> hidden = rmvpe.salience(mel_ref);
+  std::printf("  salience_ms=%.1f\n", ms_since(t0));
+  ok &= compare("salience", hidden, hidden_ref, k_salience_snr_db);
+  ok &= compare_f0("f0.decode", sx::decode_f0(hidden_ref, threshold), f0_ref, k_voicing_agreement, k_mean_cents);
+  ok &= compare_f0("f0", rmvpe.f0(audio), f0_ref, k_voicing_agreement, k_mean_cents);
+  if (args.bench_seconds > 0.0) bench(rmvpe, audio, args.bench_seconds);
+  return ok;
+}
+
+std::vector<float> head_rows(const std::vector<float>& v, std::size_t width, std::size_t rows) {
+  check::require(v.size() >= width * rows, "fewer rows than expected");
+  return std::vector<float>(v.begin(), v.begin() + std::ptrdiff_t(width * rows));
+}
+
+bool run_svc(const Args& args) {
+  sx::Svc svc;
+  auto t0 = std::chrono::steady_clock::now();
+  svc.load(args.svc);
+  const sx::SvcConfig& c = svc.config();
+  std::printf("  svc load_ms=%.1f weights_mib=%.1f (dit %.1f, vocoder %.1f, whisper %.1f, rmvpe %.1f)\n", ms_since(t0),
+              svc.weights_bytes() / 1048576.0, svc.dit().weights_bytes() / 1048576.0,
+              svc.vocoder().weights_bytes() / 1048576.0, svc.whisper().weights_bytes() / 1048576.0,
+              svc.rmvpe().weights_bytes() / 1048576.0);
+
+  const h3::Safetensors ref(args.svc_ref);
+  const std::size_t mels = std::size_t(c.mels), dim = std::size_t(c.f0_dim);
+  const std::size_t hidden = std::size_t(svc.dit().config().hidden);
+  const std::size_t wmels = std::size_t(svc.whisper().config().mels), wdim = std::size_t(svc.whisper().config().dim);
+  const std::vector<float> prompt = read(ref, "svc.prompt_wav", 1), target = read(ref, "svc.target_wav", 1);
+  const std::vector<float> prompt_f0 = read(ref, "svc.prompt_f0", 1), target_f0 = read(ref, "svc.target_f0", 1);
+  const std::vector<float> prompt_mel = read(ref, "svc.prompt_mel", mels);
+  const std::vector<float> coarse_ref = read(ref, "svc.coarse", 1), features = read(ref, "svc.features", dim);
+  const std::vector<float> cond = read(ref, "svc.cond", hidden);
+  const std::vector<float> est_x = read(ref, "svc.est.x", mels), est_out = read(ref, "svc.est.out", mels);
+  const std::vector<float> est_ux = read(ref, "svc.est_u.x", mels), est_uout = read(ref, "svc.est_u.out", mels);
+  const std::vector<float> noise = read(ref, "svc.noise", mels), mel_out = read(ref, "svc.mel_out", mels);
+  const std::vector<float> vocoder_out = read(ref, "svc.vocoder_out", 1), audio_ref = read(ref, "svc.audio", 1);
+  const float t = scalar(ref, "svc.est.t");
+  const int shift = int(scalar(ref, "svc.pitch_shift")), steps = int(scalar(ref, "svc.steps"));
+  const float cfg = scalar(ref, "svc.cfg");
+  const std::size_t p = prompt_mel.size() / mels, g = target_f0.size();
+  std::printf("  prompt_samples=%zu target_samples=%zu prompt_frames=%zu target_frames=%zu shift=%d steps=%d cfg=%g\n",
+              prompt.size(), target.size(), p, g, shift, steps, double(cfg));
+
+  bool ok = true;
+  ok &= compare("svc.mel", svc.mel(prompt), prompt_mel, k_svc_mel_db);
+
+  const char* names[2] = {"pt", "gt"};
+  const std::vector<float>* clips[2] = {&prompt, &target};
+  std::vector<float> rows_ref[2];
+  for (int i = 0; i < 2; ++i) {
+    const std::string k = std::to_string(i), n = names[i];
+    const std::vector<float> feats_ref = read(ref, "svc.whisper_input." + k, wmels);
+    rows_ref[i] = read(ref, "svc.whisper_out." + k, wdim);
+    const std::vector<float> pcm16 = sx::resample(*clips[i], c.sample_rate, svc.whisper().config().sample_rate);
+    ok &= compare("wh.feat." + n, svc.whisper().features(pcm16), feats_ref, k_whisper_features_db);
+    ok &= compare("wh.enc." + n, head_rows(svc.whisper().encode_features(feats_ref), wdim, rows_ref[i].size() / wdim),
+                  rows_ref[i], k_whisper_encoder_db);
+    ok &= compare("content." + n, svc.content(*clips[i]), rows_ref[i], k_content_db);
+  }
+
+  std::vector<int> coarse = sx::f0_coarse(std::vector<float>(prompt_f0.begin(), prompt_f0.begin() +
+                                                             std::ptrdiff_t(std::min(p, prompt_f0.size()))),
+                                          c.f0_bins, 0);
+  coarse.resize(p, 0);
+  const std::vector<int> coarse_gt = sx::f0_coarse(target_f0, c.f0_bins, shift * 5);
+  coarse.insert(coarse.end(), coarse_gt.begin(), coarse_gt.end());
+  check::require(coarse.size() == coarse_ref.size(), "coarse length differs");
+  std::size_t mismatched = 0;
+  for (std::size_t i = 0; i < coarse.size(); ++i) mismatched += coarse[i] != int(coarse_ref[i]);
+  std::printf("  %-14s mismatched=%zu / %zu %s\n", "f0_coarse", mismatched, coarse.size(), mismatched ? "FAIL" : "PASS");
+  ok &= mismatched == 0;
+
+  sx::SvcSegment seg;
+  seg.prompt_mel = prompt_mel;
+  seg.prompt_content = rows_ref[0];
+  seg.prompt_f0 = prompt_f0;
+  seg.target = target;
+  seg.target_f0 = target_f0;
+  seg.pitch_shift = shift;
+  seg.steps = steps;
+  seg.cfg = cfg;
+  seg.noise = noise;
+  ok &= compare("features", svc.features(seg), features, k_features_db);
+  ok &= compare("cond_emb", svc.dit().embed(features), cond, k_cond_db);
+  ok &= compare("dit.cond", svc.dit().estimate(est_x, t, cond), est_out, k_estimate_db);
+  ok &= compare("dit.uncond", svc.dit().estimate(est_ux, t, {}), est_uout, k_estimate_db);
+  t0 = std::chrono::steady_clock::now();
+  const std::vector<float> sampled = svc.dit().sample(prompt_mel, features, noise, steps, cfg);
+  const double sample_ms = ms_since(t0);
+  ok &= compare("dit.sample", sampled, mel_out, k_sample_db);
+  ok &= compare("vocoder", svc.vocoder().decode(mel_out), vocoder_out, k_vocoder_db);
+  t0 = std::chrono::steady_clock::now();
+  const std::vector<float> converted = svc.segment(seg);
+  const double segment_ms = ms_since(t0);
+  ok &= compare("segment", converted, audio_ref, k_segment_db);
+  const double seconds = double(target.size()) / c.sample_rate;
+  std::printf("  timing sample_ms=%.1f segment_ms=%.1f rtf=%.4f dit_workspace_mib=%.1f\n", sample_ms, segment_ms,
+              segment_ms / 1000.0 / seconds, svc.dit().workspace_bytes() / 1048576.0);
+
+  // Report only: the native F0 path resamples with torchaudio's kernel where F0Extractor uses librosa (soxr).
+  const std::vector<float> native_f0 = svc.f0(prompt);
+  const std::size_t frames = std::min(native_f0.size(), prompt_f0.size());
+  std::printf("  f0.native frames=%zu ref_frames=%zu (report only)\n", native_f0.size(), prompt_f0.size());
+  compare_f0("f0.native.pt", head_rows(native_f0, 1, frames), head_rows(prompt_f0, 1, frames), 0.0, 1e9);
+  if (!args.out_wav.empty()) {
+    write_wav(args.out_wav, converted, c.sample_rate);
+    std::printf("  wrote %s\n", args.out_wav.string().c_str());
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -130,33 +315,9 @@ int main(int argc, char** argv) {
     int devs = 0;
     if (cudaGetDeviceCount(&devs) != cudaSuccess || devs <= 0) throw check::Skip{"no CUDA GPU"};
     const Args args = parse(argc, argv);
-
-    sx::Rmvpe rmvpe;
-    auto t0 = std::chrono::steady_clock::now();
-    rmvpe.load(args.rmvpe);
-    std::printf("  rmvpe load_ms=%.1f weights_mib=%.1f threshold=%g frame_pad=%s\n", ms_since(t0),
-                rmvpe.weights_bytes() / 1048576.0, double(rmvpe.config().threshold),
-                rmvpe.config().reflect_pad ? "reflect" : "constant");
-
-    const h3::Safetensors ref(args.ref);
-    const std::vector<float> audio = read(ref, "rmvpe.audio", 1);
-    const std::vector<float> mel_ref = read(ref, "rmvpe.mel", std::size_t(rmvpe.config().mels));
-    const std::vector<float> hidden_ref = read(ref, "rmvpe.hidden", sx::Rmvpe::k_bins);
-    const std::vector<float> f0_ref = read(ref, "rmvpe.f0", 1);
-    const float threshold = ref.has("rmvpe.threshold") ? h3::read_as<float>(ref, "rmvpe.threshold").at(0)
-                                                       : rmvpe.config().threshold;
-    check::require(threshold == rmvpe.config().threshold, "ref threshold differs from rmvpe/config.json");
-    std::printf("  samples=%zu frames=%zu\n", audio.size(), f0_ref.size());
-
     bool ok = true;
-    ok &= compare("mel", rmvpe.mel(audio), mel_ref, k_mel_snr_db);
-    t0 = std::chrono::steady_clock::now();
-    const std::vector<float> hidden = rmvpe.salience(mel_ref);
-    std::printf("  salience_ms=%.1f\n", ms_since(t0));
-    ok &= compare("salience", hidden, hidden_ref, k_salience_snr_db);
-    ok &= compare_f0(sx::decode_f0(hidden_ref, threshold), f0_ref);  // the decoder alone, on the reference salience
-    ok &= compare_f0(rmvpe.f0(audio), f0_ref);                       // end to end
-    if (args.bench_seconds > 0.0) bench(rmvpe, audio, args.bench_seconds);
-    check::require(ok, "RMVPE parity below its bars (mel 60 dB, salience 50 dB, f0 voicing 0.99 / 2 cents)");
+    if (!args.rmvpe.empty()) ok &= run_rmvpe(args);
+    if (!args.svc.empty()) ok &= run_svc(args);
+    check::require(ok, "SoulX-Singer parity below its bars");
   });
 }

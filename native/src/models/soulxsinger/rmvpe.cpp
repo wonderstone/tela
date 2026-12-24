@@ -6,6 +6,7 @@
 #include "core/perf.h"
 #include "core/safetensors.h"
 #include "kernels/linear/blas.h"
+#include "models/soulxsinger/nn.h"
 #include "models/soulxsinger/ops.h"
 
 #include <cuda_runtime.h>
@@ -300,20 +301,7 @@ void Rmvpe::Impl::load_params(const Safetensors& sf) {
   keep(take(sf, "fc.1.weight", {Rmvpe::k_bins, 2 * k_gru}), fc_w);
   keep(take(sf, "fc.1.bias", {Rmvpe::k_bins}), fc_b);
   keep(take(sf, "mel_basis", {cfg.mels, bins()}), mel_basis);
-
-  // Real DFT of a periodic-Hann-windowed frame: [n, k] = w[n] cos(2 pi n k / N), [n, bins + k] = -w[n] sin(...).
-  const int n_fft = cfg.n_fft, nb = bins();
-  std::vector<float> basis(std::size_t(n_fft) * 2 * nb);
-  const double tau = 2.0 * 3.14159265358979323846;
-  for (int n = 0; n < n_fft; ++n) {
-    const double w = 0.5 - 0.5 * std::cos(tau * n / n_fft);
-    for (int k = 0; k < nb; ++k) {
-      const double angle = tau * double((std::int64_t(n) * k) % n_fft) / n_fft;
-      basis[std::size_t(n) * 2 * nb + k] = float(w * std::cos(angle));
-      basis[std::size_t(n) * 2 * nb + nb + k] = float(-w * std::sin(angle));
-    }
-  }
-  keep(std::move(basis), dft);
+  keep(nn::dft_basis(cfg.n_fft), dft);
 
   Bump m = Bump::measure();
   for (const Staged& s : staged) m.alloc<float>(s.host.size());
