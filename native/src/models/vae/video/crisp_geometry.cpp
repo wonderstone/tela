@@ -230,11 +230,15 @@ namespace {
 
 // Declared components must be exactly the ones the file holds, before any weight is allocated.
 void expect_components(const Config& c, const std::vector<std::string>& names) {
-  const bool anchor = has_name(names, "anchor.query");
   const bool anchor_any = has_prefix(names, "anchor.") || has_prefix(names, "tap_gate.") || has_prefix(names, "tap_up.");
-  if (c.use_anchor && !anchor) throw std::runtime_error("crispvae: tela.use_anchor = 1 but the checkpoint has no anchor.query");
-  if (!c.use_anchor && anchor_any)
+  if (c.use_anchor) {
+    for (const char* req : {"anchor.query", "anchor.k_proj.weight", "anchor.proj.weight",
+                            "tap_gate.0.weight", "tap_up.0.weight", "tap_gate.1.weight", "tap_up.1.weight"})
+      if (!has_name(names, req))
+        throw std::runtime_error(std::string("crispvae: tela.use_anchor = 1 but the checkpoint is missing ") + req);
+  } else if (anchor_any) {
     throw std::runtime_error("crispvae: tela.use_anchor = 0 but the checkpoint holds anchor.* / tap_* tensors");
+  }
   const bool detail = has_name(names, "detail.out_conv.weight");
   if (c.use_detail && !detail)
     throw std::runtime_error("crispvae: tela.use_detail = 1 but the checkpoint has no detail.out_conv.weight");
@@ -261,9 +265,9 @@ Config read_config(const Metadata& metadata, const std::vector<std::string>& nam
   c.use_detail = meta_flag(metadata, "tela.use_detail", has_name(names, "detail.out_conv.weight"));
   if (c.layers <= 0) throw std::runtime_error("crispvae: tela.num_layers = " + std::to_string(c.layers) + " must be positive");
   expect_indices(names, "blocks.", c.layers, "tela.num_layers");
-  if (c.tap_at < 0 || c.tap_at > c.layers)
+  if (c.tap_at < 0 || (c.use_anchor ? c.tap_at >= c.layers : c.tap_at > c.layers))
     throw std::runtime_error("crispvae: tela.tap_at = " + std::to_string(c.tap_at) + " outside [0, " +
-                             std::to_string(c.layers) + "]");
+                             std::to_string(c.use_anchor ? c.layers - 1 : c.layers) + "]");
   if (c.f_depth <= 0) throw std::runtime_error("crispvae: tela.f_depth = " + std::to_string(c.f_depth) + " must be positive");
   for (int d : c.q_dil)
     if (d <= 0) throw std::runtime_error("crispvae: tela.q_dil holds a non-positive dilation " + std::to_string(d));

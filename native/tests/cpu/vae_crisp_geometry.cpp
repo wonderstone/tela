@@ -102,7 +102,8 @@ int main() {
 
     const crisp::Metadata meta{{"tela.arch", "h3_perceiver_fast_vae"}, {"tela.num_layers", "24"}, {"tela.tap_at", "20"},
                                {"tela.use_anchor", "1"}, {"tela.use_detail", "1"}};
-    std::vector<std::string> names{"anchor.query", "anchor.k_proj.weight", "tap_gate.0.weight", "tap_up.1.bias",
+    std::vector<std::string> names{"anchor.query", "anchor.k_proj.weight", "anchor.proj.weight",
+                                   "tap_gate.0.weight", "tap_up.0.weight", "tap_gate.1.weight", "tap_up.1.weight",
                                    "detail.out_conv.weight", "detail.h_blocks.0.conv.weight",
                                    "detail.h_blocks.1.conv.weight", "detail.f_blocks.0.dw.weight"};
     for (int i = 0; i < 4; ++i) names.push_back("detail.q_blocks." + std::to_string(i) + ".conv.weight");
@@ -152,6 +153,13 @@ int main() {
     rejects("q_dil zero dilation", [&] { crisp::read_config(with("tela.q_dil", "1,0,2,4"), names); });
     check::require(crisp::read_config(with("tela.q_dil", "1, 1, 2, 4"), names).q_dil == std::vector<int>{1, 1, 2, 4},
                    "q_dil tolerates blanks like Python int()");
+    rejects("tap_at == num_layers with anchor enabled", [&] { crisp::read_config(with("tela.tap_at", "24"), names); });
+    {
+      std::vector<std::string> missing_tap;
+      for (const auto& n : names)
+        if (n != "tap_up.0.weight") missing_tap.push_back(n);
+      rejects("missing tap_up.0.weight with use_anchor=1", [&] { crisp::read_config(meta, missing_tap); });
+    }
     {
       std::vector<std::string> gap = names;
       gap.push_back("blocks.30.attn.to_qkv.weight");
