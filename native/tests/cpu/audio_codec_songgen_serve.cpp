@@ -1,6 +1,7 @@
 // The SongGeneration service contract without a GPU: /generate request parsing (conditions file or vocal + bgm codes,
-// fail-closed on lyrics / description text with no frontend), the shared -1 dBFS ceiling over the outputs through the
-// base64 WAV reply, the separate-output file names, and the resident -> yielded -> lazily reloaded lifecycle that
+// fail-closed on lyrics / description text with no frontend), the -1 dBFS hard ceiling (request bound and the shared
+// limiter over the outputs through the base64 WAV reply), allow-root confinement of every destination including both
+// separate stems and symlinks, and the resident -> yielded -> lazily reloaded lifecycle that
 // /health and /yield expose, including a yield that waits for the song in flight.
 #include "check.h"
 #include "models/audio_codec/audio_io.h"
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -47,6 +49,7 @@ json codes_body(const fs::path& tmp, int frames) {
 
 void check_parse(const fs::path& tmp) {
   sg::Limits lim;
+  lim.allowed_roots = {tmp.string()};
   const sg::Request r = sg::parse_request(cond_body(tmp), lim);
   check::require(r.source == sg::Source::conditions && r.conditions.filename() == "cond.safetensors",
                  "conditions source");
@@ -154,18 +157,7 @@ void check_parse(const fs::path& tmp) {
   json cond_ext = cond_body(tmp);
   cond_ext["conditions_path"] = (tmp / "cond.pt").string();
   expect_reject(cond_ext, lim, "must end in .safetensors", "conditions extension");
-  json loud = cond_body(tmp);
-  loud["peak_dbfs"] = 0.5;
-  expect_reject(loud, lim, "'peak_dbfs' must be in", "ceiling above 0 dBFS");
   expect_reject(json::array(), lim, "JSON object", "non-object body");
-
-  sg::Limits rooted;
-  rooted.allowed_roots = {(tmp / "allowed").string()};
-  fs::create_directories(tmp / "allowed");
-  expect_reject(cond_body(tmp), rooted, "outside the allowed roots", "conditions outside the roots");
-  json inside = {{"conditions_path", (tmp / "allowed" / "c.safetensors").string()},
-                 {"output_path", (tmp / "allowed" / "x.wav").string()}};
-  sg::parse_request(inside, rooted);
 
   const fs::path out = tmp / "song.wav";
   check::require(sg::stem_path(out, sg::Mode::separate, "vocal").filename() == "song_vocal.wav" &&
@@ -173,6 +165,134 @@ void check_parse(const fs::path& tmp) {
                      sg::stem_path(out, sg::Mode::separate, "mixed") == out &&
                      sg::stem_path(out, sg::Mode::vocal, "vocal") == out,
                  "separate output file names");
+}
+
+// -1.0 dBFS is a hard ceiling: stricter values pass, anything louder is an HTTP 400.
+void check_peak_ceiling(const fs::path& tmp) {
+  sg::Limits lim;
+  lim.allowed_roots = {tmp.string()};
+  check::require(sg::parse_request(cond_body(tmp), lim).peak_dbfs == -1.0, "default ceiling -1.0 dBFS");
+  const auto with_peak = [&](double db) {
+    json b = cond_body(tmp);
+    b["peak_dbfs"] = db;
+    return b;
+  };
+  check::require(sg::parse_request(with_peak(-1.0), lim).peak_dbfs == -1.0, "exact -1.0 boundary accepted");
+  check::require(sg::parse_request(with_peak(-3.0), lim).peak_dbfs == -3.0, "stricter -3.0 accepted");
+  check::require(sg::parse_request(with_peak(-24.0), lim).peak_dbfs == -24.0, "-24.0 floor accepted");
+  for (const double loud : {-0.5, 0.0, 0.5}) {
+    json b = with_peak(loud);
+    const std::string err = check::error_of([&] { sg::parse_request(b, lim); });
+    check::require(err.find("'peak_dbfs' must be in") != std::string::npos,
+                   "ceiling " + std::to_string(loud) + " dBFS rejected: " + err);
+    bool bad_request = false;
+    try {
+      sg::parse_request(b, lim);
+    } catch (const std::invalid_argument&) {
+      bad_request = true;  // HTTP 400
+    }
+    check::require(bad_request, "a loud ceiling is std::invalid_argument (HTTP 400)");
+  }
+  expect_reject(with_peak(-25.0), lim, "'peak_dbfs' must be in", "ceiling under -24 dBFS");
+}
+
+bool exists_or_link(const fs::path& p) {
+  std::error_code ec;
+  return fs::exists(fs::symlink_status(p, ec));
+}
+
+// Every destination stays inside a configured root: no roots means no paths, roots match by whole canonical
+// components, and both separate stems are confined before any GPU work or the main file's write.
+void check_roots(const fs::path& tmp) {
+  const fs::path allowed = tmp / "allowed", outside = tmp / "outside";
+  fs::create_directories(allowed / "sub");
+  fs::create_directories(outside);
+  fs::create_directories(tmp / "allowed_evil");
+  sg::Limits rooted;
+  rooted.allowed_roots = {allowed.string()};
+  const fs::path allowed_c = fs::canonical(allowed);
+
+  // No roots: path requests fail; codes + base64 still work.
+  sg::Limits open;
+  expect_reject(cond_body(allowed), open, "--songgen-allow-root", "conditions with no roots");
+  json out_no_root = codes_body(allowed, 10);
+  expect_reject(out_no_root, open, "--songgen-allow-root", "output path with no roots");
+  json b64_codes = codes_body(allowed, 10);
+  b64_codes.erase("output_path");
+  b64_codes["response_format"] = "base64";
+  const sg::Request b = sg::parse_request(b64_codes, open);
+  check::require(b.base64 && b.out.empty() && b.out_vocal.empty(), "codes + base64 need no roots");
+
+  expect_reject(cond_body(tmp), rooted, "outside the allowed roots", "conditions outside the roots");
+  json sibling = {{"conditions_path", (allowed / "c.safetensors").string()},
+                  {"output_path", (tmp / "allowed_evil" / "x.wav").string()}};
+  expect_reject(sibling, rooted, "outside the allowed roots", "a sibling sharing the root's string prefix");
+  json at_root = {{"conditions_path", (allowed / "c.safetensors").string()}, {"output_path", allowed.string()}};
+  expect_reject(at_root, rooted, "must end in", "the root itself is not a file");
+
+  json inside = {{"conditions_path", (allowed / "c.safetensors").string()},
+                 {"output_path", (allowed / "x.wav").string()}};
+  const sg::Request in = sg::parse_request(inside, rooted);
+  check::require(in.out == allowed_c / "x.wav" && in.out_vocal.empty() && in.out_bgm.empty() &&
+                     sg::output_for(in, "mixed") == in.out,
+                 "contained mixed output");
+
+  // Ordinary contained stems are accepted and confined next to the main file.
+  json sep = inside;
+  sep["output_path"] = (allowed / "song.wav").string();
+  sep["output_mode"] = "separate";
+  const sg::Request s = sg::parse_request(sep, rooted);
+  check::require(s.out == allowed_c / "song.wav" && s.out_vocal == allowed_c / "song_vocal.wav" &&
+                     s.out_bgm == allowed_c / "song_bgm.wav",
+                 "separate stems derived and confined beside the main file");
+  check::require(sg::output_for(s, "mixed") == s.out && sg::output_for(s, "vocal") == s.out_vocal &&
+                     sg::output_for(s, "bgm") == s.out_bgm,
+                 "output_for routes each stem to its confined path");
+
+  // Symlinks: an out-of-root stem link (dangling or existing) fails the request before even the main file exists.
+  std::error_code ec;
+  fs::create_symlink(outside / "evil_vocal.wav", allowed / "trap_vocal.wav", ec);
+  if (ec) {
+    std::fprintf(stderr, "audio_codec_songgen_serve: symlinks unavailable (%s); symlink cases skipped\n",
+                 ec.message().c_str());
+    return;
+  }
+  json trap = sep;
+  trap["output_path"] = (allowed / "trap.wav").string();
+  expect_reject(trap, rooted, "vocal stem is outside the allowed roots", "dangling out-of-root vocal stem link");
+  check::require(!exists_or_link(allowed / "trap.wav") && !fs::exists(outside / "evil_vocal.wav"),
+                 "nothing written: neither the main file nor the link target");
+
+  { std::ofstream(outside / "real_bgm.wav") << "x"; }
+  fs::create_symlink(outside / "real_bgm.wav", allowed / "trap2_bgm.wav");
+  json trap2 = sep;
+  trap2["output_path"] = (allowed / "trap2.wav").string();
+  expect_reject(trap2, rooted, "bgm stem is outside the allowed roots", "existing out-of-root bgm stem link");
+  check::require(!exists_or_link(allowed / "trap2.wav"), "main file not written for a bad bgm stem");
+
+  fs::create_symlink(outside / "main.wav", allowed / "linked.wav");
+  json main_link = inside;
+  main_link["output_path"] = (allowed / "linked.wav").string();
+  expect_reject(main_link, rooted, "outside the allowed roots", "dangling out-of-root main output link");
+
+  fs::create_symlink(outside / "nodir", allowed / "dlink");
+  json via_dir = inside;
+  via_dir["output_path"] = (allowed / "dlink" / "x.wav").string();
+  expect_reject(via_dir, rooted, "dangling symbolic link", "dangling directory link above the output");
+
+  fs::create_symlink(allowed, tmp / "root_link");
+  json via_root_link = inside;
+  via_root_link["output_path"] = (tmp / "root_link" / "ok.wav").string();
+  check::require(sg::parse_request(via_root_link, rooted).out == allowed_c / "ok.wav",
+                 "a link resolving into the root is accepted at its canonical path");
+
+  // A stem link that stays inside the root is an ordinary contained stem.
+  fs::create_symlink(allowed / "sub" / "kept_vocal.wav", allowed / "inner_vocal.wav");
+  json inner = sep;
+  inner["output_path"] = (allowed / "inner.wav").string();
+  const sg::Request ir = sg::parse_request(inner, rooted);
+  check::require(ir.out_vocal == allowed_c / "sub" / "kept_vocal.wav" && ir.out_bgm == allowed_c / "inner_bgm.wav",
+                 "an in-root stem link resolves to its in-root target");
 }
 
 std::vector<float> sine(int frames, float amplitude, float hz) {
@@ -317,8 +437,11 @@ void check_lifecycle() {
 int main() {
   return check::run("audio_codec_songgen_serve", [] {
     const fs::path tmp = fs::temp_directory_path() / "tela_songgen_serve_test";
+    fs::remove_all(tmp);  // a failed earlier run may have left its symlinks behind
     fs::create_directories(tmp);
     check_parse(tmp);
+    check_peak_ceiling(tmp);
+    check_roots(tmp);
     check_reply(tmp);
     check_lifecycle();
     fs::remove_all(tmp);

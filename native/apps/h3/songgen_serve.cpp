@@ -376,7 +376,7 @@ nlohmann::json songgen_generate(SonggenServer& srv, const std::string& body_json
       reply[i == 0 ? std::string("audio_base64") : stem.name + "_base64"] =
           sg::base64(sg::wav_bytes(stem.planar, song.channels, song.sample_rate, request.float32_wav));
     if (!request.out.empty()) {
-      const fs::path path = sg::stem_path(request.out, request.mode, stem.name);
+      const fs::path& path = sg::output_for(request, stem.name);
       write_stem(path, std::move(stem.planar), song, request);
       outputs[stem.name] = path.string();
     }

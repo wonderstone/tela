@@ -16,7 +16,7 @@ struct SonggenServeConfig {
   std::string model_dir;       // holds lm/, flow_septoken/ and vae/ (tools/convert_songgen_weights.py)
   std::string dtype = "bf16";  // LM layers + flow estimator storage: f32 | bf16 | f16 (math stays FP32; VAE FP32)
   double max_duration = 150.0;  // seconds; sizes the LM's K/V caches (capped at lm/config.json max_dur)
-  std::vector<std::string> allowed_roots;  // output and conditions paths must sit under one of these when non-empty
+  std::vector<std::string> allowed_roots;  // output and conditions paths must sit under one of these; none: no paths
 };
 
 struct SonggenServer;

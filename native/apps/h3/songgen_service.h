@@ -40,7 +40,8 @@ constexpr double k_min_duration_s = 1.0;
 constexpr int k_max_steps = 64;  // the estimator's precomputed timestep table
 constexpr double k_max_cfg = 10.0;
 constexpr double k_min_peak_dbfs = -24.0;
-constexpr double k_default_peak_dbfs = -1.0;
+constexpr double k_max_peak_dbfs = -1.0;  // the hard ceiling; requests may only go stricter
+constexpr double k_default_peak_dbfs = k_max_peak_dbfs;
 
 enum class Source : std::uint8_t { conditions, codes };
 enum class Mode : std::uint8_t { mixed, vocal, bgm, separate };
@@ -62,7 +63,7 @@ struct Limits {
   double max_duration_s = k_default_duration_s;  // min(--songgen-max-duration, lm max_dur)
   int vocal_codebook = 16384;                    // flow_septoken RVQ codebook sizes (codes lie in [0, size))
   int bgm_codebook = 16384;
-  std::vector<std::string> allowed_roots;  // output and conditions paths must sit under one of these when non-empty
+  std::vector<std::string> allowed_roots;  // output and conditions paths must sit under one of these; none: no paths
 };
 
 struct Request {
@@ -79,6 +80,7 @@ struct Request {
   std::uint64_t seed = 0;
   bool return_codes = false;
   std::filesystem::path out;  // empty: base64 only; separate adds <stem>_vocal / <stem>_bgm next to it
+  std::filesystem::path out_vocal, out_bgm;  // separate + out: the stems, confined like `out` before any GPU work
   bool base64 = false;
   bool float32_wav = false;
   int mp3_kbps = 320;
@@ -86,6 +88,16 @@ struct Request {
 };
 
 [[noreturn]] inline void reject(const std::string& why) { throw std::invalid_argument("songgen: " + why); }
+
+// The output files of a request: mixed / vocal / bgm at `out`; separate writes mixed at `out` and the stems at
+// <stem>_vocal<ext> / <stem>_bgm<ext> beside it.
+inline std::filesystem::path stem_path(const std::filesystem::path& out, Mode mode, const std::string& name) {
+  if (mode != Mode::separate || name == "mixed") return out;
+  std::filesystem::path file = out.stem();
+  file += "_" + name;
+  file += out.extension();
+  return out.parent_path() / file;
+}
 
 namespace detail {
 
@@ -147,37 +159,59 @@ inline bool boolean(const nlohmann::json* v, const char* key, bool fallback) {
   return v->get<bool>();
 }
 
-inline bool under_root(const fs::path& norm, const std::vector<std::string>& roots) {
-  if (roots.empty()) return true;
-  const std::string norm_l = lower(norm.string());
+// The non-empty components of a canonical path, as the platform spells them.
+inline std::vector<fs::path> parts(const fs::path& p) {
+  std::vector<fs::path> out;
+  for (const fs::path& part : p)
+    if (!part.empty()) out.push_back(part);
+  return out;
+}
+
+// Whether canonical `path` lies strictly inside an existing allowed root: whole-component comparison of canonical
+// forms, so neither case folding nor a shared string prefix ("/out" vs "/outside") can widen a root.
+inline bool under_root(const fs::path& path, const std::vector<std::string>& roots) {
+  const std::vector<fs::path> target = parts(path);
   for (const std::string& raw_root : roots) {
     std::error_code ec;
-    const fs::path canon = fs::weakly_canonical(utf8_path(raw_root), ec);
-    if (ec) continue;
-    std::string root_l = lower(canon.lexically_normal().string());
-    while (!root_l.empty() && (root_l.back() == '\\' || root_l.back() == '/')) root_l.pop_back();
-    if (norm_l.size() > root_l.size() && norm_l.compare(0, root_l.size(), root_l) == 0 &&
-        (norm_l[root_l.size()] == '\\' || norm_l[root_l.size()] == '/'))
-      return true;
+    const fs::path canon = fs::canonical(utf8_path(raw_root), ec);
+    if (ec || !fs::is_directory(canon, ec)) continue;
+    const std::vector<fs::path> root = parts(canon);
+    if (target.size() > root.size() && std::equal(root.begin(), root.end(), target.begin())) return true;
   }
   return false;
 }
 
-// No NUL, UNC, alternate data stream or '..'; one of the extensions; under an allowed root when roots are given.
-inline fs::path checked_path(const std::string& raw, const char* key, std::initializer_list<const char*> exts,
-                             const std::vector<std::string>& roots) {
-  const std::string name = std::string("'") + key + "'";
-  if (raw.empty() || raw.find('\0') != std::string::npos) reject(name + " is empty or holds NUL");
-  if (raw.size() >= 2 && ((raw[0] == '\\' && raw[1] == '\\') || (raw[0] == '/' && raw[1] == '/')))
-    reject(name + ": UNC paths are rejected");
-  if (raw.size() > 2 && raw.find(':', 2) != std::string::npos) reject(name + ": ADS/colon paths are rejected");
-  const fs::path p = utf8_path(raw);
-  for (const auto& part : p)
-    if (part == "..") reject(name + ": parent traversal '..' is rejected");
-  std::error_code ec;
-  const fs::path norm = fs::weakly_canonical(p, ec).lexically_normal();
-  if (ec) reject(name + ": invalid path " + raw);
-  const std::string ext = lower(norm.extension().string());
+// The file `p` names once every symlink is followed (the missing tail kept lexically). weakly_canonical resolves
+// links that exist; a dangling final link is followed to its target, since opening it for write would create that
+// target. A dangling link above the final component, or a link loop, is rejected.
+inline fs::path resolve(fs::path p, const std::string& name) {
+  for (int hop = 0; hop < 40; ++hop) {
+    std::error_code ec;
+    const fs::path norm = fs::weakly_canonical(p, ec).lexically_normal();
+    if (ec) reject(name + ": invalid path");
+    fs::path prefix;
+    const std::vector<fs::path> comps = parts(norm);
+    for (std::size_t i = 0; i < comps.size(); ++i) {
+      prefix /= comps[i];
+      if (i + 1 < comps.size() && fs::is_symlink(fs::symlink_status(prefix, ec)))
+        reject(name + ": dangling symbolic link at " + prefix.string());
+    }
+    if (!fs::is_symlink(fs::symlink_status(norm, ec))) return norm;
+    const fs::path target = fs::read_symlink(norm, ec);
+    if (ec) reject(name + ": unreadable symbolic link " + norm.string());
+    p = target.is_absolute() ? target : norm.parent_path() / target;
+  }
+  reject(name + ": too many levels of symbolic links");
+}
+
+// One of the extensions; resolved through every symlink; strictly inside a configured allowed root. Path-based
+// requests need at least one root: an empty list rejects rather than allowing everything.
+inline fs::path confine(const fs::path& p, const std::string& name, std::initializer_list<const char*> exts,
+                        const std::vector<std::string>& roots) {
+  if (roots.empty())
+    reject(name + ": path requests need at least one --songgen-allow-root (or use \"response_format\": \"base64\" "
+                  "with codes)");
+  const std::string ext = lower(p.extension().string());
   bool known = false;
   std::string list;
   for (const char* e : exts) {
@@ -185,8 +219,29 @@ inline fs::path checked_path(const std::string& raw, const char* key, std::initi
     list += (list.empty() ? "" : ", ") + std::string(e);
   }
   if (!known) reject(name + " must end in " + list);
+  const fs::path norm = resolve(p, name);
+  if (lower(norm.extension().string()) != ext)
+    reject(name + " resolves through a symbolic link to another extension");
   if (!under_root(norm, roots)) reject(name + " is outside the allowed roots");
   return norm;
+}
+
+// No NUL, UNC, alternate data stream or '..'.
+inline fs::path raw_path(const std::string& raw, const std::string& name) {
+  if (raw.empty() || raw.find('\0') != std::string::npos) reject(name + " is empty or holds NUL");
+  if (raw.size() >= 2 && ((raw[0] == '\\' && raw[1] == '\\') || (raw[0] == '/' && raw[1] == '/')))
+    reject(name + ": UNC paths are rejected");
+  if (raw.size() > 2 && raw.find(':', 2) != std::string::npos) reject(name + ": ADS/colon paths are rejected");
+  const fs::path p = utf8_path(raw);
+  for (const auto& part : p)
+    if (part == "..") reject(name + ": parent traversal '..' is rejected");
+  return p;
+}
+
+inline fs::path checked_path(const std::string& raw, const char* key, std::initializer_list<const char*> exts,
+                             const std::vector<std::string>& roots) {
+  const std::string name = std::string("'") + key + "'";
+  return confine(raw_path(raw, name), name, exts, roots);
 }
 
 inline std::uint64_t pick_seed(const nlohmann::json* v) {
@@ -317,12 +372,23 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
   const char* out_key = "output_path";
   if (const nlohmann::json* out = field_any(j, {"output_path", "out", "out_path"}, &out_key)) {
     if (!out->is_string()) reject(std::string("'") + out_key + "' must be a path string");
-    r.out = detail::checked_path(out->get<std::string>(), out_key, {".wav", ".flac", ".mp3"}, lim.allowed_roots);
+    const std::string name = std::string("'") + out_key + "'";
+    const std::filesystem::path raw = detail::raw_path(out->get<std::string>(), name);
+    const std::initializer_list<const char*> k_exts = {".wav", ".flac", ".mp3"};
+    // Every destination, both stems included, is confined here, before any GPU work or the first write. The stems
+    // derive from the requested name, not from where a symlink at it points.
+    r.out = detail::confine(raw, name, k_exts, lim.allowed_roots);
+    if (r.mode == Mode::separate) {
+      r.out_vocal = detail::confine(stem_path(raw, r.mode, "vocal"), name + " vocal stem", k_exts, lim.allowed_roots);
+      r.out_bgm = detail::confine(stem_path(raw, r.mode, "bgm"), name + " bgm stem", k_exts, lim.allowed_roots);
+    }
   }
   if (r.out.empty() && !r.base64) reject("'output_path' (or 'out') is required unless \"response_format\": \"base64\"");
   r.float32_wav = detail::boolean(field(j, "float32_wav"), "float32_wav", false);
   r.mp3_kbps = detail::integer(field(j, "mp3_kbps"), "mp3_kbps", 32, 320, r.mp3_kbps);
-  r.peak_dbfs = detail::number(field(j, "peak_dbfs"), "peak_dbfs", k_min_peak_dbfs, 0.0, k_default_peak_dbfs);
+  // -1.0 dBFS is a hard ceiling: callers may only ask for a stricter one.
+  r.peak_dbfs =
+      detail::number(field(j, "peak_dbfs"), "peak_dbfs", k_min_peak_dbfs, k_max_peak_dbfs, k_default_peak_dbfs);
   return r;
 }
 
@@ -334,14 +400,11 @@ struct Stem {
   std::vector<float> planar;
 };
 
-// The output files of a request: mixed / vocal / bgm at `out`; separate writes mixed at `out` and the stems at
-// <stem>_vocal<ext> / <stem>_bgm<ext> beside it.
-inline std::filesystem::path stem_path(const std::filesystem::path& out, Mode mode, const std::string& name) {
-  if (mode != Mode::separate || name == "mixed") return out;
-  std::filesystem::path file = out.stem();
-  file += "_" + name;
-  file += out.extension();
-  return out.parent_path() / file;
+// Where a decoded output goes: the confined stem paths parse_request derived for separate, else `out`.
+inline const std::filesystem::path& output_for(const Request& r, const std::string& name) {
+  if (r.mode == Mode::separate && name == "vocal") return r.out_vocal;
+  if (r.mode == Mode::separate && name == "bgm") return r.out_bgm;
+  return r.out;
 }
 
 // One linear gain over every stem so the loudest sample sits at the ceiling (never boosts), keeping the separate
