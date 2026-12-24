@@ -174,6 +174,7 @@ struct CodecPaths {
   bool is_text_int4 = false;
   std::optional<std::size_t> vram_budget;
   std::optional<bool> is_preload_codecs;
+  std::string vae_decoder = "auto";
 };
 
 class Codecs {

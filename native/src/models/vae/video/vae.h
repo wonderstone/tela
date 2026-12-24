@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/vae/video/crisp_geometry.h"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -79,16 +81,24 @@ enum class DecodePrecision : std::uint8_t {
   int4,
 };
 
+using DecoderArch = crisp::Arch;
+
+namespace crisp {
+class Decoder;
+}
+
 class Decoder {
  public:
-  explicit Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision = DecodePrecision::int8);
+  explicit Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision = DecodePrecision::int8,
+                   DecoderArch arch = DecoderArch::automatic);
   ~Decoder();
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
 
   static int output_frames(int latent_t);
+  DecoderArch arch() const;
   void set_vram_budget(std::size_t bytes);
-  std::size_t scratch_bytes(int t, int h, int w) const;
+  std::size_t scratch_bytes(int t, int h, int w, bool with_f32 = false) const;
 
   std::vector<std::uint8_t> decode(const float* latent, int t, int h, int w,
                                    void* scratch, std::size_t scratch_bytes, cudaStream_t stream,
@@ -100,6 +110,7 @@ class Decoder {
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<crisp::Decoder> crisp_;
 };
 
 }

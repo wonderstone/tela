@@ -115,6 +115,11 @@ int main() {
     expect_rejected("text_encoder=", "text_encoder");
     expect_rejected("video_vae=", "video_vae");
     expect_rejected("video_vae_decode=", "video_vae_decode");
+    require(base.vae_decoder == "auto" && parse({"vae_decoder=crisp"}).vae_decoder == "crispvae" &&
+                parse({"vae-decoder=STOCK36"}).vae_decoder == "stock36" &&
+                parse({"vae_decoder=crispvae", "vae_decoder=auto"}).vae_decoder == "auto",
+            "vae_decoder auto / stock36 / crispvae");
+    expect_rejected("vae_decoder=sol", "vae_decoder");
     expect_rejected("audio_vae=", "audio_vae");
     expect_rejected("tokenizer=", "tokenizer");
     expect_rejected("cache=maybe", "cache");

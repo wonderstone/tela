@@ -1,4 +1,5 @@
 #include "models/vae/video/config.h"
+#include "models/vae/video/crisp.h"
 #include "models/vae/video/decode_kernels.h"
 #include "models/vae/video/vae.h"
 
@@ -1036,10 +1037,27 @@ struct Decoder::Impl {
   }
 };
 
-Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision) : impl_(std::make_unique<Impl>()) {
+namespace {
+
+DecoderArch resolve_arch(const Safetensors& st, DecoderArch want, const std::filesystem::path& file) {
+  const DecoderArch found = crisp::is_crisp(st.metadata(), st.names()) ? DecoderArch::crisp : DecoderArch::stock36;
+  if (want != DecoderArch::automatic && want != found)
+    throw std::runtime_error("vae decoder: asked for " + std::string(crisp::arch_name(want)) + " but " +
+                             file.filename().string() + " is a " + crisp::arch_name(found) + " checkpoint");
+  return found;
+}
+
+}
+
+Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision, DecoderArch arch) {
+  const Safetensors st(checkpoint);
+  if (resolve_arch(st, arch, checkpoint) == DecoderArch::crisp) {
+    crisp_ = std::make_unique<crisp::Decoder>(st);
+    return;
+  }
+  impl_ = std::make_unique<Impl>();
   impl_->is_int4 = (precision == DecodePrecision::int4);
   impl_->slot_bytes = layer_slot_bytes(impl_->is_int4);
-  const Safetensors st(checkpoint);
   read_into(st, "latents_mean", impl_->latents_mean.data(), k_latent_channels);
   read_into(st, "latents_std", impl_->latents_std.data(), k_latent_channels);
 
@@ -1095,7 +1113,12 @@ Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precis
 
 Decoder::~Decoder() = default;
 
-void Decoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
+DecoderArch Decoder::arch() const { return crisp_ ? DecoderArch::crisp : DecoderArch::stock36; }
+
+void Decoder::set_vram_budget(std::size_t bytes) {
+  if (crisp_) return crisp_->set_vram_budget(bytes);
+  impl_->vram_budget_bytes = bytes;
+}
 
 int Decoder::output_frames(int latent_t) {
   if (latent_t <= 0) throw std::invalid_argument("vae decoder: latent_t must be positive");
@@ -1111,14 +1134,16 @@ int Decoder::output_frames(int latent_t) {
   return total + final_overlap - decode_temporal_pad_frames(z_len, pad);
 }
 
-std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
+std::size_t Decoder::scratch_bytes(int t, int h, int w, bool with_f32) const {
+  if (crisp_) return crisp_->scratch_bytes(t, h, w, with_f32);
   return select_decode_choice(t, h, w, impl_->static_bytes, impl_->slot_bytes, impl_->is_int4,
-                              impl_->vram_budget_bytes, false)
+                              impl_->vram_budget_bytes, with_f32)
       .bytes;
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
                                cudaStream_t stream) const {
+  if (crisp_) throw std::runtime_error("vae decoder: decode_tile taps the stock 36L ViT only");
   const DecodePlan p = make_decode_plan(t, h, w, true);
   const std::size_t limit =
       impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
@@ -1155,6 +1180,7 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
 std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat, int w_lat, void* scratch,
                                           std::size_t scratch_bytes, cudaStream_t stream,
                                           std::vector<float>* frames_f32) const {
+  if (crisp_) return crisp_->decode(latent, t, h_lat, w_lat, scratch, scratch_bytes, stream, frames_f32);
   const bool need_f32 = (frames_f32 != nullptr);
   const std::size_t limit =
       impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
