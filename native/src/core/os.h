@@ -47,7 +47,9 @@ class Process {
   Process& operator=(const Process&) = delete;
 
   void write_all(const void* data, std::size_t bytes) const;
-  std::vector<std::uint8_t> read_all() const;
+  // Reads stdout to EOF, or stops once more than limit bytes arrived (the result is then limit + 1 bytes or longer;
+  // the destructor closes the pipe, so a still-writing child gets EPIPE and exits).
+  std::vector<std::uint8_t> read_all(std::size_t limit = SIZE_MAX) const;
   int finish();
 
  private:

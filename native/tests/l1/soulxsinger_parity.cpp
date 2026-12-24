@@ -1,7 +1,7 @@
 // SoulX-Singer parity against the FP32 PyTorch reference (CPU, TF32 off) written by tools/dump_soulxsinger_parity.py:
 // test_soulxsinger_parity [--rmvpe <models/soulxsinger/rmvpe> --ref <soulxsinger_ref.safetensors>]
 //                         [--svc <models/soulxsinger> --svc-ref <svc_ref.safetensors>] [--bench-seconds 30]
-//                         [--out-wav converted.wav] [--dtype fp32|bf16]
+//                         [--out-wav converted.wav] [--dtype fp32|bf16 (DiT storage; Vocos is always FP32)]
 // rmvpe: mel 60 dB, salience 50 dB (on the reference mel), f0 voicing / cents, each bar isolating its stage.
 // svc: every stage of SoulXSingerSVC.infer fed the reference's own input (prompt mel, Whisper features and rows,
 // F0 bins, content + F0 features, cond_emb, the conditioned and CFG diff_estimator calls, the 32-step sampler from the
@@ -49,12 +49,12 @@ constexpr double k_sample_db = 30.0;
 constexpr double k_vocoder_db = 40.0;
 constexpr double k_segment_db = 20.0;
 
-// --dtype bf16 (BF16 DiT / vocoder weights, BF16-rounded GEMM activations): provisional bars for the stages it touches,
-// to be calibrated on the first RTX 3090 run. The FP32 front end (mel, Whisper, F0, features, cond_emb) keeps its bars.
-constexpr double k_bf16_estimate_db = 30.0;
-constexpr double k_bf16_sample_db = 20.0;
-constexpr double k_bf16_vocoder_db = 25.0;
-constexpr double k_bf16_segment_db = 10.0;
+// --dtype bf16 stores only the DiT in BF16 (BF16-rounded GEMM activations); Svc::load keeps Vocos FP32 (BF16 Vocos
+// measured 12.07 dB standalone on the RTX 3090), so the vocoder keeps its FP32 bar and the FP32 front end (mel,
+// Whisper, F0, features, cond_emb) keeps its bars. BF16 DiT measured 50.28 dB sampling; segment is the mixed bar.
+constexpr double k_bf16_estimate_db = 35.0;
+constexpr double k_bf16_sample_db = 35.0;
+constexpr double k_bf16_segment_db = 20.0;
 
 struct Args {
   fs::path rmvpe, ref, svc, svc_ref, out_wav;
@@ -228,8 +228,9 @@ bool run_svc(const Args& args) {
   const bool b16 = args.storage == sx::Storage::bf16;
   const double estimate_db = b16 ? k_bf16_estimate_db : k_estimate_db;
   const double sample_db = b16 ? k_bf16_sample_db : k_sample_db;
-  const double vocoder_db = b16 ? k_bf16_vocoder_db : k_vocoder_db;
   const double segment_db = b16 ? k_bf16_segment_db : k_segment_db;
+  check::require(svc.dit().storage() == args.storage, "the DiT takes the requested storage");
+  check::require(svc.vocoder().storage() == sx::Storage::f32, "Vocos stays FP32 under every --dtype");
   const sx::SvcConfig& c = svc.config();
   std::printf("  svc dtype=%s load_ms=%.1f weights_mib=%.1f (dit %.1f, vocoder %.1f, whisper %.1f, rmvpe %.1f)\n",
               sx::storage_name(args.storage), ms_since(t0), svc.weights_bytes() / 1048576.0, svc.dit().weights_bytes() / 1048576.0,
@@ -303,7 +304,7 @@ bool run_svc(const Args& args) {
   const std::vector<float> sampled = svc.dit().sample(prompt_mel, features, noise, steps, cfg);
   const double sample_ms = ms_since(t0);
   ok &= compare("dit.sample", sampled, mel_out, sample_db);
-  ok &= compare("vocoder", svc.vocoder().decode(mel_out), vocoder_out, vocoder_db);
+  ok &= compare("vocoder", svc.vocoder().decode(mel_out), vocoder_out, k_vocoder_db);
   t0 = std::chrono::steady_clock::now();
   const std::vector<float> converted = svc.segment(seg);
   const double segment_ms = ms_since(t0);

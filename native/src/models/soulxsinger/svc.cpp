@@ -16,6 +16,7 @@
 #include <fstream>
 #include <numeric>
 #include <set>
+#include <stdexcept>
 #include <string>
 
 namespace h3::soulxsinger {
@@ -33,7 +34,7 @@ constexpr double k_split_min_seconds = 15.0;
 constexpr double k_split_max_seconds = 30.0;
 constexpr float k_mel_clamp = 1e-5f;
 constexpr float k_mag_floor = 1e-9f;
-constexpr double k_f0_max_seconds = 300.0;  // F0Extractor max_duration
+constexpr double k_f0_max_seconds = Svc::k_max_f0_seconds;  // F0Extractor max_duration
 constexpr int k_rmvpe_hz = 16000;
 constexpr int k_rmvpe_hop = 160;
 
@@ -122,15 +123,51 @@ int auto_shift(std::span<const float> prompt_f0, std::span<const float> target_f
   return int(round_even(std::log2(pt / gt) * 1200.0 / 100.0));
 }
 
+namespace {
+
+constexpr int k_lowpass = 6;
+constexpr double k_rolloff = 0.99;
+
+struct SincShape {
+  int orig = 1, next = 1, width = 0, taps = 1;
+  double base = 0.0;
+};
+
+SincShape sinc_shape(int from_hz, int to_hz) {
+  SincShape s;
+  const int g = std::gcd(from_hz, to_hz);
+  s.orig = from_hz / g;
+  s.next = to_hz / g;
+  s.base = double(std::min(s.orig, s.next)) * k_rolloff;
+  s.width = int(std::ceil(double(k_lowpass) * s.orig / s.base));
+  s.taps = 2 * s.width + s.orig;
+  return s;
+}
+
+}  // namespace
+
+ResampleCost resample_cost(int from_hz, int to_hz) {
+  if (from_hz <= 0 || to_hz <= 0) throw std::invalid_argument("soulxsinger: resample rates must be positive");
+  if (from_hz == to_hz) return {};
+  const SincShape s = sinc_shape(from_hz, to_hz);
+  return {s.taps, static_cast<std::size_t>(s.next) * static_cast<std::size_t>(s.taps)};
+}
+
+bool resample_fits(int from_hz, int to_hz) {
+  const ResampleCost c = resample_cost(from_hz, to_hz);
+  return c.taps <= k_max_resample_taps && c.kernel_floats <= k_max_resample_kernel;
+}
+
 std::vector<float> resample(std::span<const float> pcm, int from_hz, int to_hz) {
   if (from_hz <= 0 || to_hz <= 0) fail("resample rates must be positive");
   if (from_hz == to_hz) return {pcm.begin(), pcm.end()};
-  constexpr int k_lowpass = 6;
-  constexpr double k_rolloff = 0.99;
+  if (!resample_fits(from_hz, to_hz))
+    throw std::invalid_argument("soulxsinger: resampling " + std::to_string(from_hz) + " -> " + std::to_string(to_hz) +
+                                " Hz needs a sinc kernel above the work budget");
   const float pi = float(3.14159265358979323846);
-  const int g = std::gcd(from_hz, to_hz), orig = from_hz / g, next = to_hz / g;
-  const double base = double(std::min(orig, next)) * k_rolloff;
-  const int width = int(std::ceil(double(k_lowpass) * orig / base)), taps = 2 * width + orig;
+  const SincShape shape = sinc_shape(from_hz, to_hz);
+  const int orig = shape.orig, next = shape.next, width = shape.width, taps = shape.taps;
+  const double base = shape.base;
   // _get_sinc_resample_kernel in FP32, op for op.
   std::vector<float> kernel(std::size_t(next) * taps);
   for (int p = 0; p < next; ++p)
@@ -342,7 +379,7 @@ void Svc::load(const std::filesystem::path& dir, Storage storage) {
   m.rmvpe.load(dir / "rmvpe");
   m.whisper.load(dir / "whisper");
   m.dit.load(dir / "dit", storage);
-  m.vocoder.load(dir / "vocoder", storage);
+  m.vocoder.load(dir / "vocoder", Storage::f32);  // BF16 Vocos fails its standalone bar; only the DiT takes storage
   m.check_parts();
   m.loaded = true;
 }

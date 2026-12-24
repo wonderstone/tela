@@ -11,8 +11,11 @@
     "--model-dir", "E:/TelaModels/soulxsinger",
     "--listen", "127.0.0.1:18690",
     "--dtype", "fp32",
-    "--peer-yields", "18620,18630,18640,18650,18660,18670,18680,18700,18710"
+    "--peer-yields", "18620,18630,18640,18650,18660,18670,18680,18700,18710",
+    "--soulxsinger-allow-root", "E:/TelaOut",
+    "--soulxsinger-allow-root", "E:/TelaModels"
   ],
+  "allow_roots": ["E:/TelaOut", "E:/TelaModels"],
   "peer_yields": [18620, 18630, 18640, 18650, 18660, 18670, 18680, 18700, 18710],
   "peer_yield_path": "/free",
   "endpoints": {
@@ -44,7 +47,7 @@
   },
   "limits": {
     "max_prompt_seconds": 30,
-    "max_target_seconds": 600
+    "max_target_seconds": 300
   },
   "output": {
     "sample_rate": 24000,

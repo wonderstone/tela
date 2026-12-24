@@ -3,6 +3,7 @@
 // No CUDA here, so tests/cpu/soulxsinger_serve.cpp exercises it without a GPU.
 #pragma once
 
+#include "models/audio_codec/audio_io.h"
 #include "peak_limit.h"
 
 #include <nlohmann/json.hpp>
@@ -10,9 +11,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <mutex>
 #include <random>
 #include <span>
@@ -130,15 +135,15 @@ inline std::string wav_pcm16(std::span<const float> pcm, int rate) {
 
 // The container a base64 payload holds, from its magic bytes: ".wav", ".flac", ".ogg", ".mp3" or "" (unknown).
 inline std::string sniff_audio_ext(std::string_view bytes) {
-  if (bytes.size() >= 12 && bytes.substr(0, 4) == "RIFF" && bytes.substr(8, 4) == "WAVE") return ".wav";
-  if (bytes.size() >= 4 && bytes.substr(0, 4) == "fLaC") return ".flac";
-  if (bytes.size() >= 4 && bytes.substr(0, 4) == "OggS") return ".ogg";
-  if (bytes.size() >= 3 && bytes.substr(0, 3) == "ID3") return ".mp3";
-  if (bytes.size() >= 2 && std::uint8_t(bytes[0]) == 0xFF && (std::uint8_t(bytes[1]) & 0xE0) == 0xE0) return ".mp3";
-  return "";
+  const std::string c = audio_codec::sniff_container(bytes);
+  return c.empty() ? c : "." + c;
 }
 
 // ---- paths ----
+// Path-based requests (prompt / target input, output_path) need at least one --soulxsinger-allow-root; base64 in and
+// out never touch a caller-named path and work without roots. Inputs and the output directory are resolved by the
+// filesystem (every symlink, junction and reparse point followed) and then matched to a root by file identity
+// (fs::equivalent: device + inode, volume + file index), never by comparing path strings.
 
 inline std::string lower_ascii(std::string s) {
   for (char& c : s) c = (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
@@ -156,46 +161,209 @@ inline void check_local(const std::string& raw, const char* what) {
   if (raw.size() > 2 && raw.find(':', 2) != std::string::npos) reject(std::string("ADS/colon ") + what + " rejected");
   for (const auto& part : utf8_path(raw))
     if (part == "..") reject(std::string("parent traversal '..' rejected in ") + what);
+  if (!utf8_path(raw).is_absolute()) reject(std::string(what) + " must be an absolute path");
 }
 
-inline bool under_root(const std::filesystem::path& norm, const std::vector<std::string>& roots) {
-  if (roots.empty()) return true;
-  const std::string norm_l = lower_ascii(norm.string());
-  for (const std::string& raw_root : roots) {
-    std::error_code ec;
-    const std::filesystem::path canon = std::filesystem::weakly_canonical(utf8_path(raw_root), ec);
-    if (ec) continue;
-    std::string root_l = lower_ascii(canon.lexically_normal().string());
-    while (!root_l.empty() && (root_l.back() == '\\' || root_l.back() == '/')) root_l.pop_back();
-    if (norm_l.size() > root_l.size() && norm_l.compare(0, root_l.size(), root_l) == 0 &&
-        (norm_l[root_l.size()] == '\\' || norm_l[root_l.size()] == '/'))
-      return true;
+inline void require_roots(const std::vector<std::string>& roots, const char* what) {
+  if (roots.empty())
+    reject(std::string(what) + " needs a configured --soulxsinger-allow-root (or send the audio as base64)");
+}
+
+// True when canon_dir (an existing, fully resolved directory) is one of roots or lies under one.
+inline bool dir_in_roots(const std::filesystem::path& canon_dir, const std::vector<std::string>& roots) {
+  for (std::filesystem::path dir = canon_dir;; dir = dir.parent_path()) {
+    for (const std::string& root : roots) {
+      std::error_code ec;
+      if (std::filesystem::equivalent(dir, utf8_path(root), ec) && !ec) return true;
+    }
+    if (!dir.has_relative_path() || dir.parent_path() == dir) return false;
   }
-  return false;
 }
 
-// A local .wav output path under one of roots (any path when roots is empty), normalized.
-inline std::filesystem::path output_path(const std::string& raw, const std::vector<std::string>& roots) {
-  check_local(raw, "output_path");
+inline bool same_file(const std::filesystem::path& a, const std::filesystem::path& b) {
   std::error_code ec;
-  const std::filesystem::path norm = std::filesystem::weakly_canonical(utf8_path(raw), ec).lexically_normal();
-  if (ec) reject("invalid output_path: " + raw);
-  if (lower_ascii(norm.extension().string()) != ".wav") reject("output_path must end in .wav");
-  if (!under_root(norm, roots)) reject("output_path outside the allowed roots");
-  return norm;
+  return !a.empty() && !b.empty() && std::filesystem::equivalent(a, b, ec) && !ec;
+}
+
+// A readable regular file under a root, fully resolved: the path the decoder then opens.
+inline std::filesystem::path input_path(const std::string& raw, const std::vector<std::string>& roots,
+                                        const char* what) {
+  check_local(raw, what);
+  require_roots(roots, what);
+  std::error_code ec;
+  const std::filesystem::path canon = std::filesystem::canonical(utf8_path(raw), ec);
+  if (ec || !std::filesystem::is_regular_file(canon, ec)) reject(std::string(what) + " is not a readable file: " + raw);
+  if (!dir_in_roots(canon.parent_path(), roots)) reject(std::string(what) + " resolves outside the allowed roots");
+  return canon;
+}
+
+// The output entry must be absent or an existing regular file: a symlink (dangling or not), junction, other reparse
+// point or directory there is refused rather than written through.
+inline void check_output_entry(const std::filesystem::path& path) {
+  std::error_code ec;
+  const std::filesystem::file_status st = std::filesystem::symlink_status(path, ec);
+  if (std::filesystem::exists(st) && !std::filesystem::is_regular_file(st))
+    reject("output_path exists and is not a regular file (symlink, reparse point or directory)");
+}
+
+// A .wav output under a root: the deepest existing ancestor directory is resolved and matched to a root, the missing
+// components below it are created at write time. Returns that resolved directory joined with the missing part.
+inline std::filesystem::path output_path(const std::string& raw, const std::vector<std::string>& roots) {
+  namespace fs = std::filesystem;
+  check_local(raw, "output_path");
+  require_roots(roots, "output_path");
+  const fs::path norm = utf8_path(raw).lexically_normal();
+  if (!norm.has_filename() || lower_ascii(norm.extension().string()) != ".wav") reject("output_path must end in .wav");
+  check_output_entry(norm);
+  std::error_code ec;
+  fs::path dir = norm.parent_path();
+  while (!fs::exists(fs::symlink_status(dir, ec))) {
+    if (!dir.has_relative_path() || dir.parent_path() == dir) reject("output_path has no existing ancestor directory");
+    dir = dir.parent_path();
+  }
+  const fs::path canon_dir = fs::canonical(dir, ec);
+  if (ec || !fs::is_directory(canon_dir, ec)) reject("output_path's parent is not a directory");
+  if (!dir_in_roots(canon_dir, roots)) reject("output_path resolves outside the allowed roots");
+  const fs::path rest = norm.lexically_relative(dir);
+  check_output_entry(canon_dir / rest);
+  return canon_dir / rest;
+}
+
+// Writes bytes to out (from output_path) after re-checking it at write time: the directory is created, resolved and
+// matched to a root again, the entry must still be absent or a regular file, and it must not be one of inputs. The
+// bytes go to a fresh sibling temp file that is then renamed over the entry, so the write replaces whatever sits at
+// out instead of following it, and never truncates an input hard-linked or swapped in there.
+inline std::filesystem::path write_output(const std::filesystem::path& out, std::string_view bytes,
+                                          const std::vector<std::string>& roots,
+                                          std::initializer_list<std::filesystem::path> inputs) {
+  namespace fs = std::filesystem;
+  require_roots(roots, "output_path");
+  std::error_code ec;
+  fs::create_directories(out.parent_path(), ec);
+  const fs::path dir = fs::canonical(out.parent_path(), ec);
+  if (ec || !fs::is_directory(dir, ec)) reject("output_path's parent is not a directory");
+  if (!dir_in_roots(dir, roots)) reject("output_path resolves outside the allowed roots");
+  const fs::path target = dir / out.filename();
+  check_output_entry(target);
+  for (const fs::path& in : inputs)
+    if (same_file(target, in)) reject("output_path is the same file as an input");
+  std::random_device rd;
+  fs::path tmp;
+  for (int attempt = 0; attempt < 8 && tmp.empty(); ++attempt) {
+    char name[48];
+    std::snprintf(name, sizeof name, ".tela_svc_%08x%08x.tmp", rd(), rd());
+    if (!fs::exists(fs::symlink_status(dir / name, ec))) tmp = dir / name;
+  }
+  if (tmp.empty()) throw std::runtime_error("soulxsinger: no free temp name in " + dir.string());
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    f.write(bytes.data(), std::streamsize(bytes.size()));
+    f.close();
+    if (!f) {
+      fs::remove(tmp, ec);
+      throw std::runtime_error("soulxsinger: cannot write " + tmp.string());
+    }
+  }
+  fs::rename(tmp, target, ec);
+  if (ec) {
+    std::error_code rm;
+    fs::remove(tmp, rm);
+    throw std::runtime_error("soulxsinger: cannot place " + target.string() + ": " + ec.message());
+  }
+  return target;
+}
+
+// ---- audio budgets ----
+
+constexpr double k_min_clip_seconds = 0.25;
+// Svc::k_max_f0_seconds: F0 stops there, so a longer target would come back with a silent tail
+// (create_soulxsinger_server refuses a larger --soulxsinger-max-seconds).
+constexpr double k_max_target_seconds = 300.0;
+constexpr std::uintmax_t k_max_audio_file_bytes = std::uintmax_t(128) << 20;
+constexpr std::size_t k_max_decoded_bytes = std::size_t(256) << 20;
+constexpr int k_min_sample_rate = 8000, k_max_sample_rate = 192000, k_max_channels = 8;
+constexpr int k_max_decodes = 2;
+constexpr double k_min_peak_dbfs = -24.0;  // limit_peak's floor
+
+inline audio_codec::ReadLimits audio_limits() {
+  audio_codec::ReadLimits l;
+  l.max_file_bytes = k_max_audio_file_bytes;
+  l.max_decoded_bytes = k_max_decoded_bytes;
+  l.min_rate = k_min_sample_rate;
+  l.max_rate = k_max_sample_rate;
+  l.max_channels = k_max_channels;
+  return l;
+}
+
+// A decoded clip's length in seconds, rejected (HTTP 400) outside [k_min_clip_seconds, max_seconds].
+inline double check_clip(long long frames, int rate, double max_seconds, const char* what) {
+  if (frames <= 0 || rate <= 0) reject(std::string(what) + " decoded to no audio");
+  const double seconds = double(frames) / double(rate);
+  if (seconds < k_min_clip_seconds || seconds > max_seconds)
+    reject(std::string(what) + " is " + std::to_string(seconds) + " s, must be in [" +
+           std::to_string(k_min_clip_seconds) + ", " + std::to_string(max_seconds) + "]");
+  return seconds;
+}
+
+// At most limit decodes (file read, ffprobe / ffmpeg, resample) run at once; the rest wait their turn.
+class DecodeGate {
+ public:
+  explicit DecodeGate(int limit) : limit_(limit) {}
+  void acquire() {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return active_ < limit_; });
+    ++active_;
+  }
+  bool try_acquire() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (active_ >= limit_) return false;
+    ++active_;
+    return true;
+  }
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      --active_;
+    }
+    cv_.notify_one();
+  }
+  int active() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return active_;
+  }
+
+ private:
+  const int limit_;
+  int active_ = 0;
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+};
+
+struct DecodeSlot {
+  DecodeGate& gate;
+  explicit DecodeSlot(DecodeGate& g) : gate(g) { gate.acquire(); }
+  ~DecodeSlot() { gate.release(); }
+  DecodeSlot(const DecodeSlot&) = delete;
+  DecodeSlot& operator=(const DecodeSlot&) = delete;
+};
+
+// The HTTP status of a /convert failure: request errors (JSON, validation, path policy, audio limits) are 400.
+inline int error_status(const std::exception& e) {
+  if (dynamic_cast<const std::invalid_argument*>(&e) || dynamic_cast<const nlohmann::json::exception*>(&e)) return 400;
+  return 500;
 }
 
 // ---- /convert request ----
 
 struct Job {
-  std::string prompt_path, target_path;    // local audio files, or
-  std::string prompt_bytes, target_bytes;  // decoded base64 audio file bytes
+  std::filesystem::path prompt_path, target_path;  // resolved local audio files under a root, or
+  std::string prompt_bytes, target_bytes;          // decoded base64 audio file bytes
   int pitch_shift = 0;
   bool auto_shift = true;
   int steps = k_default_steps;
   float cfg = float(k_default_cfg);
   std::uint64_t seed = 0;
-  std::filesystem::path output_path;  // empty: the WAV comes back as base64 only
+  std::filesystem::path output_path;  // under a root (write_output re-checks it); empty: base64 only
   bool return_base64 = false;
   double ceiling_dbfs = k_peak_ceiling_dbfs;
 };
@@ -243,14 +411,15 @@ inline bool boolean(const nlohmann::json& j, const char* key, bool fallback) {
 }
 
 // One audio input: '<name>_wav_path' (or '<name>_path') xor '<name>_wav_base64' (or '<name>_base64').
-inline void audio(const nlohmann::json& j, const std::string& name, std::string& path, std::string& bytes) {
-  path = text(j, (name + "_wav_path").c_str());
-  if (path.empty()) path = text(j, (name + "_path").c_str());
+inline void audio(const nlohmann::json& j, const std::string& name, const std::vector<std::string>& roots,
+                  std::filesystem::path& path, std::string& bytes) {
+  std::string raw = text(j, (name + "_wav_path").c_str());
+  if (raw.empty()) raw = text(j, (name + "_path").c_str());
   std::string b64 = text(j, (name + "_wav_base64").c_str());
   if (b64.empty()) b64 = text(j, (name + "_base64").c_str());
-  if (path.empty() == b64.empty()) reject("give exactly one of '" + name + "_wav_path' or '" + name + "_wav_base64'");
-  if (!path.empty()) {
-    check_local(path, (name + "_wav_path").c_str());
+  if (raw.empty() == b64.empty()) reject("give exactly one of '" + name + "_wav_path' or '" + name + "_wav_base64'");
+  if (!raw.empty()) {
+    path = input_path(raw, roots, (name + "_wav_path").c_str());
     return;
   }
   bytes = base64_decode(b64);
@@ -262,8 +431,8 @@ inline void audio(const nlohmann::json& j, const std::string& name, std::string&
 inline Job parse_job(const nlohmann::json& j, const std::vector<std::string>& allowed_roots) {
   if (!j.is_object()) reject("request body must be a JSON object");
   Job job;
-  detail::audio(j, "prompt", job.prompt_path, job.prompt_bytes);
-  detail::audio(j, "target", job.target_path, job.target_bytes);
+  detail::audio(j, "prompt", allowed_roots, job.prompt_path, job.prompt_bytes);
+  detail::audio(j, "target", allowed_roots, job.target_path, job.target_bytes);
   job.pitch_shift = int(detail::integer(j, "pitch_shift", 0, -k_max_pitch_shift, k_max_pitch_shift));
   job.auto_shift = detail::boolean(j, "auto_shift", true);
   job.steps = int(detail::integer(j, "steps", k_default_steps, 1, k_max_steps));
@@ -278,9 +447,14 @@ inline Job parse_job(const nlohmann::json& j, const std::vector<std::string>& al
   }
   std::string out = detail::text(j, "output_path");
   if (out.empty()) out = detail::text(j, "out");
-  if (!out.empty()) job.output_path = output_path(out, allowed_roots);
+  if (!out.empty()) {
+    job.output_path = output_path(out, allowed_roots);
+    if (same_file(job.output_path, job.prompt_path) || same_file(job.output_path, job.target_path))
+      reject("output_path is the same file as an input");
+  }
   job.return_base64 = detail::boolean(j, "return_wav_base64", out.empty());
-  job.ceiling_dbfs = detail::number(j, "peak_dbfs", k_peak_ceiling_dbfs, -24.0, 0.0);
+  // A caller may ask for a lower ceiling, never a hotter one than the service's -1 dBFS.
+  job.ceiling_dbfs = detail::number(j, "peak_dbfs", k_peak_ceiling_dbfs, k_min_peak_dbfs, k_peak_ceiling_dbfs);
   return job;
 }
 

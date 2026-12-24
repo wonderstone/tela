@@ -68,6 +68,9 @@ struct SvcSegment {
 class Svc {
  public:
   static constexpr std::size_t k_max_samples = 24000ull * 600;
+  // F0Extractor max_duration: F0 (and so every converted segment) stops here, so a longer target would come back with
+  // a silent tail. Callers must not admit targets above it.
+  static constexpr double k_max_f0_seconds = 300.0;
 
   Svc();
   ~Svc();
@@ -77,7 +80,7 @@ class Svc {
   Svc& operator=(Svc&&) noexcept;
 
   // A converted model directory holding svc/, dit/, vocoder/, whisper/ and rmvpe/ (tools/convert_soulxsinger_weights.py).
-  // storage applies to the DiT and the vocoder; RMVPE, Whisper and the mel front end are always FP32.
+  // storage applies to the DiT only; the Vocos vocoder, RMVPE, Whisper and the mel front end are always FP32.
   void load(const std::filesystem::path& dir, Storage storage = Storage::f32);
   void release();
 
@@ -122,8 +125,20 @@ std::vector<int> f0_coarse(std::span<const float> f0, int bins, int shift);
 // when either has no voiced frame.
 int auto_shift(std::span<const float> prompt_f0, std::span<const float> target_f0);
 
-// torchaudio.functional.resample (sinc_interp_hann, lowpass_filter_width 6, rolloff 0.99).
+// torchaudio.functional.resample (sinc_interp_hann, lowpass_filter_width 6, rolloff 0.99). Rate pairs whose kernel
+// exceeds the work budget below (e.g. a coprime 44101 Hz source) throw std::invalid_argument before any allocation.
 std::vector<float> resample(std::span<const float> pcm, int from_hz, int to_hz);
+
+// The sinc kernel a rate pair needs: taps per output sample and the phases x taps kernel size (0 / 0 when equal).
+struct ResampleCost {
+  int taps = 0;
+  std::size_t kernel_floats = 0;
+};
+ResampleCost resample_cost(int from_hz, int to_hz);
+// Every standard rate from 8 to 192 kHz into 16 / 24 kHz needs <= 237 taps and <= 51520 kernel floats.
+constexpr int k_max_resample_taps = 1024;
+constexpr std::size_t k_max_resample_kernel = std::size_t(1) << 20;
+bool resample_fits(int from_hz, int to_hz);
 
 // F0Extractor.interpolate_f0: f0 at from_hz / from_hop for a clip of `samples` at from_hz -> linear interpolation
 // (0 outside the track) onto ceil(int(seconds * to_hz) / to_hop) frames at to_hz / to_hop, capped at max_seconds.

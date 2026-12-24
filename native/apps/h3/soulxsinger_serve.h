@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <exception>
 #include <memory>
 #include <string>
 #include <vector>
@@ -20,9 +21,9 @@ struct SoulXSingerServeConfig {
   soulxsinger::Storage storage = soulxsinger::Storage::f32;
   std::vector<int> peer_ports;            // asked to POST peer_yield_path before every (re)load
   std::string peer_yield_path = "/free";  // the release endpoint every h3 serve mode answers
-  std::vector<std::string> allowed_roots;  // output paths must sit under one of these when non-empty
+  std::vector<std::string> allowed_roots;  // every path-based input / output must resolve under one; empty: base64 only
   double max_prompt_seconds = 30.0;
-  double max_target_seconds = 600.0;
+  double max_target_seconds = 300.0;  // at most Svc::k_max_f0_seconds
 };
 
 struct SoulXSingerServer;
@@ -41,5 +42,8 @@ nlohmann::json soulxsinger_yield(SoulXSingerServer& srv, int device);
 nlohmann::json soulxsinger_load(SoulXSingerServer& srv, int device);
 // POST /convert | /v1/audio/svc | /v1/soulxsinger/convert.
 nlohmann::json soulxsinger_convert(SoulXSingerServer& srv, const std::string& body_json, int device);
+// The HTTP status of a soulxsinger_convert exception: 400 for request errors (JSON, validation, path policy, audio
+// limits), else 500.
+int soulxsinger_error_status(const std::exception& e);
 
 }  // namespace h3::cli

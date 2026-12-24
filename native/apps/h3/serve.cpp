@@ -444,9 +444,10 @@ void handle_client(Socket client_fd, ServerState& st) {
         catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
       } else if (req.method == "POST" && (req.path == "/convert" || req.path == "/v1/audio/svc" || req.path == "/v1/soulxsinger/convert")) {
         try { send_json(client_fd, 200, "OK", soulxsinger_convert(sx, req.body, st.device)); }
-        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
-        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
-        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) {
+          const int status = soulxsinger_error_status(e);
+          send_json(client_fd, status, status == 400 ? "Bad Request" : "Internal Server Error", {{"ok", false}, {"error", e.what()}});
+        }
       } else {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown soulxsinger endpoint"}});
       }

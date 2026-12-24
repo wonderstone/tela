@@ -34,7 +34,6 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int k_peer_connect_ms = 1000;
 constexpr int k_peer_reply_ms = 30000;
-constexpr double k_min_clip_seconds = 0.25;
 
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
@@ -76,13 +75,11 @@ struct TempFile {
   TempFile& operator=(const TempFile&) = delete;
 };
 
-audio_codec::AudioBuffer read_input(const std::string& path, const std::string& bytes, const char* what) {
-  if (!path.empty()) {
-    const fs::path p = soulx::utf8_path(path);
-    std::error_code ec;
-    if (!fs::is_regular_file(p, ec)) soulx::reject(std::string(what) + " is not a readable file: " + path);
-    return audio_codec::read_audio(p);
-  }
+// path is parse_job's resolved file under a root. Both forms decode through the bounded reader: file size, container
+// magic (ffmpeg only sees a forced -f flac / ogg / mp3 and the file protocol), format and decoded-byte budgets.
+audio_codec::AudioBuffer read_input(const fs::path& path, const std::string& bytes) {
+  if (!path.empty()) return audio_codec::read_audio(path, soulx::audio_limits());
+  if (bytes.size() > soulx::k_max_audio_file_bytes) soulx::reject("base64 audio above the file size limit");
   const TempFile tmp(soulx::sniff_audio_ext(bytes));
   {
     std::ofstream out(tmp.path, std::ios::binary);
@@ -90,12 +87,18 @@ audio_codec::AudioBuffer read_input(const std::string& path, const std::string& 
     out.write(bytes.data(), std::streamsize(bytes.size()));
     if (!out) throw std::runtime_error("soulxsinger: cannot write temp audio " + tmp.path.string());
   }
-  return audio_codec::read_audio(tmp.path);
+  return audio_codec::read_audio(tmp.path, soulx::audio_limits());
 }
 
-// Channel mean, then the torchaudio sinc resampler to 24 kHz.
+// Channel mean, then the torchaudio sinc resampler to 24 kHz. Duration and the resampler's kernel budget are checked
+// before the mono buffer or the kernel is allocated.
 std::vector<float> mono_24k(const audio_codec::AudioBuffer& a, const char* what, double max_seconds) {
-  if (a.channels <= 0 || a.frames <= 0 || a.sample_rate <= 0) soulx::reject(std::string(what) + " decoded to no audio");
+  if (a.channels <= 0 || a.channels > soulx::k_max_channels)
+    soulx::reject(std::string(what) + " has " + std::to_string(a.channels) + " channels");
+  soulx::check_clip(a.frames, a.sample_rate, max_seconds, what);
+  if (!sx::resample_fits(a.sample_rate, soulx::k_sample_rate))
+    soulx::reject(std::string(what) + " sample rate " + std::to_string(a.sample_rate) +
+                  " Hz needs a resampler kernel above the work budget");
   const std::size_t frames = static_cast<std::size_t>(a.frames);
   std::vector<float> mono(frames, 0.0f);
   const float scale = 1.0f / float(a.channels);
@@ -103,10 +106,6 @@ std::vector<float> mono_24k(const audio_codec::AudioBuffer& a, const char* what,
     const float* ch = a.planar.data() + static_cast<std::size_t>(c) * frames;
     for (std::size_t i = 0; i < frames; ++i) mono[i] += ch[i] * scale;
   }
-  const double seconds = double(a.frames) / double(a.sample_rate);
-  if (seconds < k_min_clip_seconds || seconds > max_seconds)
-    soulx::reject(std::string(what) + " is " + std::to_string(seconds) + " s, must be in [" +
-                  std::to_string(k_min_clip_seconds) + ", " + std::to_string(max_seconds) + "]");
   for (const float s : mono)
     if (!std::isfinite(s)) soulx::reject(std::string(what) + " holds a non-finite sample");
   return sx::resample(mono, a.sample_rate, soulx::k_sample_rate);
@@ -120,6 +119,7 @@ struct SoulXSingerServer {
   Clock::time_point started = Clock::now();
   std::mutex mu;  // one conversion / load / yield at a time; health reads only atomics
   std::atomic<bool> busy{false};
+  soulx::DecodeGate decodes{soulx::k_max_decodes};  // bounds decode CPU / RAM ahead of the GPU lock
   soulx::Residency residency;
   sx::Svc svc;
 };
@@ -182,8 +182,8 @@ std::unique_ptr<SoulXSingerServer, SoulXSingerServerDeleter> create_soulxsinger_
   }
   if (!(cfg.max_prompt_seconds > 0.0) || !(cfg.max_target_seconds > 0.0))
     throw std::runtime_error("serve --soulxsinger: clip limits must be > 0");
-  if (cfg.max_target_seconds * soulx::k_sample_rate > double(sx::Svc::k_max_samples))
-    throw std::runtime_error("serve --soulxsinger: --soulxsinger-max-seconds above the engine's 600 s");
+  if (cfg.max_target_seconds > sx::Svc::k_max_f0_seconds || cfg.max_target_seconds > soulx::k_max_target_seconds)
+    throw std::runtime_error("serve --soulxsinger: --soulxsinger-max-seconds above the engine's 300 s F0 limit");
   CUDA_CHECK(cudaSetDevice(device));
   auto srv = std::unique_ptr<SoulXSingerServer, SoulXSingerServerDeleter>(new SoulXSingerServer());
   srv->cfg = cfg;
@@ -250,10 +250,12 @@ nlohmann::json soulxsinger_convert(SoulXSingerServer& srv, const std::string& bo
   const soulx::Job job = soulx::parse_job(nlohmann::json::parse(body_json), srv.cfg.allowed_roots);
 
   auto t0 = Clock::now();
-  const std::vector<float> prompt =
-      mono_24k(read_input(job.prompt_path, job.prompt_bytes, "prompt audio"), "prompt audio", srv.cfg.max_prompt_seconds);
-  const std::vector<float> target =
-      mono_24k(read_input(job.target_path, job.target_bytes, "target audio"), "target audio", srv.cfg.max_target_seconds);
+  std::vector<float> prompt, target;
+  {
+    const soulx::DecodeSlot slot(srv.decodes);
+    prompt = mono_24k(read_input(job.prompt_path, job.prompt_bytes), "prompt audio", srv.cfg.max_prompt_seconds);
+    target = mono_24k(read_input(job.target_path, job.target_bytes), "target audio", srv.cfg.max_target_seconds);
+  }
   const double decode_ms = ms_since(t0);
 
   sx::SvcOptions options;
@@ -280,13 +282,9 @@ nlohmann::json soulxsinger_convert(SoulXSingerServer& srv, const std::string& bo
   const PeakStats peak = limit_peak(result.audio, job.ceiling_dbfs);
   t0 = Clock::now();
   const std::string wav = soulx::wav_pcm16(result.audio, soulx::k_sample_rate);
-  if (!job.output_path.empty()) {
-    if (job.output_path.has_parent_path()) fs::create_directories(job.output_path.parent_path());
-    std::ofstream out(job.output_path, std::ios::binary);
-    if (!out) throw std::runtime_error("soulxsinger: cannot write " + job.output_path.string());
-    out.write(wav.data(), std::streamsize(wav.size()));
-    if (!out) throw std::runtime_error("soulxsinger: short write to " + job.output_path.string());
-  }
+  fs::path written;
+  if (!job.output_path.empty())
+    written = soulx::write_output(job.output_path, wav, srv.cfg.allowed_roots, {job.prompt_path, job.target_path});
   const double write_ms = ms_since(t0);
 
   const double audio_s = double(result.audio.size()) / double(soulx::k_sample_rate);
@@ -318,10 +316,12 @@ nlohmann::json soulxsinger_convert(SoulXSingerServer& srv, const std::string& bo
                            {"write_ms", write_ms}}},
                          {"format", "pcm16"}};
   if (!load.peers.empty()) resp["peer_yields"] = load.peers;
-  if (!job.output_path.empty()) resp["output_path"] = job.output_path.string();
+  if (!written.empty()) resp["output_path"] = written.string();
   if (job.return_base64) resp["wav_base64"] = soulx::base64_encode(wav);
   resp.update(vram_json(device));
   return resp;
 }
+
+int soulxsinger_error_status(const std::exception& e) { return soulx::error_status(e); }
 
 }  // namespace h3::cli
