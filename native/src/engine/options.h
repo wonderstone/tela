@@ -48,6 +48,7 @@ struct Options {
   std::filesystem::path text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors";
   std::filesystem::path video_vae = vae_fp16_file;
   std::filesystem::path video_vae_decode = vae_int8_file;
+  std::string vae_decoder = "auto";
   std::filesystem::path image_vae = "auto";
   std::filesystem::path audio_vae = "minimax_h3_audio_vae_fp32.safetensors";
   std::filesystem::path tokenizer;

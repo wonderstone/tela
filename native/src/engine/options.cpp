@@ -2,6 +2,7 @@
 
 #include "core/parse.h"
 #include "models/dit/model.h"
+#include "models/vae/video/crisp_geometry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -399,6 +400,13 @@ bool apply_model_option(Options& options, std::string_view key, std::string_view
   else if (key == "text_encoder" || key == "text-encoder") set_path(options.text_encoder, key, value);
   else if (key == "video_vae" || key == "video-vae") set_path(options.video_vae, key, value);
   else if (key == "video_vae_decode" || key == "video-vae-decode") { set_path(options.video_vae_decode, key, value); options.is_vae_decode_int4 = false; }
+  else if (key == "vae_decoder" || key == "vae-decoder") {
+    try {
+      options.vae_decoder = vae::crisp::arch_name(vae::crisp::parse_arch(ascii_lower(value)));
+    } catch (const std::invalid_argument&) {
+      fail(key, value, "must be one of auto stock36 crispvae");
+    }
+  }
   else if (key == "image_vae" || key == "image-vae") {
     const std::string low = ascii_lower(value);
     if (low == "off" || low == "none" || low == "0" || low == "false") options.image_vae.clear();
