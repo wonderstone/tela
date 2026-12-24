@@ -170,7 +170,8 @@ void Vocoder::Impl::load_params(const Safetensors& sf) {
   std::vector<float> sq(window.size());
   for (std::size_t i = 0; i < window.size(); ++i) sq[i] = window[i] * window[i];
   s.fill(s.block(std::size_t(out) * cfg.n_fft, &basis), 0, irfft_basis(window));
-  s.fill(s.block(sq.size(), &window_sq), 0, std::move(sq));
+  const std::size_t sq_n = sq.size();
+  s.fill(s.block(sq_n, &window_sq), 0, std::move(sq));
   s.upload(params, nn::k_blas_bytes, &gemm.workspace, stream);
   gemm.workspace_bytes = nn::k_blas_bytes;
   gemm.stream = stream;

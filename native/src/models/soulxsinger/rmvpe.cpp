@@ -147,7 +147,10 @@ RmvpeConfig read_config(const fs::path& path) {
   return c;
 }
 
-std::string block_prefix(const std::string& level, int j) { return level + ".conv." + std::to_string(j); }
+std::string block_prefix(const std::string& level, int j) {
+  if (level.ends_with(".conv2")) return level + "." + std::to_string(j);
+  return level + ".conv." + std::to_string(j);
+}
 
 }  // namespace
 

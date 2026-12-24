@@ -178,7 +178,8 @@ void Dit::Impl::load_params(const Safetensors& sf) {
   std::vector<float> bias = read_as<float>(sf, k_est + "cond_mlp.2.bias");
   const std::vector<float> mel_bias = read_as<float>(sf, k_est + "mel_mlp.2.bias");
   for (std::size_t i = 0; i < bias.size(); ++i) bias[i] += mel_bias[i];
-  s.fill(s.block(bias.size(), &cond_bias), 0, std::move(bias));
+  const std::size_t bias_n = bias.size();
+  s.fill(s.block(bias_n, &cond_bias), 0, std::move(bias));
 
   const int ada = s.block(std::size_t(norms()) * hh, &ada_w);
   const int ada_bias = s.block(std::size_t(norms()) * H, &ada_b);
@@ -208,12 +209,14 @@ void Dit::Impl::load_params(const Safetensors& sf) {
   std::vector<float> rope(k_head_dim / 2);
   for (int i = 0; i < k_head_dim / 2; ++i)
     rope[std::size_t(i)] = 1.0f / std::pow(cfg.rope_theta, float(2 * i) / float(k_head_dim));
-  s.fill(s.block(rope.size(), &inv_freq), 0, std::move(rope));
+  const std::size_t rope_n = rope.size();
+  s.fill(s.block(rope_n, &inv_freq), 0, std::move(rope));
   const int half = H / 2;
   const float step = float(-(std::log(10000.0) / double(half - 1)));
   std::vector<float> sin_freqs(static_cast<std::size_t>(half));
   for (int i = 0; i < half; ++i) sin_freqs[std::size_t(i)] = std::exp(float(i) * step);
-  s.fill(s.block(sin_freqs.size(), &freqs), 0, std::move(sin_freqs));
+  const std::size_t sin_n = sin_freqs.size();
+  s.fill(s.block(sin_n, &freqs), 0, std::move(sin_freqs));
 
   s.upload(params, nn::k_blas_bytes, &gemm.workspace, stream);
   gemm.workspace_bytes = nn::k_blas_bytes;
