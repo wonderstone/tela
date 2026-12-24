@@ -6,6 +6,8 @@
 // prompt mel prepended, CFG against the prompt-free all-zero condition with std rescale 0.75.
 #pragma once
 
+#include "h3/soulxsinger_storage.h"
+
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -38,11 +40,13 @@ class Dit {
   Dit(Dit&&) noexcept;
   Dit& operator=(Dit&&) noexcept;
 
-  // A dit directory (weights.safetensors + config.json) or the weights file next to its config.json.
-  void load(const std::filesystem::path& path);
+  // A dit directory (weights.safetensors + config.json) or the weights file next to its config.json. bf16 storage keeps
+  // the layer, MLP and adaptive-norm weights as BF16 (cond_emb and biases stay FP32).
+  void load(const std::filesystem::path& path, Storage storage = Storage::f32);
   void release();
 
   bool loaded() const noexcept;
+  Storage storage() const noexcept;
   const DitConfig& config() const noexcept;
   std::size_t weights_bytes() const noexcept;
   std::size_t workspace_bytes() const noexcept;

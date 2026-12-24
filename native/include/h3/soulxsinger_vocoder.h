@@ -5,6 +5,8 @@
 // overlap-add at hop 480 divided by the squared-window envelope -> audio [frames * 480].
 #pragma once
 
+#include "h3/soulxsinger_storage.h"
+
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -34,10 +36,12 @@ class Vocoder {
   Vocoder(Vocoder&&) noexcept;
   Vocoder& operator=(Vocoder&&) noexcept;
 
-  void load(const std::filesystem::path& path);
+  // bf16 storage keeps the ConvNeXt pointwise weights as BF16 (embed conv, ISTFT head and basis stay FP32).
+  void load(const std::filesystem::path& path, Storage storage = Storage::f32);
   void release();
 
   bool loaded() const noexcept;
+  Storage storage() const noexcept;
   const VocoderConfig& config() const noexcept;
   std::size_t weights_bytes() const noexcept;
   std::size_t workspace_bytes() const noexcept;

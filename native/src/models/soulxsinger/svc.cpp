@@ -335,14 +335,14 @@ Svc::~Svc() = default;
 Svc::Svc(Svc&&) noexcept = default;
 Svc& Svc::operator=(Svc&&) noexcept = default;
 
-void Svc::load(const std::filesystem::path& dir) {
+void Svc::load(const std::filesystem::path& dir, Storage storage) {
   release();
   Impl& m = *impl_;
   m.load_own(dir / "svc");
   m.rmvpe.load(dir / "rmvpe");
   m.whisper.load(dir / "whisper");
-  m.dit.load(dir / "dit");
-  m.vocoder.load(dir / "vocoder");
+  m.dit.load(dir / "dit", storage);
+  m.vocoder.load(dir / "vocoder", storage);
   m.check_parts();
   m.loaded = true;
 }

@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 
 // FP32 kernels of the SoulX-Singer stages. Feature maps are [channels, height, width] row-major (batch one); for
 // RMVPE height is time and width is the 128 mel bins.
@@ -128,5 +129,8 @@ void cfg_step(float* xt, const float* g, int n, const float* std_c, const float*
 
 // y += a * x over n floats.
 void axpy(float* y, const float* x, std::size_t n, float a, cudaStream_t stream);
+
+// y[r * cols + c] = bf16_rn(x[r * ldx + c]): the contiguous BF16 operand of a BF16-weight GEMM (y holds BF16 bits).
+void narrow(const float* x, int ldx, int rows, int cols, std::uint16_t* y, cudaStream_t stream);
 
 }  // namespace h3::soulxsinger::ops

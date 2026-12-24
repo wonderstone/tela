@@ -1,6 +1,7 @@
 #include "serve.h"
 
 #include "engine/options.h"
+#include "peer_yield.h"
 
 #include <cuda_runtime.h>
 
@@ -13,6 +14,7 @@
 #include <windows.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -58,6 +60,8 @@ bool sock_eintr() { return ::WSAGetLastError() == WSAEINTR; }
 std::string sock_err() { return "WSA error " + std::to_string(::WSAGetLastError()); }
 std::ptrdiff_t sock_send(Socket s, const char* p, std::size_t n) { return ::send(s, p, int(std::min<std::size_t>(n, 1u << 20)), 0); }
 std::ptrdiff_t sock_recv(Socket s, char* p, std::size_t n) { return ::recv(s, p, int(n), 0); }
+void set_nonblocking(Socket s, bool on) { u_long mode = on ? 1u : 0u; ::ioctlsocket(s, FIONBIO, &mode); }
+bool connect_pending() { const int e = ::WSAGetLastError(); return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
 std::atomic<bool> g_stop{false};
 BOOL WINAPI win_ctrl(DWORD c) { if (c <= CTRL_CLOSE_EVENT) { g_stop.store(true, std::memory_order_release); return TRUE; } return FALSE; }
 struct WsaGuard {
@@ -78,6 +82,11 @@ bool sock_eintr() { return errno == EINTR; }
 std::string sock_err() { return std::strerror(errno); }
 std::ptrdiff_t sock_send(Socket s, const char* p, std::size_t n) { return ::send(s, p, n, MSG_NOSIGNAL); }
 std::ptrdiff_t sock_recv(Socket s, char* p, std::size_t n) { return ::recv(s, p, n, 0); }
+void set_nonblocking(Socket s, bool on) {
+  const int flags = ::fcntl(s, F_GETFL, 0);
+  ::fcntl(s, F_SETFL, on ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK));
+}
+bool connect_pending() { return errno == EINPROGRESS; }
 volatile std::sig_atomic_t g_stop = 0;
 void handle_signal(int) { g_stop = 1; }
 bool stop_requested() { return g_stop != 0; }
@@ -138,8 +147,8 @@ HttpRequest read_http(Socket fd) {
     if (buf.size() > k_max_headers && hdr_end == std::string::npos) throw std::runtime_error("HTTP headers too large");
   }
   HttpRequest req = parse_http_request(buf);
-  if (req.method == "POST" && req.path != "/free" && req.path != "/v1/qwen21/unload" &&
-      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && req.path != "/v1/music3/unload" && req.path != "/v1/acemusic/unload" && req.path != "/v1/yue2/unload" && !req.has_content_length)
+  if (req.method == "POST" && req.path != "/free" && req.path != "/yield" && req.path != "/v1/qwen21/unload" &&
+      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && req.path != "/v1/music3/unload" && req.path != "/v1/acemusic/unload" && req.path != "/v1/soulxsinger/unload" && req.path != "/v1/soulxsinger/load" && req.path != "/v1/yue2/unload" && !req.has_content_length)
     throw std::runtime_error("POST request requires Content-Length header");
   if (req.content_length > k_max_body) throw std::runtime_error("HTTP body exceeds 16 MiB limit");
   while (req.body.size() < req.content_length) {
@@ -165,6 +174,7 @@ struct ServerState {
   std::unique_ptr<AceStepServer, AceStepServerDeleter> acestep_srv;
   std::unique_ptr<Music3Server, Music3ServerDeleter> music3_srv;
   std::unique_ptr<AceMusicServer, AceMusicServerDeleter> acemusic_srv;
+  std::unique_ptr<SoulXSingerServer, SoulXSingerServerDeleter> soulxsinger_srv;
   std::unique_ptr<YuE2Server, YuE2ServerDeleter> yue2_srv;
 };
 
@@ -421,6 +431,26 @@ void handle_client(Socket client_fd, ServerState& st) {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown acemusic endpoint"}});
       }
       return;
+    } else if (st.soulxsinger_srv) {
+      SoulXSingerServer& sx = *st.soulxsinger_srv;
+      if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/soulxsinger/health")) {
+        try { send_json(client_fd, 200, "OK", soulxsinger_health(sx, st.device, st.gpu_name)); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && (req.path == "/yield" || req.path == "/free" || req.path == "/v1/soulxsinger/unload")) {
+        try { send_json(client_fd, 200, "OK", soulxsinger_yield(sx, st.device)); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && req.path == "/v1/soulxsinger/load") {
+        try { send_json(client_fd, 200, "OK", soulxsinger_load(sx, st.device)); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else if (req.method == "POST" && (req.path == "/convert" || req.path == "/v1/audio/svc" || req.path == "/v1/soulxsinger/convert")) {
+        try { send_json(client_fd, 200, "OK", soulxsinger_convert(sx, req.body, st.device)); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      } else {
+        send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown soulxsinger endpoint"}});
+      }
+      return;
     } else if (st.yue2_srv) {
       if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/yue2/health")) {
         send_json(client_fd, 200, "OK", yue2_health(*st.yue2_srv, st.device, st.gpu_name));
@@ -516,6 +546,65 @@ Socket open_listen_socket(const std::string& host, int port, std::string& bind_h
   return listen_fd;
 }
 
+PeerYield yield_one(int port, const std::string& path, int connect_ms, int reply_ms) {
+  const auto t0 = Clock::now();
+  PeerYield r;
+  r.port = port;
+  const auto done = [&](std::string error) {
+    r.error = std::move(error);
+    r.ms = since_ms(t0);
+    return r;
+  };
+  const Socket fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd == k_invalid_sock) return done("socket() failed: " + sock_err());
+  SocketGuard fd_guard{fd};
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<std::uint16_t>(port));
+  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  set_nonblocking(fd, true);
+  if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (!connect_pending()) return done("connect failed: " + sock_err());
+    fd_set wfds, efds;
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(fd, &wfds);
+    FD_SET(fd, &efds);
+    timeval tv{};
+    tv.tv_sec = connect_ms / 1000;
+    tv.tv_usec = (connect_ms % 1000) * 1000;
+    if (::select(static_cast<int>(fd) + 1, nullptr, &wfds, &efds, &tv) <= 0) return done("connect timed out");
+    int err = 0;
+    socklen_t len = sizeof(err);
+    ::getsockopt(fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+    if (err != 0 || FD_ISSET(fd, &efds)) return done("connection refused");
+  }
+  set_nonblocking(fd, false);
+  set_sock_timeout(fd, SO_SNDTIMEO, k_io_deadline_s);
+  set_sock_timeout(fd, SO_RCVTIMEO, 1);
+  const std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                          "\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  if (!send_all_bytes(fd, req.data(), req.size())) return done("send failed: " + sock_err());
+  const auto deadline = t0 + std::chrono::milliseconds(reply_ms);
+  std::string head;
+  char chunk[512];
+  while (head.find("\r\n") == std::string::npos && head.size() < 4096) {
+    if (Clock::now() >= deadline) return done("no reply within " + std::to_string(reply_ms) + " ms");
+    const std::ptrdiff_t n = sock_recv(fd, chunk, sizeof chunk);
+    if (n < 0 && sock_retryable()) continue;
+    if (n <= 0) break;
+    head.append(chunk, static_cast<std::size_t>(n));
+  }
+  // "HTTP/1.1 200 OK"
+  const std::size_t sp = head.find(' ');
+  if (head.rfind("HTTP/", 0) != 0 || sp == std::string::npos || head.size() < sp + 4) return done("no HTTP status line");
+  int status = 0;
+  if (!read_integer(std::string_view(head).substr(sp + 1, 3), status)) return done("bad HTTP status line");
+  r.reached = true;
+  r.status = status;
+  return done(status >= 200 && status < 300 ? std::string() : "HTTP " + std::to_string(status));
+}
+
 void handle_http_client(Socket client_fd, ServerState& st, WorkerPool& pool) {
   bool busy = false;
   {
@@ -544,6 +633,24 @@ void handle_http_client(Socket client_fd, ServerState& st, WorkerPool& pool) {
   }
 }
 
+}
+
+std::vector<PeerYield> yield_peers(const std::vector<int>& ports, const std::string& path, int connect_ms, int reply_ms) {
+  std::vector<PeerYield> results(ports.size());
+  std::vector<std::thread> threads;
+  threads.reserve(ports.size());
+  for (std::size_t i = 0; i < ports.size(); ++i) {
+    threads.emplace_back([&results, &ports, &path, connect_ms, reply_ms, i] {
+      try {
+        results[i] = yield_one(ports[i], path, connect_ms, reply_ms);
+      } catch (const std::exception& e) {
+        results[i].port = ports[i];
+        results[i].error = e.what();
+      }
+    });
+  }
+  for (std::thread& t : threads) t.join();
+  return results;
 }
 
 int run_serve(const ServeConfig& cfg) {
@@ -576,6 +683,10 @@ int run_serve(const ServeConfig& cfg) {
     st.music3_srv = create_music3_server(cfg.music3, cfg.device);
   } else if (cfg.acemusic.enabled) {
     st.acemusic_srv = create_acemusic_server(cfg.acemusic, cfg.device);
+  } else if (cfg.soulxsinger.enabled) {
+    SoulXSingerServeConfig sx_cfg = cfg.soulxsinger;
+    sx_cfg.port = cfg.port;
+    st.soulxsinger_srv = create_soulxsinger_server(sx_cfg, cfg.device);
   } else if (cfg.yue2.enabled) {
     st.yue2_srv = create_yue2_server(cfg.yue2, cfg.device);
   } else {

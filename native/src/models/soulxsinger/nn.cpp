@@ -4,9 +4,11 @@
 #include "core/check.h"
 #include "kernels/linear/blas.h"
 #include "models/qwen35/ops.h"
+#include "models/soulxsinger/ops.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace h3::soulxsinger::nn {
@@ -33,7 +35,20 @@ std::uint32_t alignment_of(const void* p) {
   return std::uint32_t(std::min<std::uintptr_t>(low ? low : 256, 256));
 }
 
-std::uint32_t stride_alignment(std::int64_t ld) { return alignment_of(reinterpret_cast<const void*>(ld * 4)); }
+std::uint32_t stride_alignment(std::int64_t ld, std::int64_t elem_bytes = 4) {
+  return alignment_of(reinterpret_cast<const void*>(ld * elem_bytes));
+}
+
+constexpr std::size_t k_narrow_chunk = 8u << 20;  // host BF16 staging elements per upload copy
+
+// Round to nearest even, NaN kept quiet.
+std::uint16_t bf16_bits(float f) {
+  std::uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  if ((u & 0x7fffffffu) > 0x7f800000u) return std::uint16_t((u >> 16) | 0x40u);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return std::uint16_t(u >> 16);
+}
 
 void run(const Gemm& g, const float* x, int ldx, const float* w, int ldw, bool trans_w, int m, int n, int k, float* y,
          int ldy, float beta, float alpha) {
@@ -83,7 +98,13 @@ Files component(const fs::path& path, const std::string& scope) {
 
 int Staging::block(std::size_t floats, const float** target) {
   if (floats == 0 || !target) fail(scope_, "empty weight block");
-  blocks_.push_back({floats, target});
+  blocks_.push_back({floats, target, nullptr, false});
+  return int(blocks_.size()) - 1;
+}
+
+int Staging::block(std::size_t elems, Weight* target, bool bf16) {
+  if (elems == 0 || !target) fail(scope_, "empty weight block");
+  blocks_.push_back({elems, nullptr, target, bf16});
   return int(blocks_.size()) - 1;
 }
 
@@ -104,25 +125,47 @@ void Staging::fill(int block, std::size_t offset, std::vector<float> host) {
 
 void Staging::whole(const TensorView& view, const float** target) { fill(block(view.bytes / sizeof(float), target), 0, view); }
 
+void Staging::whole(const TensorView& view, Weight* target, bool bf16) {
+  fill(block(view.bytes / sizeof(float), target, bf16), 0, view);
+}
+
 void Staging::upload(Arena& params, std::size_t workspace_bytes, void** workspace, cudaStream_t stream) {
   Bump m = Bump::measure();
-  for (const Block& b : blocks_) m.alloc<float>(b.floats);
+  for (const Block& b : blocks_) {
+    if (b.bf16) m.alloc<std::uint16_t>(b.floats);
+    else m.alloc<float>(b.floats);
+  }
   m.alloc<std::byte>(workspace_bytes);
   params.resize(m.bytes());
   Bump bump = Bump::over(params.at(0), params.capacity());
-  std::vector<float*> base;
+  std::vector<void*> base;
   base.reserve(blocks_.size());
   for (const Block& b : blocks_) {
-    float* dst = bump.alloc<float>(b.floats);
-    *b.target = dst;
+    void* dst = b.bf16 ? static_cast<void*>(bump.alloc<std::uint16_t>(b.floats))
+                       : static_cast<void*>(bump.alloc<float>(b.floats));
+    if (b.target) *b.target = static_cast<const float*>(dst);
+    if (b.weight) *b.weight = Weight{dst, b.bf16};
     base.push_back(dst);
   }
   *workspace = bump.alloc<std::byte>(workspace_bytes);
+  std::vector<std::uint16_t> narrow;
   for (const Piece& p : pieces_) {
-    float* dst = base[std::size_t(p.block)] + p.offset;
-    const void* src = p.view ? static_cast<const void*>(p.view->data) : static_cast<const void*>(p.host.data());
-    const std::size_t bytes = p.view ? p.view->bytes : p.host.size() * sizeof(float);
-    CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
+    const Block& b = blocks_[std::size_t(p.block)];
+    const float* src = p.view ? reinterpret_cast<const float*>(p.view->data) : p.host.data();
+    const std::size_t count = p.view ? p.view->bytes / sizeof(float) : p.host.size();
+    if (!b.bf16) {
+      float* dst = static_cast<float*>(base[std::size_t(p.block)]) + p.offset;
+      CUDA_CHECK(cudaMemcpyAsync(dst, src, count * sizeof(float), cudaMemcpyHostToDevice, stream));
+      continue;
+    }
+    std::uint16_t* dst = static_cast<std::uint16_t*>(base[std::size_t(p.block)]) + p.offset;
+    for (std::size_t at = 0; at < count; at += k_narrow_chunk) {
+      const std::size_t n = std::min(k_narrow_chunk, count - at);
+      gpu::sync_setup(stream);  // the previous chunk's copy still reads `narrow`
+      narrow.resize(n);
+      for (std::size_t i = 0; i < n; ++i) narrow[i] = bf16_bits(src[at + i]);
+      CUDA_CHECK(cudaMemcpyAsync(dst + at, narrow.data(), n * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+    }
   }
   gpu::sync_setup(stream);  // the host vectors and the mapping must outlive the copies
   pieces_.clear();
@@ -136,6 +179,43 @@ void Gemm::linear(const float* x, int ldx, const float* w, int ldw, int m, int n
 void Gemm::plain(const float* x, int ldx, const float* w, int ldw, int m, int n, int k, float* y, int ldy, float beta,
                  float alpha) const {
   run(*this, x, ldx, w, ldw, false, m, n, k, y, ldy, beta, alpha);
+}
+
+void Gemm::linear(const float* x, int ldx, const Weight& w, int ldw, int m, int n, int k, float* y, int ldy, float beta,
+                  float alpha) const {
+  if (!w.data) fail("gemm", "null weight");
+  if (!w.bf16) {
+    run(*this, x, ldx, static_cast<const float*>(w.data), ldw, true, m, n, k, y, ldy, beta, alpha);
+    return;
+  }
+  const std::size_t need = std::size_t(m) * std::size_t(k);
+  if (!narrow || need > narrow_elems)
+    fail("gemm", "BF16 activation scratch holds " + std::to_string(narrow_elems) + " elements, need " +
+                     std::to_string(need));
+  ops::narrow(x, ldx, m, k, narrow, stream);
+  const std::uint32_t align = std::min({alignment_of(w.data), alignment_of(narrow), alignment_of(y),
+                                        stride_alignment(ldw, 2), stride_alignment(k, 2), stride_alignment(ldy)});
+  h3::linear::DenseGemm d;
+  d.w = w.data;
+  d.x = narrow;
+  d.y = y;
+  d.m = m;
+  d.n = n;
+  d.k = k;
+  d.ab_type = CUDA_R_16BF;
+  d.cd_type = CUDA_R_32F;
+  d.compute = CUBLAS_COMPUTE_32F;
+  d.ldx = k;
+  d.ldy = ldy;
+  d.alpha = alpha;
+  d.beta = beta;
+  d.min_align = align;
+  d.workspace = workspace;
+  d.workspace_bytes = workspace_bytes;
+  d.ldw = ldw;
+  d.trans_w = true;
+  d.trans_x = false;
+  h3::linear::dense_gemm(d, stream);
 }
 
 int score_ld(int rows) { return (rows + 31) / 32 * 32; }

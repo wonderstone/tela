@@ -77,7 +77,8 @@ class Svc {
   Svc& operator=(Svc&&) noexcept;
 
   // A converted model directory holding svc/, dit/, vocoder/, whisper/ and rmvpe/ (tools/convert_soulxsinger_weights.py).
-  void load(const std::filesystem::path& dir);
+  // storage applies to the DiT and the vocoder; RMVPE, Whisper and the mel front end are always FP32.
+  void load(const std::filesystem::path& dir, Storage storage = Storage::f32);
   void release();
 
   bool loaded() const noexcept;

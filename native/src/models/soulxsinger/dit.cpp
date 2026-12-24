@@ -65,17 +65,17 @@ Rows rows_of(float* base, int groups, int ld, int stride) {
 
 // Linear(in, ffn) + SiLU + Linear(ffn, out).
 struct Mlp {
-  const float* w1 = nullptr;
+  nn::Weight w1;
   const float* b1 = nullptr;
-  const float* w2 = nullptr;
+  nn::Weight w2;
   const float* b2 = nullptr;
 };
 
 struct Layer {
-  const float* qkv = nullptr;      // [3 hidden, hidden] = q_proj; k_proj; v_proj
-  const float* o = nullptr;        // [hidden, hidden]
-  const float* gate_up = nullptr;  // [2 ffn, hidden] = gate_proj; up_proj
-  const float* down = nullptr;     // [hidden, ffn]
+  nn::Weight qkv;      // [3 hidden, hidden] = q_proj; k_proj; v_proj
+  nn::Weight o;        // [hidden, hidden]
+  nn::Weight gate_up;  // [2 ffn, hidden] = gate_proj; up_proj
+  nn::Weight down;     // [hidden, ffn]
 };
 
 std::string layer_prefix(int l) { return k_est + "layers." + std::to_string(l) + "."; }
@@ -85,14 +85,15 @@ std::string layer_prefix(int l) { return k_est + "layers." + std::to_string(l) +
 struct Dit::Impl {
   DitConfig cfg;
   bool loaded = false;
+  Storage storage = Storage::f32;
   cudaStream_t stream = nullptr;
 
   Arena params;
   nn::Gemm gemm;
-  const float* emb_w = nullptr;
+  const float* emb_w = nullptr;  // FP32 in both storages (small)
   const float* emb_b = nullptr;
   Mlp cond_mlp, mel_mlp, out_mlp, step_mlp;
-  const float* ada_w = nullptr;      // every adaptive RMSNorm's to_weight: [norms hidden, hidden]
+  nn::Weight ada_w;                  // every adaptive RMSNorm's to_weight: [norms hidden, hidden]
   const float* ada_b = nullptr;      // [norms hidden]
   const float* cond_bias = nullptr;  // cond_mlp.2.bias + mel_mlp.2.bias
   const float* inv_freq = nullptr;   // RoPE [64 / 2]
@@ -120,6 +121,7 @@ struct Dit::Impl {
   float* temb = nullptr;
   float* ada = nullptr;
   float* stats = nullptr;
+  std::uint16_t* narrow = nullptr;  // BF16 GEMM operand [rows, ffn], bf16 storage only
 
   int norms() const { return 2 * cfg.layers + 1; }
 
@@ -160,14 +162,15 @@ void Dit::Impl::load_params(const Safetensors& sf) {
   auto t = [&](const std::string& name, const Shape& shape) -> const TensorView& {
     return nn::tensor(sf, k_scope, name, shape);
   };
+  const bool b16 = storage == Storage::bf16;
   nn::Staging s(k_scope);
   s.whole(t("cond_emb.weight", {H, cfg.cond}), &emb_w);
   s.whole(t("cond_emb.bias", {H}), &emb_b);
   auto mlp = [&](const std::string& name, int in, int out, Mlp& m) {
     const std::string p = k_est + name;
-    s.whole(t(p + ".0.weight", {F, in}), &m.w1);
+    s.whole(t(p + ".0.weight", {F, in}), &m.w1, b16);
     s.whole(t(p + ".0.bias", {F}), &m.b1);
-    s.whole(t(p + ".2.weight", {out, F}), &m.w2);
+    s.whole(t(p + ".2.weight", {out, F}), &m.w2, b16);
     s.whole(t(p + ".2.bias", {out}), &m.b2);
   };
   mlp("cond_mlp", H, H, cond_mlp);
@@ -181,7 +184,7 @@ void Dit::Impl::load_params(const Safetensors& sf) {
   const std::size_t bias_n = bias.size();
   s.fill(s.block(bias_n, &cond_bias), 0, std::move(bias));
 
-  const int ada = s.block(std::size_t(norms()) * hh, &ada_w);
+  const int ada = s.block(std::size_t(norms()) * hh, &ada_w, b16);
   const int ada_bias = s.block(std::size_t(norms()) * H, &ada_b);
   auto norm = [&](int index, const std::string& p) {
     s.fill(ada, std::size_t(index) * hh, t(p + ".to_weight.weight", {H, H}));
@@ -191,15 +194,15 @@ void Dit::Impl::load_params(const Safetensors& sf) {
   for (int l = 0; l < cfg.layers; ++l) {
     const std::string p = layer_prefix(l);
     Layer& L = layers[std::size_t(l)];
-    const int qkv_block = s.block(3 * hh, &L.qkv);
+    const int qkv_block = s.block(3 * hh, &L.qkv, b16);
     s.fill(qkv_block, 0, t(p + "self_attn.q_proj.weight", {H, H}));
     s.fill(qkv_block, hh, t(p + "self_attn.k_proj.weight", {H, H}));
     s.fill(qkv_block, 2 * hh, t(p + "self_attn.v_proj.weight", {H, H}));
-    s.whole(t(p + "self_attn.o_proj.weight", {H, H}), &L.o);
-    const int gu_block = s.block(2 * fh, &L.gate_up);
+    s.whole(t(p + "self_attn.o_proj.weight", {H, H}), &L.o, b16);
+    const int gu_block = s.block(2 * fh, &L.gate_up, b16);
     s.fill(gu_block, 0, t(p + "mlp.gate_proj.weight", {F, H}));
     s.fill(gu_block, fh, t(p + "mlp.up_proj.weight", {F, H}));
-    s.whole(t(p + "mlp.down_proj.weight", {H, F}), &L.down);
+    s.whole(t(p + "mlp.down_proj.weight", {H, F}), &L.down, b16);
     norm(2 * l, p + "input_layernorm");
     norm(2 * l + 1, p + "post_attention_layernorm");
   }
@@ -248,12 +251,15 @@ void Dit::Impl::plan(int rows) {
     temb = b.alloc<float>(H);
     ada = b.alloc<float>(std::size_t(norms()) * H);
     stats = b.alloc<float>(4);
+    if (storage == Storage::bf16) narrow = b.alloc<std::uint16_t>(r * F);
   };
   Bump m = Bump::measure();
   layout(m);
   work.resize(m.bytes());
   Bump b = Bump::over(work.at(0), work.capacity());
   layout(b);
+  gemm.narrow = storage == Storage::bf16 ? narrow : nullptr;
+  gemm.narrow_elems = storage == Storage::bf16 ? r * F : 0;
   planned_rows = rows;
 }
 
@@ -341,9 +347,10 @@ Dit::~Dit() = default;
 Dit::Dit(Dit&&) noexcept = default;
 Dit& Dit::operator=(Dit&&) noexcept = default;
 
-void Dit::load(const std::filesystem::path& path) {
+void Dit::load(const std::filesystem::path& path, Storage storage) {
   release();
   Impl& m = *impl_;
+  m.storage = storage;
   const nn::Files files = nn::component(path, k_scope);
   m.cfg = read_config(files.config);
   const Safetensors sf(files.weights);
@@ -359,9 +366,13 @@ void Dit::release() {
   m.work.release();
   m.layers.clear();
   m.planned_rows = 0;
+  m.narrow = nullptr;
+  m.gemm.narrow = nullptr;
+  m.gemm.narrow_elems = 0;
 }
 
 bool Dit::loaded() const noexcept { return impl_ && impl_->loaded; }
+Storage Dit::storage() const noexcept { return impl_->storage; }
 const DitConfig& Dit::config() const noexcept { return impl_->cfg; }
 std::size_t Dit::weights_bytes() const noexcept { return impl_->params.capacity(); }
 std::size_t Dit::workspace_bytes() const noexcept { return impl_->work.capacity(); }

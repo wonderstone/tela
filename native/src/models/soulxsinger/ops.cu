@@ -2,6 +2,8 @@
 
 #include "core/check.h"
 
+#include <cuda_bf16.h>
+
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
@@ -372,6 +374,13 @@ __global__ void axpy_kernel(float* __restrict__ y, const float* __restrict__ x, 
   if (idx < n) y[idx] += x[idx] * a;
 }
 
+__global__ void narrow_kernel(const float* __restrict__ x, int ldx, int rows, int cols, __nv_bfloat16* __restrict__ y) {
+  const std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= std::size_t(rows) * cols) return;
+  const std::size_t r = idx / std::size_t(cols), c = idx % std::size_t(cols);
+  y[idx] = __float2bfloat16_rn(x[r * std::size_t(ldx) + c]);
+}
+
 }  // namespace
 
 void frame_reflect(const float* pcm, int samples, int frames, int hop, int n_fft, float* out, cudaStream_t stream) {
@@ -588,6 +597,13 @@ void cfg_step(float* xt, const float* g, int n, const float* std_c, const float*
 void axpy(float* y, const float* x, std::size_t n, float a, cudaStream_t stream) {
   if (n == 0) return;
   axpy_kernel<<<blocks_for(n), k_threads, 0, stream>>>(y, x, n, a);
+  launched();
+}
+
+void narrow(const float* x, int ldx, int rows, int cols, std::uint16_t* y, cudaStream_t stream) {
+  require(rows > 0 && cols > 0 && ldx >= cols, "narrow needs rows, cols > 0 and ldx >= cols");
+  const std::size_t n = std::size_t(rows) * cols;
+  narrow_kernel<<<blocks_for(n), k_threads, 0, stream>>>(x, ldx, rows, cols, reinterpret_cast<__nv_bfloat16*>(y));
   launched();
 }
 

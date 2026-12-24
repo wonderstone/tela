@@ -1,7 +1,7 @@
 // SoulX-Singer parity against the FP32 PyTorch reference (CPU, TF32 off) written by tools/dump_soulxsinger_parity.py:
 // test_soulxsinger_parity [--rmvpe <models/soulxsinger/rmvpe> --ref <soulxsinger_ref.safetensors>]
 //                         [--svc <models/soulxsinger> --svc-ref <svc_ref.safetensors>] [--bench-seconds 30]
-//                         [--out-wav converted.wav]
+//                         [--out-wav converted.wav] [--dtype fp32|bf16]
 // rmvpe: mel 60 dB, salience 50 dB (on the reference mel), f0 voicing / cents, each bar isolating its stage.
 // svc: every stage of SoulXSingerSVC.infer fed the reference's own input (prompt mel, Whisper features and rows,
 // F0 bins, content + F0 features, cond_emb, the conditioned and CFG diff_estimator calls, the 32-step sampler from the
@@ -49,9 +49,17 @@ constexpr double k_sample_db = 30.0;
 constexpr double k_vocoder_db = 40.0;
 constexpr double k_segment_db = 20.0;
 
+// --dtype bf16 (BF16 DiT / vocoder weights, BF16-rounded GEMM activations): provisional bars for the stages it touches,
+// to be calibrated on the first RTX 3090 run. The FP32 front end (mel, Whisper, F0, features, cond_emb) keeps its bars.
+constexpr double k_bf16_estimate_db = 30.0;
+constexpr double k_bf16_sample_db = 20.0;
+constexpr double k_bf16_vocoder_db = 25.0;
+constexpr double k_bf16_segment_db = 10.0;
+
 struct Args {
   fs::path rmvpe, ref, svc, svc_ref, out_wav;
   double bench_seconds = 0.0;
+  sx::Storage storage = sx::Storage::f32;
 };
 
 Args parse(int argc, char** argv) {
@@ -68,7 +76,10 @@ Args parse(int argc, char** argv) {
     else if (flag == "--svc-ref") a.svc_ref = next();
     else if (flag == "--bench-seconds") a.bench_seconds = std::stod(next());
     else if (flag == "--out-wav") a.out_wav = next();
-    else throw std::runtime_error("unknown flag " + flag);
+    else if (flag == "--dtype") {
+      const std::string v = next();
+      if (!sx::parse_storage(v, a.storage)) throw std::runtime_error("--dtype must be fp32 or bf16, got " + v);
+    } else throw std::runtime_error("unknown flag " + flag);
   }
   if (a.rmvpe.empty()) a.rmvpe = h3::os::env_var("SOULXSINGER_RMVPE_DIR");
   if (a.ref.empty()) a.ref = h3::os::env_var("SOULXSINGER_REF");
@@ -213,10 +224,15 @@ std::vector<float> head_rows(const std::vector<float>& v, std::size_t width, std
 bool run_svc(const Args& args) {
   sx::Svc svc;
   auto t0 = std::chrono::steady_clock::now();
-  svc.load(args.svc);
+  svc.load(args.svc, args.storage);
+  const bool b16 = args.storage == sx::Storage::bf16;
+  const double estimate_db = b16 ? k_bf16_estimate_db : k_estimate_db;
+  const double sample_db = b16 ? k_bf16_sample_db : k_sample_db;
+  const double vocoder_db = b16 ? k_bf16_vocoder_db : k_vocoder_db;
+  const double segment_db = b16 ? k_bf16_segment_db : k_segment_db;
   const sx::SvcConfig& c = svc.config();
-  std::printf("  svc load_ms=%.1f weights_mib=%.1f (dit %.1f, vocoder %.1f, whisper %.1f, rmvpe %.1f)\n", ms_since(t0),
-              svc.weights_bytes() / 1048576.0, svc.dit().weights_bytes() / 1048576.0,
+  std::printf("  svc dtype=%s load_ms=%.1f weights_mib=%.1f (dit %.1f, vocoder %.1f, whisper %.1f, rmvpe %.1f)\n",
+              sx::storage_name(args.storage), ms_since(t0), svc.weights_bytes() / 1048576.0, svc.dit().weights_bytes() / 1048576.0,
               svc.vocoder().weights_bytes() / 1048576.0, svc.whisper().weights_bytes() / 1048576.0,
               svc.rmvpe().weights_bytes() / 1048576.0);
 
@@ -281,17 +297,17 @@ bool run_svc(const Args& args) {
   seg.noise = noise;
   ok &= compare("features", svc.features(seg), features, k_features_db);
   ok &= compare("cond_emb", svc.dit().embed(features), cond, k_cond_db);
-  ok &= compare("dit.cond", svc.dit().estimate(est_x, t, cond), est_out, k_estimate_db);
-  ok &= compare("dit.uncond", svc.dit().estimate(est_ux, t, {}), est_uout, k_estimate_db);
+  ok &= compare("dit.cond", svc.dit().estimate(est_x, t, cond), est_out, estimate_db);
+  ok &= compare("dit.uncond", svc.dit().estimate(est_ux, t, {}), est_uout, estimate_db);
   t0 = std::chrono::steady_clock::now();
   const std::vector<float> sampled = svc.dit().sample(prompt_mel, features, noise, steps, cfg);
   const double sample_ms = ms_since(t0);
-  ok &= compare("dit.sample", sampled, mel_out, k_sample_db);
-  ok &= compare("vocoder", svc.vocoder().decode(mel_out), vocoder_out, k_vocoder_db);
+  ok &= compare("dit.sample", sampled, mel_out, sample_db);
+  ok &= compare("vocoder", svc.vocoder().decode(mel_out), vocoder_out, vocoder_db);
   t0 = std::chrono::steady_clock::now();
   const std::vector<float> converted = svc.segment(seg);
   const double segment_ms = ms_since(t0);
-  ok &= compare("segment", converted, audio_ref, k_segment_db);
+  ok &= compare("segment", converted, audio_ref, segment_db);
   const double seconds = double(target.size()) / c.sample_rate;
   std::printf("  timing sample_ms=%.1f segment_ms=%.1f rtf=%.4f dit_workspace_mib=%.1f\n", sample_ms, segment_ms,
               segment_ms / 1000.0 / seconds, svc.dit().workspace_bytes() / 1048576.0);

@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
@@ -54,9 +55,9 @@ struct Block {
   const float* dw_b = nullptr;
   const float* ln_w = nullptr;
   const float* ln_b = nullptr;
-  const float* w1 = nullptr;  // [ffn, dim]
+  nn::Weight w1;  // [ffn, dim]
   const float* b1 = nullptr;
-  const float* w2 = nullptr;  // [dim, ffn]
+  nn::Weight w2;  // [dim, ffn]
   const float* b2 = nullptr;
   const float* gamma = nullptr;
 };
@@ -87,6 +88,7 @@ std::vector<float> irfft_basis(const std::vector<float>& window) {
 struct Vocoder::Impl {
   VocoderConfig cfg;
   bool loaded = false;
+  Storage storage = Storage::f32;
   cudaStream_t stream = nullptr;
 
   Arena params;
@@ -114,6 +116,7 @@ struct Vocoder::Impl {
   float* spec = nullptr;
   float* frames = nullptr;
   float* audio = nullptr;
+  std::uint16_t* narrow = nullptr;  // BF16 GEMM operand [count, max(ffn, dim)], bf16 storage only
 
   int bins() const { return cfg.n_fft / 2 + 1; }
   void check_names(const Safetensors& sf) const;
@@ -142,6 +145,7 @@ void Vocoder::Impl::load_params(const Safetensors& sf) {
   auto t = [&](const std::string& name, const Shape& shape) -> const TensorView& {
     return nn::tensor(sf, k_scope, name, shape);
   };
+  const bool b16 = storage == Storage::bf16;
   nn::Staging s(k_scope);
   s.whole(t("backbone.embed.weight", {D, cfg.mels, k_kernel}), &embed_w);
   s.whole(t("backbone.embed.bias", {D}), &embed_b);
@@ -155,9 +159,9 @@ void Vocoder::Impl::load_params(const Safetensors& sf) {
     s.whole(t(p + "dwconv.bias", {D}), &b.dw_b);
     s.whole(t(p + "norm.weight", {D}), &b.ln_w);
     s.whole(t(p + "norm.bias", {D}), &b.ln_b);
-    s.whole(t(p + "pwconv1.weight", {F, D}), &b.w1);
+    s.whole(t(p + "pwconv1.weight", {F, D}), &b.w1, b16);
     s.whole(t(p + "pwconv1.bias", {F}), &b.b1);
-    s.whole(t(p + "pwconv2.weight", {D, F}), &b.w2);
+    s.whole(t(p + "pwconv2.weight", {D, F}), &b.w2, b16);
     s.whole(t(p + "pwconv2.bias", {D}), &b.b2);
     s.whole(t(p + "gamma", {D}), &b.gamma);
   }
@@ -182,6 +186,7 @@ void Vocoder::Impl::plan(int count) {
                                                std::to_string(k_max_frames) + "]");
   if (count <= planned_frames) return;
   const std::size_t r = std::size_t(count), D = std::size_t(cfg.dim), two_bins = 2 * std::size_t(bins());
+  const std::size_t narrow_elems = storage == Storage::bf16 ? r * std::max(D, std::size_t(cfg.ffn)) : 0;
   auto layout = [&](Bump& b) {
     mel = b.alloc<float>(r * cfg.mels);
     col = b.alloc<float>(r * cfg.mels * k_kernel);
@@ -192,12 +197,15 @@ void Vocoder::Impl::plan(int count) {
     spec = b.alloc<float>(r * two_bins);
     frames = b.alloc<float>(r * cfg.n_fft);
     audio = b.alloc<float>(r * cfg.hop);
+    if (narrow_elems) narrow = b.alloc<std::uint16_t>(narrow_elems);
   };
   Bump m = Bump::measure();
   layout(m);
   work.resize(m.bytes());
   Bump b = Bump::over(work.at(0), work.capacity());
   layout(b);
+  gemm.narrow = narrow_elems ? narrow : nullptr;
+  gemm.narrow_elems = narrow_elems;
   planned_frames = count;
 }
 
@@ -235,9 +243,10 @@ Vocoder::~Vocoder() = default;
 Vocoder::Vocoder(Vocoder&&) noexcept = default;
 Vocoder& Vocoder::operator=(Vocoder&&) noexcept = default;
 
-void Vocoder::load(const std::filesystem::path& path) {
+void Vocoder::load(const std::filesystem::path& path, Storage storage) {
   release();
   Impl& m = *impl_;
+  m.storage = storage;
   const nn::Files files = nn::component(path, k_scope);
   m.cfg = read_config(files.config);
   const Safetensors sf(files.weights);
@@ -253,9 +262,13 @@ void Vocoder::release() {
   m.work.release();
   m.blocks.clear();
   m.planned_frames = 0;
+  m.narrow = nullptr;
+  m.gemm.narrow = nullptr;
+  m.gemm.narrow_elems = 0;
 }
 
 bool Vocoder::loaded() const noexcept { return impl_ && impl_->loaded; }
+Storage Vocoder::storage() const noexcept { return impl_->storage; }
 const VocoderConfig& Vocoder::config() const noexcept { return impl_->cfg; }
 std::size_t Vocoder::weights_bytes() const noexcept { return impl_->params.capacity(); }
 std::size_t Vocoder::workspace_bytes() const noexcept { return impl_->work.capacity(); }

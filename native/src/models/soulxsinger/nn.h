@@ -29,16 +29,25 @@ struct Files {
 };
 Files component(const std::filesystem::path& path, const std::string& scope);
 
+// A GEMM weight on the device: FP32, or BF16 bits when bf16 (Gemm::linear then narrows x and runs on tensor cores).
+struct Weight {
+  const void* data = nullptr;
+  bool bf16 = false;
+};
+
 // Device blocks filled from mapped F32 tensors or host vectors, all packed into one Arena with a trailing workspace.
+// A Weight block may be stored as BF16: its F32 sources are rounded to nearest even on the host at upload.
 class Staging {
  public:
   explicit Staging(std::string scope) : scope_(std::move(scope)) {}
 
   int block(std::size_t floats, const float** target);
+  int block(std::size_t elems, Weight* target, bool bf16);
   void fill(int block, std::size_t offset, const TensorView& view);
   void fill(int block, std::size_t offset, std::vector<float> host);
   // One whole tensor as its own block.
   void whole(const TensorView& view, const float** target);
+  void whole(const TensorView& view, Weight* target, bool bf16);
 
   void upload(Arena& params, std::size_t workspace_bytes, void** workspace, cudaStream_t stream);
 
@@ -46,6 +55,8 @@ class Staging {
   struct Block {
     std::size_t floats = 0;
     const float** target = nullptr;
+    Weight* weight = nullptr;
+    bool bf16 = false;
   };
   struct Piece {
     int block = 0;
@@ -64,9 +75,14 @@ struct Gemm {
   void* workspace = nullptr;
   std::size_t workspace_bytes = 0;
   cudaStream_t stream = nullptr;
+  std::uint16_t* narrow = nullptr;  // BF16 copy of x for BF16 weights: at least m * k elements
+  std::size_t narrow_elems = 0;
 
   // y[m, n] = alpha * x[m, k] . w[n, k]^T + beta * y (nn.Linear weight layout), row-major with leading dims in floats.
   void linear(const float* x, int ldx, const float* w, int ldw, int m, int n, int k, float* y, int ldy,
+              float beta = 0.0f, float alpha = 1.0f) const;
+  // The same with a Weight; a BF16 one narrows x into `narrow` and accumulates in FP32 (ldw in elements).
+  void linear(const float* x, int ldx, const Weight& w, int ldw, int m, int n, int k, float* y, int ldy,
               float beta = 0.0f, float alpha = 1.0f) const;
   // y[m, n] = alpha * x[m, k] . w[k, n] + beta * y.
   void plain(const float* x, int ldx, const float* w, int ldw, int m, int n, int k, float* y, int ldy,
