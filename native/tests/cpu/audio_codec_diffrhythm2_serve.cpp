@@ -1,4 +1,5 @@
 // The DiffRhythm 2 service contract without a GPU: /generate request parsing (fail-closed with no lyrics frontend),
+// allow-root containment, the duration cap and block trim, the conditioning-file reader, the DiT / vocoder handoff,
 // the -1 dBFS ceiling through the base64 WAV reply, and the resident -> yielded -> lazily reloaded lifecycle that
 // /health and /yield expose, including a yield that waits for the song in flight.
 #include "check.h"
@@ -10,9 +11,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <numbers>
 #include <string>
 #include <thread>
@@ -113,6 +117,244 @@ void check_parse(const fs::path& tmp) {
   expect_reject(outside, rooted, "outside the allowed roots", "output outside the roots");
   json inside = base_body(tmp / "allowed" / "x.wav");
   dr2::parse_request(inside, rooted);
+}
+
+void expect_error(auto&& call, const std::string& needle, const std::string& label) {
+  const std::string err = check::error_of(call);
+  check::require(!err.empty(), label + ": expected an error");
+  check::require(err.find(needle) != std::string::npos, label + ": expected '" + needle + "' in '" + err + "'");
+}
+
+json cond_body(const fs::path& cond, const fs::path& out) {
+  return {{"cond_path", cond.string()}, {"output_path", out.string()}};
+}
+
+// Blocker 1: native component containment, no backslash-as-separator on POSIX, no dangling or escaping links.
+void check_paths(const fs::path& tmp) {
+  const fs::path root = tmp / "root", outside = tmp / "outside";
+  fs::create_directories(root / "sub");
+  fs::create_directories(outside);
+  dr2::Limits lim;
+  lim.allowed_roots = {root.string()};
+  check::require(dr2::parse_request(base_body(root / "sub" / "a.wav"), lim).out.filename() == "a.wav",
+                 "an output under the root is accepted");
+  expect_reject(base_body(tmp / "root2" / "a.wav"), lim, "outside the allowed roots", "sibling sharing the prefix");
+  expect_reject(base_body(tmp / "a.wav"), lim, "outside the allowed roots", "output in the root's parent");
+#ifndef _WIN32
+  // A POSIX name may hold a literal backslash: "root\evil.wav" is a sibling of root, not a child.
+  expect_reject(base_body(tmp / "root\\evil.wav"), lim, "outside the allowed roots", "backslash sibling output");
+  { std::ofstream(tmp / "root\\c.safetensors") << "x"; }
+  expect_reject(cond_body(tmp / "root\\c.safetensors", root / "a.wav"), lim, "outside the allowed roots",
+                "backslash sibling cond_path");
+#endif
+  std::error_code ec;
+  fs::create_symlink(outside / "absent.wav", root / "dangling.wav", ec);
+  if (ec) return;  // creating links needs a privilege on some Windows hosts
+  expect_reject(base_body(root / "dangling.wav"), lim, "link, reparse point", "dangling output link to outside");
+  fs::create_directory_symlink(outside, root / "dirlink");
+  expect_reject(base_body(root / "dirlink" / "a.wav"), lim, "outside the allowed roots", "linked folder to outside");
+  fs::create_directory_symlink(outside / "missing", root / "deadlink");
+  expect_reject(base_body(root / "deadlink" / "a.wav"), lim, "link, reparse point", "dangling folder link");
+  { std::ofstream(outside / "c.safetensors") << "x"; }
+  fs::create_symlink(outside / "c.safetensors", root / "c.safetensors");
+  expect_reject(cond_body(root / "c.safetensors", root / "a.wav"), lim, "outside the allowed roots",
+                "cond_path link to outside");
+  { std::ofstream(root / "sub" / "real.wav") << "x"; }
+  fs::create_symlink(root / "sub" / "real.wav", root / "alias.wav");
+  check::require(dr2::parse_request(base_body(root / "alias.wav"), lim).out.filename() == "real.wav",
+                 "a link resolving inside the root is accepted as its target");
+  // A link planted after parsing is caught by the re-check the backend runs before opening.
+  const dr2::Request late = dr2::parse_request(base_body(root / "late" / "a.wav"), lim);
+  fs::create_directory_symlink(outside, root / "late");
+  expect_error([&] { dr2::detail::confine(late.out, "'output_path'", lim.allowed_roots); }, "outside the allowed roots",
+               "link planted between parse and write");
+}
+
+// Blocker 2: the configured cap is validated, and the DiT's block round-up is trimmed before decoding.
+void check_duration(const fs::path& tmp) {
+  for (const double bad : {0.0, -1.0, 600.5, 1e300, std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()})
+    expect_error([&] { dr2::check_max_duration(bad); }, "max duration must be in", "max duration " +
+                 std::to_string(bad));
+  dr2::check_max_duration(600.0);
+  dr2::Limits huge;
+  huge.max_duration_s = 1e300;
+  expect_reject(base_body(tmp / "x.wav"), huge, "max duration must be in", "a 1e300 s cap never reaches int()");
+
+  dr2::Limits lim;
+  lim.max_duration_s = 4.2;
+  const dr2::Request r = dr2::parse_request(base_body(tmp / "x.wav"), lim);
+  check::require(r.max_frames == 21, "a 4.2 s cap accepts 21 latent frames");
+  constexpr int mel = 64;
+  std::vector<float> latent(static_cast<std::size_t>(30 * mel));  // three 10-frame blocks, as the DiT samples
+  for (std::size_t i = 0; i < latent.size(); ++i) latent[i] = float(i);
+  const int frames = dr2::fit_latent(latent, mel, r.max_frames);
+  check::require(frames == 21 && latent.size() == static_cast<std::size_t>(21 * mel), "trimmed to 21 frames");
+  check::require(latent[static_cast<std::size_t>(20 * mel)] == float(20 * mel) && latent.back() == float(21 * mel - 1),
+                 "trim keeps the frame-major prefix");
+  std::vector<float> early(static_cast<std::size_t>(10 * mel));
+  check::require(dr2::fit_latent(early, mel, 21) == 10 && early.size() == static_cast<std::size_t>(10 * mel),
+                 "an early end is left as is");
+  std::vector<float> ragged(static_cast<std::size_t>(mel + 1));
+  expect_error([&] { dr2::fit_latent(ragged, mel, 21); }, "whole number of frames", "ragged latent");
+}
+
+// Blocker 3: raw lyrics / style fields are refused even next to valid arrays or a cond_path.
+void check_raw_fields(const fs::path& tmp) {
+  dr2::Limits lim;
+  const fs::path out = tmp / "song.wav";
+  for (const char* key : {"lyrics", "lyric", "style_text", "style_prompt", "style_audio", "style_audio_path", "prompt"}) {
+    json with_arrays = base_body(out);
+    with_arrays[key] = "x";
+    expect_reject(with_arrays, lim, "no lyrics/style frontend", std::string("arrays + ") + key);
+    json with_cond = cond_body(tmp / "cond.safetensors", out);
+    with_cond[key] = "x";
+    expect_reject(with_cond, lim, "no lyrics/style frontend", std::string("cond_path + ") + key);
+  }
+}
+
+// Blocker 4: -1.0 dBFS is the highest ceiling a caller may ask for.
+void check_peak_ceiling(const fs::path& tmp) {
+  dr2::Limits lim;
+  for (const double ok : {-1.0, -6.0, -24.0}) {
+    json body = base_body(tmp / "x.wav");
+    body["peak_dbfs"] = ok;
+    check::require(dr2::parse_request(body, lim).peak_dbfs == ok, "peak_dbfs " + std::to_string(ok) + " accepted");
+  }
+  for (const double bad : {-0.99, -0.5, 0.0}) {
+    json body = base_body(tmp / "x.wav");
+    body["peak_dbfs"] = bad;
+    expect_reject(body, lim, "'peak_dbfs' must be in", "peak_dbfs " + std::to_string(bad) + " above the ceiling");
+  }
+}
+
+struct Entry {
+  std::string name, dtype;
+  std::vector<std::int64_t> shape;
+  std::vector<std::uint8_t> bytes;
+};
+
+template <class T>
+std::vector<std::uint8_t> raw(const std::vector<T>& v) {
+  std::vector<std::uint8_t> out(v.size() * sizeof(T));
+  if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
+  return out;
+}
+
+// A safetensors file whose data section starts with `pad` filler bytes, so tensor offsets can be odd.
+void write_st(const fs::path& path, const std::vector<Entry>& entries, std::size_t pad) {
+  json header = json::object();
+  std::vector<std::uint8_t> data(pad, 0);
+  for (const Entry& e : entries) {
+    header[e.name] = {{"dtype", e.dtype}, {"shape", e.shape}, {"data_offsets", {data.size(), data.size() + e.bytes.size()}}};
+    data.insert(data.end(), e.bytes.begin(), e.bytes.end());
+  }
+  const std::string text = header.dump();
+  const std::uint64_t n = text.size();
+  std::ofstream f(path, std::ios::binary);
+  f.write(reinterpret_cast<const char*>(&n), 8);
+  f.write(text.data(), static_cast<std::streamsize>(text.size()));
+  f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+// Blocker 5: conditioning file cap, dtype / count before allocation, alignment-free reads; inline FP32 range.
+void check_cond(const fs::path& tmp) {
+  dr2::Limits lim;
+  lim.max_tokens = 8;
+  std::vector<std::int32_t> ids;
+  std::vector<float> style;
+  const auto read = [&](const fs::path& p) { dr2::read_cond(p, lim, ids, style); };
+  const std::vector<std::int32_t> text = {500, 12, 34, 512};
+  const Entry text_i32{"text_ids", "I32", {4}, raw(text)};
+  std::vector<float> f32(512);
+  for (std::size_t i = 0; i < f32.size(); ++i) f32[i] = 0.001f * float(i);
+
+  write_st(tmp / "f32.safetensors", {text_i32, {"style", "F32", {1, 512}, raw(f32)}}, 1);
+  read(tmp / "f32.safetensors");
+  check::require(ids == text && style == f32, "F32 conditioning at an odd data offset");
+
+  std::vector<std::uint16_t> h(512, 0x3C00);
+  h[1] = 0xC000;
+  h[2] = 0x3800;
+  h[3] = 0x0001;
+  write_st(tmp / "f16.safetensors",
+           {{"text_ids", "I64", {4}, raw(std::vector<std::int64_t>{500, 12, 34, 512})}, {"style", "F16", {512}, raw(h)}},
+           1);
+  read(tmp / "f16.safetensors");
+  check::require(ids == text && style[0] == 1.0f && style[1] == -2.0f && style[2] == 0.5f &&
+                     style[3] == std::ldexp(1.0f, -24),
+                 "I64 ids and F16 style (normal and subnormal) at odd offsets");
+  std::vector<std::uint16_t> bf(512, 0x3F80);
+  bf[1] = 0xC000;
+  bf[2] = 0x3F00;
+  write_st(tmp / "bf16.safetensors", {text_i32, {"style", "BF16", {512}, raw(bf)}}, 3);
+  read(tmp / "bf16.safetensors");
+  check::require(style[0] == 1.0f && style[1] == -2.0f && style[2] == 0.5f, "BF16 style at an odd offset");
+
+  const auto rejects = [&](const char* file, const std::vector<Entry>& entries, const std::string& needle) {
+    write_st(tmp / file, entries, 0);
+    expect_error([&] { read(tmp / file); }, needle, file);
+  };
+  rejects("i32_style.safetensors", {text_i32, {"style", "I32", {512}, raw(std::vector<std::int32_t>(512))}},
+          "must be F32/F16/BF16");
+  rejects("long_style.safetensors", {text_i32, {"style", "F32", {513}, raw(std::vector<float>(513))}},
+          "holds more than 512 elements");
+  rejects("short_style.safetensors", {text_i32, {"style", "F32", {511}, raw(std::vector<float>(511))}},
+          "must hold 512 floats");
+  rejects("huge_style.safetensors", {text_i32, {"style", "F32", {std::int64_t(1) << 40}, raw(f32)}},
+          "holds more than 512 elements");  // the claimed size is refused before any allocation
+  rejects("long_text.safetensors", {{"text_ids", "I32", {9}, raw(std::vector<std::int32_t>(9))},
+                                    {"style", "F32", {512}, raw(f32)}},
+          "holds more than 8 elements");
+  rejects("huge_text.safetensors", {{"text_ids", "I32", {std::int64_t(1) << 62}, raw(text)},
+                                    {"style", "F32", {512}, raw(f32)}},
+          "holds more than 8 elements");
+  rejects("f64_text.safetensors", {{"text_ids", "F64", {4}, raw(std::vector<double>(4))},
+                                   {"style", "F32", {512}, raw(f32)}},
+          "must be I32/I64");
+  rejects("short_bytes.safetensors", {text_i32, {"style", "F32", {512}, raw(std::vector<float>(511))}},
+          "data_offsets do not match");
+  rejects("negative_dim.safetensors", {text_i32, {"style", "F32", {-1}, raw(f32)}}, "negative or non-integer");
+  rejects("no_style.safetensors", {text_i32}, "must hold 'text_ids' and 'style'");
+  std::vector<float> nan_style = f32;
+  nan_style[7] = std::numeric_limits<float>::quiet_NaN();
+  rejects("nan_style.safetensors", {text_i32, {"style", "F32", {512}, raw(nan_style)}}, "non-finite");
+
+  const fs::path big = tmp / "big.safetensors";
+  { std::ofstream(big, std::ios::binary) << "x"; }
+  fs::resize_file(big, dr2::k_max_cond_bytes + 1);
+  expect_error([&] { read(big); }, "larger than the 64 MiB", "conditioning file over 64 MiB");
+  fs::remove(big);
+  fs::create_directories(tmp / "folder.safetensors");
+  expect_error([&] { read(tmp / "folder.safetensors"); }, "not a regular file", "folder as cond_path");
+  {
+    std::ofstream f(tmp / "long_header.safetensors", std::ios::binary);
+    const std::uint64_t n = std::uint64_t(1) << 21;
+    f.write(reinterpret_cast<const char*>(&n), 8);
+    f << "{}";
+  }
+  expect_error([&] { read(tmp / "long_header.safetensors"); }, "header past the file", "header length past the file");
+
+  // Inline style values are range-checked before narrowing double -> float.
+  json past_fp32 = base_body(tmp / "x.wav");
+  past_fp32["style_emb"][3] = 1e39;
+  expect_reject(past_fp32, dr2::Limits{}, "finite FP32", "style value past FLT_MAX");
+  past_fp32["style_emb"][3] = -1e300;
+  expect_reject(past_fp32, dr2::Limits{}, "finite FP32", "style value past -FLT_MAX");
+  json near_max = base_body(tmp / "x.wav");
+  near_max["style_emb"][3] = 3.0e38;
+  check::require(std::isfinite(dr2::parse_request(near_max, dr2::Limits{}).style[3]), "3e38 is a finite FP32");
+}
+
+// Blocker 6: a DiT / vocoder width mismatch fails at startup, and the decode handoff is size-checked.
+void check_channels() {
+  dr2::check_channels(64, 64);
+  expect_error([] { dr2::check_channels(64, 128); }, "does not match", "mel_dim 64 vs in_channels 128");
+  expect_error([] { dr2::check_channels(0, 0); }, "does not match", "zero width");
+  const std::vector<float> latent(static_cast<std::size_t>(20 * 64));
+  dr2::check_handoff(latent, 20, 64);
+  expect_error([&] { dr2::check_handoff(latent, 20, 128); }, "not 20 frames x 128", "vocoder wider than the latent");
+  expect_error([&] { dr2::check_handoff(latent, 21, 64); }, "not 21 frames x 64", "more frames than the latent");
 }
 
 void check_reply(const fs::path& tmp) {
@@ -232,8 +474,15 @@ void check_lifecycle() {
 int main() {
   return check::run("audio_codec_diffrhythm2_serve", [] {
     const fs::path tmp = fs::temp_directory_path() / "tela_diffrhythm2_serve_test";
+    fs::remove_all(tmp);  // a stale run's links would make the link cases skip
     fs::create_directories(tmp);
     check_parse(tmp);
+    check_paths(tmp);
+    check_duration(tmp);
+    check_raw_fields(tmp);
+    check_peak_ceiling(tmp);
+    check_cond(tmp);
+    check_channels();
     check_reply(tmp);
     check_lifecycle();
     fs::remove_all(tmp);

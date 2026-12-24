@@ -5,7 +5,6 @@
 #include "diffrhythm2_serve.h"
 
 #include "core/check.h"
-#include "core/safetensors.h"
 #include "diffrhythm2_service.h"
 #include "h3/diffrhythm2_dit.h"
 #include "h3/diffrhythm2_vocoder.h"
@@ -55,40 +54,6 @@ fs::path utf8_to_path(const std::string& raw) {
   return fs::path(std::u8string(reinterpret_cast<const char8_t*>(raw.data()), raw.size()));
 }
 
-// text_ids (I32 / I64) and style (any float dtype) from a conditioning safetensors, checked like the JSON arrays.
-void read_cond(const fs::path& path, const dr2::Limits& lim, std::vector<std::int32_t>& ids,
-               std::vector<float>& style) {
-  std::error_code ec;
-  if (!fs::is_regular_file(path, ec)) dr2::reject("'cond_path' " + path.string() + " is not a file");
-  const Safetensors sf(path);
-  if (!sf.has("text_ids") || !sf.has("style")) dr2::reject("'cond_path' must hold 'text_ids' and 'style' tensors");
-  const TensorView& v = sf.at("text_ids");
-  if (v.dtype != Dtype::i32 && v.dtype != Dtype::i64) dr2::reject("'cond_path' text_ids must be I32 or I64");
-  std::size_t count = 1;
-  for (const std::int64_t d : v.shape) count *= std::size_t(d);
-  if (count > std::size_t(lim.max_tokens)) dr2::reject("'cond_path' text_ids is longer than " +
-                                                       std::to_string(lim.max_tokens));
-  ids.resize(count);
-  for (std::size_t i = 0; i < count; ++i) {
-    std::int64_t id = 0;
-    if (v.dtype == Dtype::i32) {
-      std::int32_t x = 0;
-      std::memcpy(&x, v.data + i * 4, 4);
-      id = x;
-    } else {
-      std::memcpy(&id, v.data + i * 8, 8);
-    }
-    if (id < 0 || id > lim.max_token_id)
-      dr2::reject("'cond_path' text_ids value " + std::to_string(id) + " is out of range");
-    ids[i] = std::int32_t(id);
-  }
-  style = read_as<float>(sf, "style");
-  if (style.size() != std::size_t(lim.style_dim))
-    dr2::reject("'cond_path' style must hold " + std::to_string(lim.style_dim) + " floats");
-  for (const float x : style)
-    if (!std::isfinite(x)) dr2::reject("'cond_path' style holds a non-finite value");
-}
-
 class GpuBackend final : public dr2::Backend {
  public:
   GpuBackend(const Diffrhythm2ServeConfig& cfg, int device, fs::path dit_dir, fs::path vocoder_dir)
@@ -96,6 +61,8 @@ class GpuBackend final : public dr2::Backend {
     options_.storage = model::parse_storage(cfg.dtype);
     const model::DitConfig dc = model::load_dit_config(dit_dir_ / "config.json");
     const model::VocoderConfig vc = model::load_vocoder_config(vocoder_dir_ / "config.json");
+    dr2::check_channels(dc.mel_dim, vc.in_channels);  // before readiness: a mismatched pair never serves
+    dr2::check_max_duration(cfg.max_duration);
     limits_.style_dim = dc.cond_dim;
     limits_.max_token_id = dc.text_num_embeds;
     limits_.min_frames = vc.chunk_frames;
@@ -134,7 +101,8 @@ class GpuBackend final : public dr2::Backend {
     const auto sample_vram = [&] { peak_used_mb = std::max(peak_used_mb, query_vram(device_).used_mb()); };
     std::vector<std::int32_t> ids = r.token_ids;
     std::vector<float> style = r.style;
-    if (!r.cond_path.empty()) read_cond(r.cond_path, limits_, ids, style);
+    if (!r.cond_path.empty())
+      dr2::read_cond(dr2::detail::confine(r.cond_path, "'cond_path'", limits_.allowed_roots), limits_, ids, style);
 
     auto t0 = Clock::now();
     model::Song song;
@@ -150,16 +118,16 @@ class GpuBackend final : public dr2::Backend {
     sampling.cfg_strength = float(r.cfg);
     sampling.seed = r.seed;
     sampling.batched_cfg = r.batched_cfg;
-    const std::vector<float> latent = dit_.sample(sampling);
+    std::vector<float> latent = dit_.sample(sampling);
     const double dit_ms = ms_since(t0);
     sample_vram();
 
-    const int mel = dit_.config().mel_dim;
-    const int frames = int(latent.size() / std::size_t(mel));
+    const int frames = dr2::fit_latent(latent, dit_.config().mel_dim, r.max_frames);  // drop the block round-up
     if (frames < vocoder_.config().chunk_frames)
       throw std::runtime_error("diffrhythm2: the song ended after " + std::to_string(frames) +
                                " latent frames, shorter than one vocoder chunk (" +
                                std::to_string(vocoder_.config().chunk_frames) + ")");
+    dr2::check_handoff(latent, frames, vocoder_.config().in_channels);
     t0 = Clock::now();
     const std::vector<float> mono = vocoder_.decode(latent.data(), frames);
     const double vocoder_ms = ms_since(t0);
@@ -200,7 +168,9 @@ class GpuBackend final : public dr2::Backend {
   std::atomic<std::size_t> weights_bytes_{0};
 };
 
-void write_clip(const dr2::Request& r, const dr2::Clip& clip) {
+// Re-confines the output right before creating its folders and again before the open, so a link planted between
+// parsing and writing is refused.
+void write_clip(const dr2::Request& r, const dr2::Clip& clip, const std::vector<std::string>& roots) {
   audio_codec::AudioBuffer audio;
   audio.channels = clip.channels;
   audio.frames = int(clip.interleaved.size() / std::size_t(clip.channels));
@@ -209,8 +179,10 @@ void write_clip(const dr2::Request& r, const dr2::Clip& clip) {
   for (int i = 0; i < audio.frames; ++i)
     for (int ch = 0; ch < clip.channels; ++ch)
       audio.planar[std::size_t(ch) * audio.frames + i] = clip.interleaved[std::size_t(i) * clip.channels + ch];
-  if (r.out.has_parent_path()) fs::create_directories(r.out.parent_path());
-  audio_codec::write_audio(r.out, audio, r.float32_wav, r.mp3_kbps);
+  fs::path out = dr2::detail::confine(r.out, "'output_path'", roots);
+  if (out.has_parent_path()) fs::create_directories(out.parent_path());
+  out = dr2::detail::confine(out, "'output_path'", roots);
+  audio_codec::write_audio(out, audio, r.float32_wav, r.mp3_kbps);
 }
 
 }  // namespace
@@ -238,8 +210,7 @@ std::unique_ptr<Diffrhythm2Server, Diffrhythm2ServerDeleter> create_diffrhythm2_
     if (!fs::is_regular_file(dir / "config.json", ec) || !fs::is_regular_file(dir / "weights.safetensors", ec))
       throw std::runtime_error("serve --diffrhythm2: " + dir.string() + " needs config.json and weights.safetensors");
   }
-  if (!(cfg.max_duration > 0.0))
-    throw std::runtime_error("serve --diffrhythm2: --diffrhythm2-max-duration must be > 0");
+  dr2::check_max_duration(cfg.max_duration);  // --diffrhythm2-max-duration: finite, in (0, 600] s
   CUDA_CHECK(cudaSetDevice(device));
   auto srv = std::unique_ptr<Diffrhythm2Server, Diffrhythm2ServerDeleter>(new Diffrhythm2Server());
   srv->cfg = cfg;
@@ -323,7 +294,7 @@ nlohmann::json diffrhythm2_generate(Diffrhythm2Server& srv, const std::string& b
   const auto write_t0 = Clock::now();
   nlohmann::json reply = {{"ok", true}, {"model", dr2::k_model}};
   if (!request.out.empty()) {
-    write_clip(request, clip);
+    write_clip(request, clip, srv.backend->limits().allowed_roots);
     reply["out"] = request.out.string();
     reply["output_path"] = request.out.string();
   }

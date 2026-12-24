@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <mutex>
@@ -20,6 +21,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <cwctype>
+#endif
 
 namespace h3::cli::dr2 {
 
@@ -33,7 +37,9 @@ constexpr int k_min_steps = 2;                  // linspace(0, 1, steps) needs t
 constexpr int k_max_steps = 200;
 constexpr double k_max_cfg = 20.0;
 constexpr double k_min_peak_dbfs = -24.0;
+constexpr double k_max_peak_dbfs = -1.0;  // the served ceiling: a caller may ask for more headroom, never less
 constexpr double k_default_peak_dbfs = -1.0;
+constexpr double k_max_supported_duration_s = 600.0;  // 3000 latent frames: far inside int and the DiT's frame cap
 
 // What the loaded checkpoint and the server flags allow; the backend fills it from config.json at startup.
 struct Limits {
@@ -63,6 +69,39 @@ struct Request {
 };
 
 [[noreturn]] inline void reject(const std::string& why) { throw std::invalid_argument("diffrhythm2: " + why); }
+
+// The configured duration cap, checked at startup so int(max_duration_s * k_frame_rate) can never overflow.
+inline void check_max_duration(double seconds) {
+  if (!std::isfinite(seconds) || seconds <= 0.0 || seconds > k_max_supported_duration_s)
+    throw std::runtime_error("diffrhythm2: max duration must be in (0, " + std::to_string(k_max_supported_duration_s) +
+                             "] s, got " + std::to_string(seconds));
+}
+
+// The DiT's latent width must be what the vocoder reads, or decode indexes past the latent buffer.
+inline void check_channels(int dit_mel_dim, int vocoder_in_channels) {
+  if (dit_mel_dim <= 0 || dit_mel_dim != vocoder_in_channels)
+    throw std::runtime_error("diffrhythm2: DiT mel_dim " + std::to_string(dit_mel_dim) + " does not match vocoder " +
+                             "in_channels " + std::to_string(vocoder_in_channels));
+}
+
+// The sampler's frame-major [frames, channels] latent cut to the request's frame budget (the DiT samples whole blocks,
+// so it can run past max_frames); returns the frame count left.
+inline int fit_latent(std::vector<float>& latent, int channels, int max_frames) {
+  if (channels <= 0 || max_frames <= 0) throw std::runtime_error("diffrhythm2: fit_latent needs positive sizes");
+  const std::size_t width = static_cast<std::size_t>(channels);
+  if (latent.size() % width != 0) throw std::runtime_error("diffrhythm2: the latent is not a whole number of frames");
+  const std::size_t frames = std::min(latent.size() / width, static_cast<std::size_t>(max_frames));
+  latent.resize(frames * width);
+  return static_cast<int>(frames);
+}
+
+// The vocoder handoff: decode reads exactly frames * in_channels floats.
+inline void check_handoff(const std::vector<float>& latent, int frames, int vocoder_in_channels) {
+  if (frames <= 0 || vocoder_in_channels <= 0 ||
+      latent.size() != static_cast<std::size_t>(frames) * static_cast<std::size_t>(vocoder_in_channels))
+    throw std::runtime_error("diffrhythm2: latent holds " + std::to_string(latent.size()) + " floats, not " +
+                             std::to_string(frames) + " frames x " + std::to_string(vocoder_in_channels) + " channels");
+}
 
 namespace detail {
 
@@ -124,20 +163,68 @@ inline bool boolean(const nlohmann::json* v, const char* key, bool fallback) {
   return v->get<bool>();
 }
 
-inline bool under_root(const fs::path& norm, const std::vector<std::string>& roots) {
-  if (roots.empty()) return true;
-  const std::string norm_l = lower(norm.string());
-  for (const std::string& raw_root : roots) {
-    std::error_code ec;
-    const fs::path canon = fs::weakly_canonical(utf8_path(raw_root), ec);
-    if (ec) continue;
-    std::string root_l = lower(canon.lexically_normal().string());
-    while (!root_l.empty() && (root_l.back() == '\\' || root_l.back() == '/')) root_l.pop_back();
-    if (norm_l.size() > root_l.size() && norm_l.compare(0, root_l.size(), root_l) == 0 &&
-        (norm_l[root_l.size()] == '\\' || norm_l[root_l.size()] == '/'))
-      return true;
+// One canonical path's components, without the empty name a trailing separator leaves.
+inline std::vector<fs::path> parts(const fs::path& p) {
+  std::vector<fs::path> out;
+  for (const fs::path& part : p)
+    if (!part.empty()) out.push_back(part);
+  return out;
+}
+
+// Exact native comparison of canonical names: both sides come from the filesystem itself (canonical resolves the
+// on-disk spelling), so a per-directory case-sensitive NTFS folder cannot alias a sibling. Only a Windows drive letter
+// is folded, since it carries no case on disk.
+inline bool same_part(const fs::path& a, const fs::path& b, bool drive) {
+#ifdef _WIN32
+  if (drive) {
+    std::wstring x = a.native(), y = b.native();
+    for (wchar_t& c : x) c = wchar_t(std::towlower(c));
+    for (wchar_t& c : y) c = wchar_t(std::towlower(c));
+    return x == y;
   }
-  return false;
+#else
+  (void)drive;
+#endif
+  return a.native() == b.native();
+}
+
+// Whether canonical `p` names something strictly below canonical `root`, compared component by component with the
+// platform's own separators (a POSIX name may hold a literal backslash).
+inline bool inside(const fs::path& p, const fs::path& root) {
+  const std::vector<fs::path> a = parts(p), r = parts(root);
+  if (a.size() <= r.size()) return false;
+  for (std::size_t i = 0; i < r.size(); ++i)
+    if (!same_part(a[i], r[i], i == 0 && root.has_root_name())) return false;
+  return true;
+}
+
+// weakly_canonical resolves every existing component, so a link or reparse point still present in its result is
+// dangling: the WAV writer (or create_directories) would follow it wherever it points. Rejects it, and special files.
+inline void no_links(const fs::path& norm, const std::string& name) {
+  fs::path prefix;
+  for (const fs::path& part : norm) {
+    prefix /= part;
+    std::error_code ec;
+    const fs::file_type type = fs::symlink_status(prefix, ec).type();
+    if (type == fs::file_type::not_found) return;  // nothing exists below a missing component
+    if (type != fs::file_type::directory && type != fs::file_type::regular)
+      reject(name + ": " + prefix.string() + " is a link, reparse point or special file");
+  }
+}
+
+// `p` resolved and, when roots are given, confined under one of them with no dangling link on the way. Parsing runs it
+// on the request and the backend runs it again right before each open.
+inline fs::path confine(const fs::path& p, const std::string& name, const std::vector<std::string>& roots) {
+  std::error_code ec;
+  const fs::path norm = fs::weakly_canonical(p, ec).lexically_normal();
+  if (ec) reject(name + ": invalid path " + p.string());
+  if (roots.empty()) return norm;
+  no_links(norm, name);
+  for (const std::string& raw_root : roots) {
+    const fs::path root = fs::canonical(utf8_path(raw_root), ec);
+    if (!ec && inside(norm, root)) return norm;
+  }
+  reject(name + " is outside the allowed roots");
 }
 
 // No NUL, UNC, alternate data stream or '..'; one of the extensions; under an allowed root when roots are given.
@@ -151,9 +238,7 @@ inline fs::path checked_path(const std::string& raw, const char* key, std::initi
   const fs::path p = utf8_path(raw);
   for (const auto& part : p)
     if (part == "..") reject(name + ": parent traversal '..' is rejected");
-  std::error_code ec;
-  const fs::path norm = fs::weakly_canonical(p, ec).lexically_normal();
-  if (ec) reject(name + ": invalid path " + raw);
+  const fs::path norm = confine(p, name, roots);
   const std::string ext = lower(norm.extension().string());
   bool known = false;
   std::string list;
@@ -162,9 +247,142 @@ inline fs::path checked_path(const std::string& raw, const char* key, std::initi
     list += (list.empty() ? "" : ", ") + std::string(e);
   }
   if (!known) reject(name + " must end in " + list);
-  if (!under_root(norm, roots)) reject(name + " is outside the allowed roots");
   return norm;
 }
+
+// ---- conditioning file ----
+
+inline float f16_value(std::uint16_t h) {
+  const bool negative = (h & 0x8000u) != 0;
+  const std::uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu;
+  float x = 0.0f;
+  if (exp == 0x1fu) x = mant ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+  else if (exp == 0) x = std::ldexp(float(mant), -24);
+  else x = std::ldexp(float(mant | 0x400u), int(exp) - 25);
+  return negative ? -x : x;
+}
+
+inline float bf16_value(std::uint16_t h) {
+  const std::uint32_t bits = std::uint32_t(h) << 16;
+  float x = 0.0f;
+  std::memcpy(&x, &bits, 4);
+  return x;
+}
+
+struct CondTensor {
+  std::string dtype;
+  std::size_t elem = 0, count = 0;
+  const char* data = nullptr;
+};
+
+// One header entry checked before anything is allocated: an allowed dtype, a shape of at most max_count elements and
+// data_offsets spanning exactly count * elem bytes inside the data section.
+inline CondTensor cond_tensor(const nlohmann::json& header, const std::string& key,
+                              std::initializer_list<std::pair<const char*, std::size_t>> dtypes, std::size_t max_count,
+                              const char* data, std::size_t data_bytes) {
+  const std::string name = "'cond_path' " + key;
+  const auto it = header.find(key);
+  if (it == header.end() || !it->is_object()) reject("'cond_path' must hold 'text_ids' and 'style' tensors");
+  const auto dt = it->find("dtype"), shape = it->find("shape"), offsets = it->find("data_offsets");
+  if (dt == it->end() || !dt->is_string() || shape == it->end() || !shape->is_array() || offsets == it->end() ||
+      !offsets->is_array() || offsets->size() != 2)
+    reject(name + " has a malformed header entry");
+  CondTensor t;
+  t.dtype = dt->get<std::string>();
+  std::string allowed;
+  for (const auto& [dtype, size] : dtypes) {
+    if (t.dtype == dtype) t.elem = size;
+    allowed += (allowed.empty() ? "" : "/") + std::string(dtype);
+  }
+  if (t.elem == 0) reject(name + " must be " + allowed + ", not " + t.dtype);
+  t.count = 1;
+  for (const nlohmann::json& d : *shape) {
+    if (!d.is_number_unsigned()) reject(name + " has a negative or non-integer dimension");
+    const std::uint64_t n = d.get<std::uint64_t>();
+    if (n != 0 && t.count > max_count / n) reject(name + " holds more than " + std::to_string(max_count) + " elements");
+    t.count *= static_cast<std::size_t>(n);
+  }
+  const nlohmann::json& b = (*offsets)[0];
+  const nlohmann::json& e = (*offsets)[1];
+  if (!b.is_number_unsigned() || !e.is_number_unsigned()) reject(name + " has malformed data_offsets");
+  const std::uint64_t begin = b.get<std::uint64_t>(), end = e.get<std::uint64_t>();
+  if (begin > end || end > data_bytes || end - begin != std::uint64_t(t.count) * t.elem)
+    reject(name + " data_offsets do not match its shape and dtype");
+  t.data = data + begin;
+  return t;
+}
+
+}  // namespace detail
+
+constexpr std::uintmax_t k_max_cond_bytes = 64ull * 1024 * 1024;
+constexpr std::uint64_t k_max_cond_header_bytes = 1ull << 20;
+
+// text_ids (I32 / I64) and style (F32 / F16 / BF16) from a conditioning safetensors, checked like the JSON arrays.
+// The file is size-capped before it is read, read once through one handle, and every tensor's dtype, element count and
+// byte span is checked before anything is allocated; elements are copied out byte-wise, so no offset alignment is
+// assumed.
+inline void read_cond(const std::filesystem::path& path, const Limits& lim, std::vector<std::int32_t>& ids,
+                      std::vector<float>& style) {
+  const std::string name = "'cond_path' " + path.string();
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) reject(name + " is not a regular file");
+  const std::uintmax_t size = std::filesystem::file_size(path, ec);
+  if (ec) reject(name + " cannot be sized");
+  if (size > k_max_cond_bytes) reject(name + " is larger than the 64 MiB conditioning cap");
+  if (size < 8) reject(name + " is not a safetensors file");
+  std::ifstream in(path, std::ios::binary);
+  if (!in) reject(name + " cannot be opened");
+  std::vector<char> bytes(static_cast<std::size_t>(size));
+  in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (in.gcount() != static_cast<std::streamsize>(bytes.size()) ||
+      in.peek() != std::ifstream::traits_type::eof())
+    reject(name + " changed size while it was read");
+
+  std::uint64_t header_bytes = 0;
+  std::memcpy(&header_bytes, bytes.data(), 8);
+  if (header_bytes > k_max_cond_header_bytes || header_bytes > bytes.size() - 8)
+    reject(name + " has a header past the file or the 1 MiB header cap");
+  const char* header_begin = bytes.data() + 8;
+  const char* data = header_begin + header_bytes;
+  const nlohmann::json header = nlohmann::json::parse(header_begin, data, nullptr, false);
+  if (header.is_discarded() || !header.is_object()) reject(name + " has an unreadable safetensors header");
+  const std::size_t data_bytes = bytes.size() - 8 - static_cast<std::size_t>(header_bytes);
+
+  const detail::CondTensor t = detail::cond_tensor(header, "text_ids", {{"I32", 4}, {"I64", 8}},
+                                                   static_cast<std::size_t>(lim.max_tokens), data, data_bytes);
+  const detail::CondTensor s = detail::cond_tensor(header, "style", {{"F32", 4}, {"F16", 2}, {"BF16", 2}},
+                                                   static_cast<std::size_t>(lim.style_dim), data, data_bytes);
+  if (s.count != static_cast<std::size_t>(lim.style_dim))
+    reject("'cond_path' style must hold " + std::to_string(lim.style_dim) + " floats");
+
+  ids.assign(t.count, 0);
+  for (std::size_t i = 0; i < t.count; ++i) {
+    std::int64_t id = 0;
+    if (t.elem == 4) {
+      std::int32_t x = 0;
+      std::memcpy(&x, t.data + i * 4, 4);
+      id = x;
+    } else {
+      std::memcpy(&id, t.data + i * 8, 8);
+    }
+    if (id < 0 || id > lim.max_token_id)
+      reject("'cond_path' text_ids value " + std::to_string(id) + " is out of range");
+    ids[i] = std::int32_t(id);
+  }
+  style.assign(s.count, 0.0f);
+  for (std::size_t i = 0; i < s.count; ++i) {
+    if (s.elem == 4) {
+      std::memcpy(&style[i], s.data + i * 4, 4);
+    } else {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, s.data + i * 2, 2);
+      style[i] = s.dtype == "F16" ? detail::f16_value(bits) : detail::bf16_value(bits);
+    }
+    if (!std::isfinite(style[i])) reject("'cond_path' style holds a non-finite value");
+  }
+}
+
+namespace detail {
 
 inline std::uint64_t pick_seed(const nlohmann::json* v) {
   if (v) {
@@ -183,8 +401,17 @@ inline std::uint64_t pick_seed(const nlohmann::json* v) {
 inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
   using detail::field;
   using detail::field_any;
+  check_max_duration(lim.max_duration_s);
   if (!j.is_object()) reject("request body must be a JSON object");
   Request r;
+
+  // The lyric G2P (espeak-ng + chn_eng_g2p) and the MuQ-MuLan style encoder are Python upstream; this server has
+  // neither, so raw lyrics or style input is refused before any conditioning source is chosen, even next to valid
+  // arrays or a cond_path, rather than being silently dropped.
+  if (field_any(j, {"lyrics", "lyric", "style_text", "style_prompt", "style_audio", "style_audio_path", "prompt"}))
+    reject("no lyrics/style frontend is configured on this server (no native G2P or MuQ-MuLan): send 'token_ids' "
+           "(g2p phone id + 1, structure tags 500..512) and 'style_emb' (float[" +
+           std::to_string(lim.style_dim) + "] MuQ-MuLan), or 'cond_path', and no raw lyrics/style fields");
 
   const nlohmann::json* tokens = field(j, "token_ids");
   const nlohmann::json* style = field_any(j, {"style_emb", "style_embedding"});
@@ -194,12 +421,6 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
     if (!cond->is_string()) reject("'cond_path' must be a path string");
     r.cond_path = detail::checked_path(cond->get<std::string>(), "cond_path", {".safetensors"}, lim.allowed_roots);
   } else if (!tokens || !style) {
-    // The lyric G2P (espeak-ng + chn_eng_g2p) and the MuQ-MuLan style encoder are Python upstream; this server has
-    // neither, so it refuses rather than inventing conditioning.
-    if (field_any(j, {"lyrics", "lyric", "style_text", "style_prompt", "style_audio_path", "prompt"}))
-      reject("no lyrics/style frontend is configured on this server (no native G2P or MuQ-MuLan): send 'token_ids' "
-             "(g2p phone id + 1, structure tags 500..512) and 'style_emb' (float[" +
-             std::to_string(lim.style_dim) + "] MuQ-MuLan), or 'cond_path'");
     reject(std::string("'") + (tokens ? "style_emb" : "token_ids") + "' is required (or 'cond_path')");
   } else {
     if (!tokens->is_array()) reject("'token_ids' must be an array of integers");
@@ -218,8 +439,13 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
       reject("'style_emb' must be an array of " + std::to_string(lim.style_dim) + " numbers");
     r.style.reserve(style->size());
     for (const nlohmann::json& x : *style) {
-      if (!x.is_number() || !std::isfinite(x.get<double>())) reject("'style_emb' must hold finite numbers only");
-      r.style.push_back(float(x.get<double>()));
+      if (!x.is_number()) reject("'style_emb' must hold finite numbers only");
+      const double v = x.get<double>();
+      if (!std::isfinite(v) || std::abs(v) > double(std::numeric_limits<float>::max()))
+        reject("'style_emb' must hold finite FP32 numbers only");
+      const float f = static_cast<float>(v);
+      if (!std::isfinite(f)) reject("'style_emb' must hold finite FP32 numbers only");
+      r.style.push_back(f);
     }
   }
 
@@ -262,7 +488,8 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
   if (r.out.empty() && !r.base64) reject("'output_path' (or 'out') is required unless \"response_format\": \"base64\"");
   r.float32_wav = detail::boolean(field(j, "float32_wav"), "float32_wav", false);
   r.mp3_kbps = detail::integer(field(j, "mp3_kbps"), "mp3_kbps", 32, 320, r.mp3_kbps);
-  r.peak_dbfs = detail::number(field(j, "peak_dbfs"), "peak_dbfs", k_min_peak_dbfs, 0.0, k_default_peak_dbfs);
+  r.peak_dbfs = detail::number(field(j, "peak_dbfs"), "peak_dbfs", k_min_peak_dbfs, k_max_peak_dbfs,
+                               k_default_peak_dbfs);
   return r;
 }
 

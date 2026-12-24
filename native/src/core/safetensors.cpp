@@ -172,6 +172,14 @@ const TensorView& require_elems(const Safetensors& file, std::string_view name, 
   return v;
 }
 
+// Element i of a tensor copied out byte-wise: safetensors data offsets carry no alignment guarantee.
+template <class T>
+T load_at(const std::byte* data, std::size_t i) {
+  T x;
+  std::memcpy(&x, data + i * sizeof(T), sizeof(T));
+  return x;
+}
+
 }
 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count) {
@@ -181,12 +189,10 @@ void read_into(const Safetensors& file, std::string_view name, float* dst, std::
     std::memcpy(dst, v.data, v.bytes);
   } else if (v.dtype == Dtype::f16) {
     require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __half2float(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __half2float(load_at<__half>(v.data, i));
   } else if (v.dtype == Dtype::bf16) {
     require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(load_at<__nv_bfloat16>(v.data, i));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for float read");
   }
@@ -199,12 +205,10 @@ void read_into(const Safetensors& file, std::string_view name, __half* dst, std:
     std::memcpy(dst, v.data, v.bytes);
   } else if (v.dtype == Dtype::f32) {
     require_elems(file, name, count, 4);
-    const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(load_at<float>(v.data, i));
   } else if (v.dtype == Dtype::bf16) {
     require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(__bfloat162float(src[i]));
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(__bfloat162float(load_at<__nv_bfloat16>(v.data, i)));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for fp16 read");
   }
@@ -217,12 +221,10 @@ void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* ds
     std::memcpy(dst, v.data, v.bytes);
   } else if (v.dtype == Dtype::f32) {
     require_elems(file, name, count, 4);
-    const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(load_at<float>(v.data, i));
   } else if (v.dtype == Dtype::f16) {
     require_elems(file, name, count, 2);
-    const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(src[i]));
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(load_at<__half>(v.data, i)));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for bf16 read");
   }
@@ -243,12 +245,10 @@ void read_view_into(const TensorView& v, std::string_view name, float* dst, std:
     std::memcpy(dst, v.data, v.bytes);
   } else if (v.dtype == Dtype::f16) {
     if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
-    const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __half2float(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __half2float(load_at<__half>(v.data, i));
   } else if (v.dtype == Dtype::bf16) {
     if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
-    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __bfloat162float(load_at<__nv_bfloat16>(v.data, i));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for float read");
   }
@@ -260,12 +260,10 @@ void read_view_into(const TensorView& v, std::string_view name, __half* dst, std
     std::memcpy(dst, v.data, v.bytes);
   } else if (v.dtype == Dtype::f32) {
     if (v.bytes != count * 4) throw std::runtime_error(std::string(name) + ": byte count mismatch");
-    const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(load_at<float>(v.data, i));
   } else if (v.dtype == Dtype::bf16) {
     if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
-    const auto* src = reinterpret_cast<const __nv_bfloat16*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(__bfloat162float(src[i]));
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2half_rn(__bfloat162float(load_at<__nv_bfloat16>(v.data, i)));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for fp16 read");
   }
@@ -277,12 +275,10 @@ void read_view_into(const TensorView& v, std::string_view name, __nv_bfloat16* d
     std::memcpy(dst, v.data, v.bytes);
   } else if (v.dtype == Dtype::f32) {
     if (v.bytes != count * 4) throw std::runtime_error(std::string(name) + ": byte count mismatch");
-    const auto* src = reinterpret_cast<const float*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(src[i]);
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(load_at<float>(v.data, i));
   } else if (v.dtype == Dtype::f16) {
     if (v.bytes != count * 2) throw std::runtime_error(std::string(name) + ": byte count mismatch");
-    const auto* src = reinterpret_cast<const __half*>(v.data);
-    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(src[i]));
+    for (std::size_t i = 0; i < count; ++i) dst[i] = __float2bfloat16_rn(__half2float(load_at<__half>(v.data, i)));
   } else {
     throw std::runtime_error(std::string(name) + ": unsupported dtype for bf16 read");
   }
