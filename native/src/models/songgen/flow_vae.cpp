@@ -99,7 +99,7 @@ std::vector<float> folded(const Safetensors& sf, const std::string& prefix, int 
 std::vector<float> linspace01(int steps) {
   const int n = steps + 1;
   const float step = 1.0f / float(steps);
-  std::vector<float> t(std::size_t(n));
+  std::vector<float> t(static_cast<std::size_t>(n));
   for (int i = 0; i < n; ++i) t[std::size_t(i)] = i < n / 2 ? step * float(i) : 1.0f - step * float(n - 1 - i);
   return t;
 }
@@ -739,7 +739,8 @@ DecodeResult decode_tracks(Flow& flow, Vae& vae, std::span<const std::int32_t> v
   // Tango.code2sound: tile (repeat) the codes to one window, then up to ov + a whole number of hops.
   int total = std::max(frames, win);
   if ((total - ov) % hop > 0) total = (total - ov + hop - 1) / hop * hop + ov;
-  std::vector<std::int32_t> tv(std::size_t(total)), tb(std::size_t(total));
+  std::vector<std::int32_t> tv(static_cast<std::size_t>(total));
+  std::vector<std::int32_t> tb(static_cast<std::size_t>(total));
   for (int i = 0; i < total; ++i) {
     tv[std::size_t(i)] = vocal[std::size_t(i % frames)];
     tb[std::size_t(i)] = bgm[std::size_t(i % frames)];
@@ -752,7 +753,7 @@ DecodeResult decode_tracks(Flow& flow, Vae& vae, std::span<const std::int32_t> v
   const std::int64_t win_samples = std::int64_t(win) * sr / 1000 * 40, hop_samples = std::int64_t(hop) * sr / 1000 * 40;
   const std::size_t ov_samples = std::size_t(win_samples - hop_samples);
   const int ac = vae.audio_channels();
-  std::vector<std::vector<float>> out(std::size_t(ac));
+  std::vector<std::vector<float>> out(static_cast<std::size_t>(ac));
   std::vector<float> prev;
   const double step = ov_samples > 1 ? 1.0 / double(ov_samples - 1) : 0.0;
   DecodeResult res;

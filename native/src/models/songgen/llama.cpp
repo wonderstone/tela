@@ -166,7 +166,7 @@ void Cache::release() {
 
 void Cache::mask(const unsigned char* valid_host, int rows, cudaStream_t stream) {
   if (rows <= 0 || length_ + rows > capacity_) fail("mask rows past the cache capacity");
-  std::vector<float> bias(std::size_t(rows));
+  std::vector<float> bias(static_cast<std::size_t>(rows));
   for (int r = 0; r < rows; ++r) bias[std::size_t(r)] = valid_host[r] ? 0.0f : -std::numeric_limits<float>::infinity();
   CUDA_CHECK(cudaMemcpyAsync(key_bias_ + length_, bias.data(), bias.size() * sizeof(float), cudaMemcpyHostToDevice,
                              stream));

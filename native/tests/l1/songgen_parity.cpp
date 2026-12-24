@@ -207,7 +207,7 @@ bool check_slot(lm::Model& model, const h3::Safetensors& ref, int b, int calls) 
     const std::string c = "call" + std::to_string(i);
     const std::vector<std::int64_t> ss = shape_of(ref, c + ".sequence");
     const std::vector<std::int32_t> seq = read_i32(ref, c + ".sequence");
-    std::vector<std::int32_t> col(std::size_t(depth));
+    std::vector<std::int32_t> col(static_cast<std::size_t>(depth));
     for (int k = 0; k < depth; ++k)
       col[std::size_t(k)] = seq[(std::size_t(b) * depth + k) * std::size_t(ss[2]) + std::size_t(ss[2] - 1)];
     columns.insert(columns.end(), col.begin(), col.end());
