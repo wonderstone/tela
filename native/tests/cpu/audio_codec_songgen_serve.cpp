@@ -275,12 +275,12 @@ void check_roots(const fs::path& tmp) {
   main_link["output_path"] = (allowed / "linked.wav").string();
   expect_reject(main_link, rooted, "outside the allowed roots", "dangling out-of-root main output link");
 
-  fs::create_symlink(outside / "nodir", allowed / "dlink");
+  fs::create_directory_symlink(outside / "nodir", allowed / "dlink");
   json via_dir = inside;
   via_dir["output_path"] = (allowed / "dlink" / "x.wav").string();
   expect_reject(via_dir, rooted, "dangling symbolic link", "dangling directory link above the output");
 
-  fs::create_symlink(allowed, tmp / "root_link");
+  fs::create_directory_symlink(allowed, tmp / "root_link");
   json via_root_link = inside;
   via_root_link["output_path"] = (tmp / "root_link" / "ok.wav").string();
   check::require(sg::parse_request(via_root_link, rooted).out == allowed_c / "ok.wav",
