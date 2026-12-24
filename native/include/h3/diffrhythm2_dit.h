@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace h3::diffrhythm2 {
@@ -34,6 +35,19 @@ DitConfig load_dit_config(const std::filesystem::path& config_json);
 
 enum class Branch : std::uint8_t { cond, uncond };
 
+// f32 keeps every layer FP32 on the GPU. bf16 / f16 round the transformer layers' weights to 16 bits at load (the
+// checkpoint is FP32) and widen one layer at a time into a shared FP32 slot, so the math stays FP32 on about half the
+// memory; the embeddings, time MLP and output head stay FP32 in every mode.
+enum class Storage : std::uint8_t { f32, bf16, f16 };
+
+struct LoadOptions {
+  Storage storage = Storage::f32;
+};
+
+const char* storage_name(Storage storage) noexcept;
+// "f32" | "fp32", "bf16", "f16" | "fp16"; anything else throws.
+Storage parse_storage(const std::string& text);
+
 struct Song {
   std::span<const std::int32_t> text;  // lyric ids (g2p phone id + 1, structure tags 500..512); may be empty
   std::span<const float> style;        // MuQ-MuLan embedding [cond_dim]
@@ -45,6 +59,7 @@ struct Sampling {
   float cfg_strength = 2.0f;
   std::span<const float> noise;  // [blocks, block_size, mel_dim] in draw order; empty draws seeded_noise(seed)
   std::uint64_t seed = 0;
+  bool batched_cfg = true;  // cond and uncond rows walk the stack together (each weight read once per step)
 };
 
 class Dit {
@@ -58,10 +73,11 @@ class Dit {
 
   // A dit directory (weights.safetensors + config.json) or a weights file next to its config.json. Accepts the
   // converted names and the upstream "transformer."-prefixed model.safetensors; the REPA projectors are not loaded.
-  void load(const std::filesystem::path& path);
+  void load(const std::filesystem::path& path, const LoadOptions& options = {});
   void release();
 
   bool loaded() const noexcept;
+  Storage storage() const noexcept;
   const DitConfig& config() const noexcept;
   std::size_t weights_bytes() const noexcept;
   std::size_t workspace_bytes() const noexcept;

@@ -65,6 +65,7 @@ std::string usage_text() {
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--key value ...]\n"
       "       tela serve --acemusic-flash --acemusic-model-dir <models> [--listen 127.0.0.1:18650] [--lm-f32-resident] [--dit-f32-resident] [--acemusic-allow-root <dir> ...] [--acemusic-max-duration 600] [--acemusic-no-preload]\n"
+      "       tela serve --diffrhythm2 --diffrhythm2-model-dir <dr2_tela> [--listen 127.0.0.1:18710] [--diffrhythm2-dtype f32|bf16|f16] [--diffrhythm2-dit <dir>] [--diffrhythm2-vocoder <dir>] [--diffrhythm2-allow-root <dir> ...] [--diffrhythm2-max-duration 600] [--diffrhythm2-no-preload]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -324,6 +325,7 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "model") {
       const std::string val = cur.need(key, eq);
       if (val == "acemusic-flash") cfg.acemusic.enabled = true;
+      else if (val == "diffrhythm2") cfg.diffrhythm2.enabled = true;
       else push_engine_opt(cfg.engine_options, key, val);
     } else if (key == "acemusic-model-dir") {
       cfg.acemusic.enabled = true;
@@ -341,6 +343,31 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "acemusic-no-preload") {
       cfg.acemusic.enabled = true;
       cfg.acemusic.preload = false;
+    } else if (key == "diffrhythm2") {
+      cfg.diffrhythm2.enabled = true;
+    } else if (key == "diffrhythm2-model-dir") {
+      cfg.diffrhythm2.enabled = true;
+      cfg.diffrhythm2.model_dir = cur.need(key, eq);
+    } else if (key == "diffrhythm2-dit") {
+      cfg.diffrhythm2.enabled = true;
+      cfg.diffrhythm2.dit_dir = cur.need(key, eq);
+    } else if (key == "diffrhythm2-vocoder") {
+      cfg.diffrhythm2.enabled = true;
+      cfg.diffrhythm2.vocoder_dir = cur.need(key, eq);
+    } else if (key == "diffrhythm2-dtype") {
+      cfg.diffrhythm2.enabled = true;
+      cfg.diffrhythm2.dtype = cur.need(key, eq);
+      if (cfg.diffrhythm2.dtype != "f32" && cfg.diffrhythm2.dtype != "bf16" && cfg.diffrhythm2.dtype != "f16")
+        usage("--diffrhythm2-dtype must be f32, bf16 or f16");
+    } else if (key == "diffrhythm2-max-duration") {
+      cfg.diffrhythm2.enabled = true;
+      cfg.diffrhythm2.max_duration = parse_flag_float(key, cur.need(key, eq));
+    } else if (key == "diffrhythm2-allow-root") {
+      cfg.diffrhythm2.enabled = true;
+      cfg.diffrhythm2.allowed_roots.push_back(cur.need(key, eq));
+    } else if (key == "diffrhythm2-no-preload") {
+      cfg.diffrhythm2.enabled = true;
+      cfg.diffrhythm2.preload = false;
     } else if (key == "yue2") {
       cfg.yue2.enabled = true;
     } else if (key == "yue2-model") {
@@ -366,6 +393,10 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
   if (cfg.acemusic.enabled && !port_set) cfg.port = cli::k_acemusic_port;
   if (cfg.acemusic.enabled && cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
     usage("serve --acemusic-flash binds loopback only (127.0.0.1), got '" + cfg.host + "'");
+  if (cfg.diffrhythm2.enabled && cfg.acemusic.enabled) usage("serve takes --diffrhythm2 or --acemusic-flash, not both");
+  if (cfg.diffrhythm2.enabled && !port_set) cfg.port = cli::k_diffrhythm2_port;
+  if (cfg.diffrhythm2.enabled && cfg.host != "127.0.0.1" && cli::ascii_lower(cfg.host) != "localhost")
+    usage("serve --diffrhythm2 binds loopback only (127.0.0.1), got '" + cfg.host + "'");
   return cfg;
 }
 

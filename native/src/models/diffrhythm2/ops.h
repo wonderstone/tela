@@ -32,6 +32,9 @@ void inputs(const float* x, const float* style, const float* time, int rows, int
 // out = layer_norm(x, no affine) * (1 + scale) + shift.
 void modulate(const float* x, const float* mod, int rows, int cols, float eps, float* out, cudaStream_t stream);
 
+// y = float(x) over n 16-bit weights: IEEE half when half, else BF16 (exact either way).
+void widen(const std::uint16_t* x, std::size_t n, bool half, float* y, cudaStream_t stream);
+
 // One Euler step on the CFG field: f = pred + (pred - null) * cfg (pred alone when null is null); x += dt * f.
 void euler(float* x, const float* pred, const float* null, float cfg, float dt, int n, cudaStream_t stream);
 

@@ -1,0 +1,45 @@
+{
+  "_comment": "Template for the resident DiffRhythm 2 service (h3 serve --diffrhythm2). Every sibling h3 serve mode answers POST /free with a full GPU release; this service also answers POST /yield. Paths are examples for Win3090.",
+  "service": "diffrhythm2",
+  "model": "diffrhythm2",
+  "port": 18710,
+  "bind": "127.0.0.1",
+  "launch": {
+    "exe": "native\\build\\h3.exe",
+    "args": [
+      "serve", "--diffrhythm2",
+      "--diffrhythm2-model-dir", "D:\\MusicModels\\dr2_tela",
+      "--diffrhythm2-dtype", "f32",
+      "--diffrhythm2-allow-root", "D:\\tela_out",
+      "--diffrhythm2-max-duration", "600",
+      "--listen", "127.0.0.1:18710"
+    ],
+    "lazy_args": ["--diffrhythm2-no-preload"]
+  },
+  "endpoints": {
+    "health": {"method": "GET", "path": "/health", "ready_field": "ready", "state_field": "state"},
+    "yield": {"method": "POST", "path": "/yield", "aliases": ["/free", "/v1/diffrhythm2/unload"], "body": {"peer": "<caller port>", "reason": "gpu lease"}},
+    "load": {"method": "POST", "path": "/v1/diffrhythm2/load"},
+    "generate": {"method": "POST", "path": "/generate", "aliases": ["/v1/audio/generations", "/v1/diffrhythm2/generate"]}
+  },
+  "defaults": {"steps": 16, "cfg_scale": 2.0, "duration_s": 210, "sample_rate": 48000, "peak_dbfs": -1.0, "fake_stereo": true},
+  "gpu_lease": {
+    "mode": "single_gpu_exclusive",
+    "device": 0,
+    "before_generate": "POST every peer_yields entry, then send the request (this service reloads lazily on it)",
+    "on_peer_request": "POST /yield (waits for a song in flight, then frees the DiT and vocoder)",
+    "reload": "lazy_on_next_generate",
+    "resident_vram_mib_estimate": {"f32": 4900, "bf16_or_f16": 2900, "note": "estimate; read vram_mib from GET /health on Win3090"}
+  },
+  "peer_yields": [
+    {"port": 18620, "method": "POST", "url": "http://127.0.0.1:18620/free"},
+    {"port": 18630, "method": "POST", "url": "http://127.0.0.1:18630/free"},
+    {"port": 18640, "method": "POST", "url": "http://127.0.0.1:18640/free"},
+    {"port": 18650, "method": "POST", "url": "http://127.0.0.1:18650/free", "service": "acemusic-flash"},
+    {"port": 18660, "method": "POST", "url": "http://127.0.0.1:18660/free"},
+    {"port": 18670, "method": "POST", "url": "http://127.0.0.1:18670/free"},
+    {"port": 18680, "method": "POST", "url": "http://127.0.0.1:18680/free"},
+    {"port": 18690, "method": "POST", "url": "http://127.0.0.1:18690/free"},
+    {"port": 18700, "method": "POST", "url": "http://127.0.0.1:18700/free"}
+  ]
+}

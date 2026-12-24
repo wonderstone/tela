@@ -139,7 +139,7 @@ HttpRequest read_http(Socket fd) {
   }
   HttpRequest req = parse_http_request(buf);
   if (req.method == "POST" && req.path != "/free" && req.path != "/v1/qwen21/unload" &&
-      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && req.path != "/v1/music3/unload" && req.path != "/v1/acemusic/unload" && req.path != "/v1/yue2/unload" && !req.has_content_length)
+      req.path != "/v1/longcat/unload" && req.path != "/v1/qwen3tts/unload" && req.path != "/v1/acestep/unload" && req.path != "/v1/music3/unload" && req.path != "/v1/acemusic/unload" && req.path != "/yield" && req.path != "/v1/diffrhythm2/unload" && req.path != "/v1/yue2/unload" && !req.has_content_length)
     throw std::runtime_error("POST request requires Content-Length header");
   if (req.content_length > k_max_body) throw std::runtime_error("HTTP body exceeds 16 MiB limit");
   while (req.body.size() < req.content_length) {
@@ -165,6 +165,7 @@ struct ServerState {
   std::unique_ptr<AceStepServer, AceStepServerDeleter> acestep_srv;
   std::unique_ptr<Music3Server, Music3ServerDeleter> music3_srv;
   std::unique_ptr<AceMusicServer, AceMusicServerDeleter> acemusic_srv;
+  std::unique_ptr<Diffrhythm2Server, Diffrhythm2ServerDeleter> diffrhythm2_srv;
   std::unique_ptr<YuE2Server, YuE2ServerDeleter> yue2_srv;
 };
 
@@ -421,6 +422,26 @@ void handle_client(Socket client_fd, ServerState& st) {
         send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown acemusic endpoint"}});
       }
       return;
+    } else if (st.diffrhythm2_srv) {
+      Diffrhythm2Server& dr2_srv = *st.diffrhythm2_srv;
+      const auto reply = [&](auto&& call) {
+        try { send_json(client_fd, 200, "OK", call()); }
+        catch (const nlohmann::json::exception& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::invalid_argument& e) { send_json(client_fd, 400, "Bad Request", {{"ok", false}, {"error", e.what()}}); }
+        catch (const std::exception& e) { send_json(client_fd, 500, "Internal Server Error", {{"ok", false}, {"error", e.what()}}); }
+      };
+      if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/diffrhythm2/health")) {
+        reply([&] { return diffrhythm2_health(dr2_srv, st.gpu_name); });
+      } else if (req.method == "POST" && (req.path == "/yield" || req.path == "/free" || req.path == "/v1/diffrhythm2/unload")) {
+        reply([&] { return diffrhythm2_yield(dr2_srv, req.body); });
+      } else if (req.method == "POST" && req.path == "/v1/diffrhythm2/load") {
+        reply([&] { return diffrhythm2_load(dr2_srv); });
+      } else if (req.method == "POST" && (req.path == "/generate" || req.path == "/v1/audio/generations" || req.path == "/v1/diffrhythm2/generate")) {
+        reply([&] { return diffrhythm2_generate(dr2_srv, req.body); });
+      } else {
+        send_json(client_fd, 404, "Not Found", {{"ok", false}, {"error", "unknown diffrhythm2 endpoint"}});
+      }
+      return;
     } else if (st.yue2_srv) {
       if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/yue2/health")) {
         send_json(client_fd, 200, "OK", yue2_health(*st.yue2_srv, st.device, st.gpu_name));
@@ -576,6 +597,8 @@ int run_serve(const ServeConfig& cfg) {
     st.music3_srv = create_music3_server(cfg.music3, cfg.device);
   } else if (cfg.acemusic.enabled) {
     st.acemusic_srv = create_acemusic_server(cfg.acemusic, cfg.device);
+  } else if (cfg.diffrhythm2.enabled) {
+    st.diffrhythm2_srv = create_diffrhythm2_server(cfg.diffrhythm2, cfg.device, cfg.port);
   } else if (cfg.yue2.enabled) {
     st.yue2_srv = create_yue2_server(cfg.yue2, cfg.device);
   } else {

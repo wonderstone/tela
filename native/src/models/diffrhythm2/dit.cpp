@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <numbers>
 #include <numeric>
@@ -37,6 +38,9 @@ constexpr float k_cfg_off = 1e-5f;
 constexpr float k_end_mse = 0.05f;
 constexpr int k_max_text_rows = 8192;
 constexpr int k_max_frames = 1 << 14;
+constexpr std::size_t k_layer_uploads = 8;        // describe() wants this many uploads per transformer block
+constexpr std::size_t k_stage_align_elems = 128;  // 512-byte offsets in the FP32 slot keep cuBLAS on aligned paths
+constexpr float k_f16_max = 65504.0f;
 const std::string k_upstream_prefix = "transformer.";
 const std::string k_probe = "time_embed.time_mlp.0.weight";
 
@@ -92,6 +96,41 @@ struct Top {
 
 enum class Pass : std::uint8_t { text, block, commit };
 
+// Branch of the i-th row group in a pass of `count` groups: a lone group runs `first`, a pair is cond then uncond.
+Branch branch_at(Branch first, int i) { return i == 0 ? first : Branch::uncond; }
+
+// FP32 -> BF16 bits, round to nearest even (NaN stays a quiet NaN).
+std::uint16_t to_bf16(float v) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return 0x7fc0;
+  bits += 0x7fffu + ((bits >> 16) & 1u);
+  return std::uint16_t(bits >> 16);
+}
+
+// FP32 -> IEEE half bits, round to nearest even, subnormals kept; |v| above the half range is the caller's to reject.
+std::uint16_t to_f16(float v) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  const std::uint32_t sign = (bits >> 16) & 0x8000u;
+  const std::uint32_t abs = bits & 0x7fffffffu;
+  if (abs >= 0x47800000u) return std::uint16_t(sign | (abs > 0x7f800000u ? 0x7e00u : 0x7c00u));  // >= 65536: inf/NaN
+  if (abs < 0x38800000u) {  // below 2^-14: half subnormal (or zero)
+    if (abs < 0x33000000u) return std::uint16_t(sign);  // under half the smallest subnormal
+    const std::uint32_t mant = (abs & 0x7fffffu) | 0x800000u;
+    const int shift = 126 - int(abs >> 23);  // value / 2^-24 = mant * 2^(exp - 127 - 23 + 24), shift in [14, 24]
+    const std::uint32_t q = mant >> shift;
+    const std::uint32_t rem = mant & ((1u << shift) - 1u), halfway = 1u << (shift - 1);
+    std::uint32_t out = q;
+    if (rem > halfway || (rem == halfway && (q & 1u))) ++out;
+    return std::uint16_t(sign | out);
+  }
+  std::uint32_t out = ((abs >> 13) - (112u << 10));  // rebias 127 -> 15
+  const std::uint32_t rem = abs & 0x1fffu;
+  if (rem > 0x1000u || (rem == 0x1000u && (out & 1u))) ++out;  // a carry into the exponent is still correct
+  return std::uint16_t(sign | out);
+}
+
 void validate(const DitConfig& c) {
   if (c.dim <= 0 || c.depth <= 0 || c.heads <= 0 || c.ff_mult <= 0 || c.mel_dim <= 0 || c.block_size <= 0)
     fail("config dims must be positive");
@@ -134,6 +173,12 @@ struct Dit::Impl {
   const float* freqs = nullptr;
   const float* inv_freq = nullptr;
 
+  Storage storage = Storage::f32;
+  std::size_t first_layer_upload = 0;  // uploads before it are the FP32 top
+  const std::uint16_t* packed = nullptr;  // 16-bit storage: layer l at packed + l * layer_elems
+  float* slot = nullptr;                  // every layer's pointers alias this one FP32 slot
+  std::size_t layer_elems = 0;
+
   bool prepared = false;
   int text_rows = 0, capacity = 0, committed = 0, max_rows = 0, max_context = 0;
   std::vector<float*> keys, values;  // [layer * 2 + branch] -> [max_context, dim]
@@ -167,15 +212,17 @@ struct Dit::Impl {
                    Linear& l) const;
   std::vector<Upload> describe(const Safetensors& sf);
   void upload(const Safetensors& sf, const std::vector<Upload>& uploads);
+  void pack_layers(const Safetensors& sf, const std::vector<Upload>& uploads, Bump& b);
   void plan(int rows, int context);
 
   void project(int rows, int out, int in, const float* x_in, const float* w, float* y, float beta = 0.0f) const;
   void affine(int rows, int out, int in, const float* x_in, const Linear& l, float* y) const;
   void time_embed(float t) const;
   void latent_embed() const;
-  void attend(int layer, int rows, Branch branch, int pos0, int slot, int context) const;
-  void forward(int rows, float t, Branch branch, Pass pass, float* out) const;
-  void cache_block();
+  const Layer& stage(int layer) const;
+  void attend(int layer, int rows, Branch first, int count, int pos0, int at, int context) const;
+  void forward(int rows, float t, Branch first, int count, Pass pass, float* out) const;
+  void cache_block(bool batched);
 };
 
 void Dit::Impl::want(std::vector<Upload>& u, const Safetensors& sf, std::vector<Part> parts,
@@ -216,6 +263,7 @@ std::vector<Upload> Dit::Impl::describe(const Safetensors& sf) {
   want_linear(u, sf, "latent_embed.1", int(c), int(c), top.latent2);
   want_linear(u, sf, "norm_out.linear", int(2 * d), int(c), top.modulation);
   want_linear(u, sf, "proj_out", int(m), int(d), top.head);
+  first_layer_upload = u.size();
   layers.assign(std::size_t(cfg.depth), Layer{});
   for (int i = 0; i < cfg.depth; ++i) {
     const std::string p = "transformer_blocks." + std::to_string(i) + ".";
@@ -233,20 +281,32 @@ std::vector<Upload> Dit::Impl::describe(const Safetensors& sf) {
          l.gate_up);
     want(u, sf, {Part{p + "mlp.down_proj.weight", {d, inter}}}, l.down);
   }
+  if (u.size() != first_layer_upload + std::size_t(cfg.depth) * k_layer_uploads) fail("unexpected upload layout");
   return u;
 }
 
 void Dit::Impl::upload(const Safetensors& sf, const std::vector<Upload>& uploads) {
   const int half = cfg.freq_dim / 2, rot = cfg.head_dim() / 2;
+  const bool narrow = storage != Storage::f32;
+  const std::size_t fp32_uploads = narrow ? first_layer_upload : uploads.size();
+  layer_elems = 0;
+  if (narrow)
+    for (std::size_t k = 0; k < k_layer_uploads; ++k)
+      layer_elems += round_up(uploads[first_layer_upload + k].count, k_stage_align_elems);
   Bump m = Bump::measure();
-  for (const Upload& up : uploads) m.alloc<float>(up.count);
+  for (std::size_t i = 0; i < fp32_uploads; ++i) m.alloc<float>(uploads[i].count);
   m.alloc<float>(std::size_t(half));
   m.alloc<float>(std::size_t(rot));
+  if (narrow) {
+    m.alloc<std::uint16_t>(std::size_t(cfg.depth) * layer_elems);
+    m.alloc<float>(layer_elems);
+  }
   weights.resize(m.bytes());
 
   Bump b = Bump::over(weights.at(0), weights.capacity());
   std::vector<float> staged;
-  for (const Upload& up : uploads) {
+  for (std::size_t i = 0; i < fp32_uploads; ++i) {
+    const Upload& up = uploads[i];
     float* dst = b.alloc<float>(up.count);
     *up.target = dst;
     for (const Part& p : up.parts) {
@@ -276,7 +336,43 @@ void Dit::Impl::upload(const Safetensors& sf, const std::vector<Upload>& uploads
   CUDA_CHECK(cudaMemcpyAsync(rope_dev, rope.data(), rope.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
   freqs = freq_dev;
   inv_freq = rope_dev;
+  if (narrow) pack_layers(sf, uploads, b);
   gpu::sync_setup(stream);
+}
+
+// Every transformer block has the same uploads in the same order, so one set of in-layer offsets serves all of them:
+// block l's 16-bit copy sits at packed + l * layer_elems and stage(l) widens it onto the slot its pointers name.
+void Dit::Impl::pack_layers(const Safetensors& sf, const std::vector<Upload>& uploads, Bump& b) {
+  const bool half = storage == Storage::f16;
+  std::uint16_t* packed_dev = b.alloc<std::uint16_t>(std::size_t(cfg.depth) * layer_elems);
+  slot = b.alloc<float>(layer_elems);
+  packed = packed_dev;
+  std::vector<std::uint16_t> host(layer_elems);
+  std::vector<float> staged;
+  for (int l = 0; l < cfg.depth; ++l) {
+    std::fill(host.begin(), host.end(), std::uint16_t(0));
+    std::size_t offset = 0;
+    for (std::size_t k = 0; k < k_layer_uploads; ++k) {
+      const Upload& up = uploads[first_layer_upload + std::size_t(l) * k_layer_uploads + k];
+      *up.target = slot + offset;
+      std::size_t at = offset;
+      for (const Part& p : up.parts) {
+        const std::size_t count = elems_of(sf.at(p.name).shape);
+        staged.resize(count);
+        read_into(sf, p.name, staged.data(), count);
+        for (std::size_t i = 0; i < count; ++i) {
+          const float v = staged[i];
+          if (!std::isfinite(v)) fail(p.name + " holds a non-finite weight");
+          if (half && std::fabs(v) > k_f16_max) fail(p.name + " exceeds the f16 range; load it as bf16 or f32");
+          host[at + i] = half ? to_f16(v) : to_bf16(v);
+        }
+        at += count;
+      }
+      offset += round_up(up.count, k_stage_align_elems);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(packed_dev + std::size_t(l) * layer_elems, host.data(),
+                               layer_elems * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+  }
 }
 
 void Dit::Impl::plan(int rows, int context) {
@@ -299,8 +395,8 @@ void Dit::Impl::plan(int rows, int context) {
     tsilu = w.alloc<float>(c);
     mod = w.alloc<float>(2 * d);
     x = w.alloc<float>(be);
-    pred = w.alloc<float>(be);
-    null_pred = w.alloc<float>(be);
+    pred = w.alloc<float>(2 * be);  // a batched CFG pass writes [cond; uncond] contiguously
+    null_pred = pred + be;
     style = w.alloc<float>(c);
     zeros = w.alloc<float>(c);
     ids = w.alloc<std::int32_t>(std::max<std::size_t>(std::size_t(text_rows), 1));
@@ -348,73 +444,96 @@ void Dit::Impl::latent_embed() const {
   affine(cfg.block_size, c, c, tmp, top.latent2, emb);
 }
 
-void Dit::Impl::attend(int layer, int rows, Branch branch, int pos0, int slot, int context) const {
-  const Layer& w = layers[std::size_t(layer)];
-  const int d = cfg.dim, hd = cfg.head_dim(), heads = cfg.heads, width = 3 * d;
-  const qops::Rows hid{hidden, 1, d, 0}, nrm{normed, 1, d, 0};
-  qops::rms_norm(hid, nrm, w.input_norm, false, rows, d, cfg.eps, stream);
-  project(rows, width, d, normed, w.qkv, proj);
-  const qops::Rows q{proj, heads, width, hd}, k{proj + d, heads, width, hd};
-  qops::rms_norm(q, q, w.q_norm, false, rows * heads, hd, cfg.eps, stream);
-  qops::rms_norm(k, k, w.k_norm, false, rows * heads, hd, cfg.eps, stream);
-  qops::rope(q, rows * heads, hd, pos0, inv_freq, stream);
-  qops::rope(k, rows * heads, hd, pos0, inv_freq, stream);
-
-  const std::size_t at = std::size_t(layer) * 2 + std::size_t(branch);
-  float* kc = keys[at];
-  float* vc = values[at];
-  const std::size_t row_bytes = std::size_t(d) * sizeof(float), pitch = std::size_t(width) * sizeof(float);
-  CUDA_CHECK(cudaMemcpy2DAsync(kc + std::size_t(slot) * d, row_bytes, proj + d, pitch, row_bytes, rows,
-                               cudaMemcpyDeviceToDevice, stream));
-  CUDA_CHECK(cudaMemcpy2DAsync(vc + std::size_t(slot) * d, row_bytes, proj + 2 * d, pitch, row_bytes, rows,
-                               cudaMemcpyDeviceToDevice, stream));
-  const float scale = float(1.0 / std::sqrt(double(hd)));
-  for (int h = 0; h < heads; ++h) {
-    const std::size_t off = std::size_t(h) * hd;
-    linear::sgemm_rm(false, true, rows, context, hd, scale, proj + off, width, kc + off, d, 0.0f, scores, context,
-                     false, blas, k_blas_bytes, stream);
-    qops::softmax(scores, context, rows, context, false, 0, stream);
-    linear::sgemm_rm(false, false, rows, hd, context, 1.0f, scores, context, vc + off, d, 0.0f, core + off, d, false,
-                     blas, k_blas_bytes, stream);
-  }
-  project(rows, d, d, core, w.out, hidden, 1.0f);
-
-  const int inter = cfg.intermediate();
-  qops::rms_norm(hid, nrm, w.post_norm, false, rows, d, cfg.eps, stream);
-  project(rows, 2 * inter, d, normed, w.gate_up, proj);
-  qops::silu_mul(proj, rows, inter, core, stream);
-  project(rows, d, inter, core, w.down, hidden, 1.0f);
+const Layer& Dit::Impl::stage(int layer) const {
+  if (storage != Storage::f32)
+    ops::widen(packed + std::size_t(layer) * layer_elems, layer_elems, storage == Storage::f16, slot, stream);
+  return layers[std::size_t(layer)];
 }
 
-// emb holds the pass's [rows, cond_dim] input embedding (text_embed or latent_embed) and is left intact.
-void Dit::Impl::forward(int rows, float t, Branch branch, Pass pass, float* out) const {
+// hidden holds `count` groups of `rows` rows (see forward); group i writes its K/V rows at `at` of its branch's cache
+// and attends over that cache's first `context` rows. Every row position starts at pos0 within its group.
+void Dit::Impl::attend(int layer, int rows, Branch first, int count, int pos0, int at, int context) const {
+  const Layer& w = stage(layer);
+  const int d = cfg.dim, hd = cfg.head_dim(), heads = cfg.heads, width = 3 * d, total = rows * count;
+  const qops::Rows hid{hidden, 1, d, 0}, nrm{normed, 1, d, 0};
+  qops::rms_norm(hid, nrm, w.input_norm, false, total, d, cfg.eps, stream);
+  project(total, width, d, normed, w.qkv, proj);
+  const qops::Rows q{proj, heads, width, hd}, k{proj + d, heads, width, hd};
+  qops::rms_norm(q, q, w.q_norm, false, total * heads, hd, cfg.eps, stream);
+  qops::rms_norm(k, k, w.k_norm, false, total * heads, hd, cfg.eps, stream);
+
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  const std::size_t row_bytes = std::size_t(d) * sizeof(float), pitch = std::size_t(width) * sizeof(float);
+  for (int g = 0; g < count; ++g) {
+    float* group = proj + std::size_t(g) * rows * width;
+    float* group_core = core + std::size_t(g) * rows * d;
+    const qops::Rows gq{group, heads, width, hd}, gk{group + d, heads, width, hd};
+    qops::rope(gq, rows * heads, hd, pos0, inv_freq, stream);
+    qops::rope(gk, rows * heads, hd, pos0, inv_freq, stream);
+
+    const std::size_t cache_at = std::size_t(layer) * 2 + std::size_t(branch_at(first, g));
+    float* kc = keys[cache_at];
+    float* vc = values[cache_at];
+    CUDA_CHECK(cudaMemcpy2DAsync(kc + std::size_t(at) * d, row_bytes, group + d, pitch, row_bytes, rows,
+                                 cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpy2DAsync(vc + std::size_t(at) * d, row_bytes, group + 2 * d, pitch, row_bytes, rows,
+                                 cudaMemcpyDeviceToDevice, stream));
+    for (int h = 0; h < heads; ++h) {
+      const std::size_t off = std::size_t(h) * hd;
+      linear::sgemm_rm(false, true, rows, context, hd, scale, group + off, width, kc + off, d, 0.0f, scores, context,
+                       false, blas, k_blas_bytes, stream);
+      qops::softmax(scores, context, rows, context, false, 0, stream);
+      linear::sgemm_rm(false, false, rows, hd, context, 1.0f, scores, context, vc + off, d, 0.0f, group_core + off, d,
+                       false, blas, k_blas_bytes, stream);
+    }
+  }
+  project(total, d, d, core, w.out, hidden, 1.0f);
+
+  const int inter = cfg.intermediate();
+  qops::rms_norm(hid, nrm, w.post_norm, false, total, d, cfg.eps, stream);
+  project(total, 2 * inter, d, normed, w.gate_up, proj);
+  qops::silu_mul(proj, total, inter, core, stream);
+  project(total, d, inter, core, w.down, hidden, 1.0f);
+}
+
+// emb holds the pass's [rows, cond_dim] input embedding (text_embed or latent_embed) and is left intact. count 1 runs
+// branch `first`; count 2 (first = cond) stacks the cond rows over the uncond rows of the same input so every weight
+// is read once for both CFG branches, and out receives [cond; uncond].
+void Dit::Impl::forward(int rows, float t, Branch first, int count, Pass pass, float* out) const {
   const perf::Range range("diffrhythm2_dit");
-  const int c = cfg.cond_dim, d = cfg.dim;
+  if (count != 1 && !(count == 2 && first == Branch::cond)) fail("a pass runs one branch or the cond/uncond pair");
+  const int c = cfg.cond_dim, d = cfg.dim, total = rows * count;
+  const std::size_t group = std::size_t(rows) * c;
   time_embed(t);
-  ops::inputs(emb, branch == Branch::cond ? style : zeros, tvec, rows, c, tmp, stream);
-  affine(rows, c, c, tmp, top.input1, tmp2);
-  ops::add(tmp2, emb, std::size_t(rows) * c, stream);
-  affine(rows, d, c, tmp2, top.input2, hidden);
+  for (int g = 0; g < count; ++g)
+    ops::inputs(emb, branch_at(first, g) == Branch::cond ? style : zeros, tvec, rows, c, tmp + g * group, stream);
+  affine(total, c, c, tmp, top.input1, tmp2);
+  for (int g = 0; g < count; ++g) ops::add(tmp2 + g * group, emb, group, stream);
+  affine(total, d, c, tmp2, top.input2, hidden);
 
   const bool text = pass == Pass::text;
   const int pos0 = text ? 0 : committed;
-  const int slot = text ? 0 : text_rows + committed;
-  const int context = slot + rows;
-  if (rows > max_rows || context > max_context) fail("pass exceeds the prepared workspace");
-  for (int i = 0; i < cfg.depth; ++i) attend(i, rows, branch, pos0, slot, context);
+  const int at = text ? 0 : text_rows + committed;
+  const int context = at + rows;
+  if (total > max_rows || context > max_context) fail("pass exceeds the prepared workspace");
+  for (int i = 0; i < cfg.depth; ++i) attend(i, rows, first, count, pos0, at, context);
   if (out == nullptr) return;
 
   ops::silu(tvec, tsilu, c, stream);
   affine(1, 2 * d, c, tsilu, top.modulation, mod);
-  ops::modulate(hidden, mod, rows, d, cfg.eps, normed, stream);
-  affine(rows, cfg.mel_dim, d, normed, top.head, out);
+  ops::modulate(hidden, mod, total, d, cfg.eps, normed, stream);
+  affine(total, cfg.mel_dim, d, normed, top.head, out);
 }
 
-void Dit::Impl::cache_block() {
+void Dit::Impl::cache_block(bool batched) {
   if (committed + cfg.block_size > capacity) fail("song capacity exhausted");
   latent_embed();
-  forward(cfg.block_size, k_cache_time, Branch::cond, Pass::commit, nullptr);
-  forward(cfg.block_size, k_cache_time, Branch::uncond, Pass::commit, nullptr);
+  if (batched) {
+    forward(cfg.block_size, k_cache_time, Branch::cond, 2, Pass::commit, nullptr);
+  } else {
+    forward(cfg.block_size, k_cache_time, Branch::cond, 1, Pass::commit, nullptr);
+    forward(cfg.block_size, k_cache_time, Branch::uncond, 1, Pass::commit, nullptr);
+  }
   committed += cfg.block_size;
 }
 
@@ -423,13 +542,14 @@ Dit::~Dit() = default;
 Dit::Dit(Dit&&) noexcept = default;
 Dit& Dit::operator=(Dit&&) noexcept = default;
 
-void Dit::load(const fs::path& path) {
+void Dit::load(const fs::path& path, const LoadOptions& options) {
   release();
   const bool is_dir = fs::is_directory(path);
   const fs::path file = is_dir ? path / "weights.safetensors" : path;
   const fs::path config_json = (is_dir ? path : path.parent_path()) / "config.json";
   if (!fs::exists(config_json)) fail("missing " + config_json.string());
   Impl& m = *impl_;
+  m.storage = options.storage;
   m.cfg = load_dit_config(config_json);
   const Safetensors sf(file);
   m.prefix = sf.has(k_upstream_prefix + k_probe) ? k_upstream_prefix : "";
@@ -450,9 +570,13 @@ void Dit::release() {
   m.work.release();
   m.weights.release();
   m.layers.clear();
+  m.packed = nullptr;
+  m.slot = nullptr;
+  m.layer_elems = 0;
 }
 
 bool Dit::loaded() const noexcept { return impl_ && impl_->loaded; }
+Storage Dit::storage() const noexcept { return impl_->storage; }
 const DitConfig& Dit::config() const noexcept { return impl_->cfg; }
 std::size_t Dit::weights_bytes() const noexcept { return impl_->weights.capacity(); }
 std::size_t Dit::workspace_bytes() const noexcept { return impl_->work.capacity() + impl_->cache.capacity(); }
@@ -474,7 +598,7 @@ void Dit::prepare(const Song& song) {
   m.text_rows = int(song.text.size());
   m.capacity = (song.max_frames + c.block_size - 1) / c.block_size * c.block_size;
   m.committed = 0;
-  m.plan(std::max(m.text_rows, c.block_size), m.text_rows + m.capacity);
+  m.plan(std::max(m.text_rows, 2 * c.block_size), m.text_rows + m.capacity);
   CUDA_CHECK(cudaMemcpyAsync(m.style, song.style.data(), song.style.size() * sizeof(float), cudaMemcpyHostToDevice,
                              m.stream));
   CUDA_CHECK(cudaMemsetAsync(m.zeros, 0, std::size_t(c.cond_dim) * sizeof(float), m.stream));
@@ -482,9 +606,9 @@ void Dit::prepare(const Song& song) {
     CUDA_CHECK(cudaMemcpyAsync(m.ids, song.text.data(), song.text.size() * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, m.stream));
     ops::embed(m.top.text_table, m.ids, m.text_rows, c.cond_dim, m.emb, m.stream);
-    m.forward(m.text_rows, k_text_time, Branch::cond, Pass::text, nullptr);
+    m.forward(m.text_rows, k_text_time, Branch::cond, 1, Pass::text, nullptr);
     ops::embed(m.top.text_table, nullptr, m.text_rows, c.cond_dim, m.emb, m.stream);
-    m.forward(m.text_rows, k_text_time, Branch::uncond, Pass::text, nullptr);
+    m.forward(m.text_rows, k_text_time, Branch::uncond, 1, Pass::text, nullptr);
   }
   gpu::sync_setup(m.stream);
   m.prepared = true;
@@ -497,7 +621,7 @@ std::vector<float> Dit::velocity(std::span<const float> x, float t, Branch branc
   if (m.committed + m.cfg.block_size > m.capacity) fail("song capacity exhausted");
   CUDA_CHECK(cudaMemcpyAsync(m.x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, m.stream));
   m.latent_embed();
-  m.forward(m.cfg.block_size, t, branch, Pass::block, m.pred);
+  m.forward(m.cfg.block_size, t, branch, 1, Pass::block, m.pred);
   std::vector<float> v(x.size());
   CUDA_CHECK(cudaMemcpyAsync(v.data(), m.pred, v.size() * sizeof(float), cudaMemcpyDeviceToHost, m.stream));
   gpu::sync_download(m.stream);
@@ -509,7 +633,7 @@ void Dit::commit(std::span<const float> block) {
   if (!m.prepared) fail("commit before prepare");
   if (block.size() != std::size_t(m.block_elems())) fail("commit needs one [block_size, mel_dim] block");
   CUDA_CHECK(cudaMemcpyAsync(m.x, block.data(), block.size() * sizeof(float), cudaMemcpyHostToDevice, m.stream));
-  m.cache_block();
+  m.cache_block(false);
   gpu::sync_setup(m.stream);
 }
 
@@ -528,6 +652,7 @@ std::vector<float> Dit::sample(const Sampling& sampling) {
   const int available = int(noise.size() / std::size_t(be));
   const std::vector<float> grid = time_grid(sampling.steps);
   const bool guided = sampling.cfg_strength >= k_cfg_off;
+  const bool batched = guided && sampling.batched_cfg;
 
   std::vector<float> stream;
   stream.reserve(std::size_t(m.capacity) * m.cfg.mel_dim);
@@ -537,9 +662,14 @@ std::vector<float> Dit::sample(const Sampling& sampling) {
     CUDA_CHECK(cudaMemcpyAsync(m.x, noise.data() + std::size_t(b) * be, std::size_t(be) * sizeof(float),
                                cudaMemcpyHostToDevice, m.stream));
     for (int i = 0; i + 1 < sampling.steps; ++i) {
+      const float t = grid[std::size_t(i)];
       m.latent_embed();
-      m.forward(m.cfg.block_size, grid[std::size_t(i)], Branch::cond, Pass::block, m.pred);
-      if (guided) m.forward(m.cfg.block_size, grid[std::size_t(i)], Branch::uncond, Pass::block, m.null_pred);
+      if (batched) {
+        m.forward(m.cfg.block_size, t, Branch::cond, 2, Pass::block, m.pred);  // fills pred and null_pred
+      } else {
+        m.forward(m.cfg.block_size, t, Branch::cond, 1, Pass::block, m.pred);
+        if (guided) m.forward(m.cfg.block_size, t, Branch::uncond, 1, Pass::block, m.null_pred);
+      }
       const float dt = grid[std::size_t(i) + 1] - grid[std::size_t(i)];
       ops::euler(m.x, m.pred, guided ? m.null_pred : nullptr, sampling.cfg_strength, dt, be, m.stream);
     }
@@ -547,7 +677,7 @@ std::vector<float> Dit::sample(const Sampling& sampling) {
     stream.resize(at + std::size_t(be));
     CUDA_CHECK(cudaMemcpyAsync(stream.data() + at, m.x, std::size_t(be) * sizeof(float), cudaMemcpyDeviceToHost,
                                m.stream));
-    m.cache_block();
+    m.cache_block(sampling.batched_cfg);
     gpu::sync_download(m.stream);
     const int end = end_frame(stream, m.cfg.mel_dim);
     if (end >= 0) {
@@ -556,6 +686,23 @@ std::vector<float> Dit::sample(const Sampling& sampling) {
     }
   }
   return stream;
+}
+
+const char* storage_name(Storage storage) noexcept {
+  switch (storage) {
+    case Storage::bf16: return "bf16";
+    case Storage::f16: return "f16";
+    case Storage::f32: break;
+  }
+  return "f32";
+}
+
+Storage parse_storage(const std::string& text) {
+  if (text == "f32" || text == "fp32") return Storage::f32;
+  if (text == "bf16") return Storage::bf16;
+  if (text == "f16" || text == "fp16") return Storage::f16;
+  fail("dtype must be f32, bf16 or f16, got '" + text + "'");
+  return Storage::f32;
 }
 
 std::vector<float> time_grid(int steps) {

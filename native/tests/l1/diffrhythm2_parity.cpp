@@ -1,11 +1,15 @@
 // DiffRhythm 2 parity against the FP32 PyTorch reference written by tools/dump_diffrhythm2_parity.py (TF32 off):
 // test_diffrhythm2_parity --dit <dr2/dit> --vocoder <dr2/vocoder> --ref <diffrhythm2_ref.safetensors> [--wav-out f.wav]
+//                         [--dtype f32|bf16|f16]
 // DiT section: I64 text_ids [T], max_frames [1], steps [1]; F32 style [512], cfg_strength [1], times [steps],
 // noise [N, B, 64] (every block's draw), velocity_b0_cond / _uncond [B, 64] (block 0's first forward at times[0]),
 // block0 [B, 64] (block 0 sampled), velocity_b1_cond / _uncond [B, 64] (block 1's first forward after block0 is
 // cached; optional), latent [F, 64] (sample_block_cache's output). Vocoder section: voc_chunk_latent [C, 64] ->
 // voc_chunk_wav [C * 9600] (one BigVGAN forward), voc_latent [F, 64] -> voc_wav [F * 9600] (decode_audio).
-// Each stage runs on reference inputs so each bar isolates it. Without flags it reads $DIFFRHYTHM2_DIT_DIR,
+// Each stage runs on reference inputs so each bar isolates it. The latent is sampled twice, with the cond/uncond pair
+// batched into one stack walk (the serving path) and with the two branches run apart (the upstream order).
+// --dtype bf16|f16 keeps the DiT layers 16-bit resident (FP32 math) and checks the DiT against the half-tier bars;
+// the vocoder stays FP32. Without flags it reads $DIFFRHYTHM2_DIT_DIR,
 // $DIFFRHYTHM2_VOCODER_DIR and $DIFFRHYTHM2_REF and skips when the ref or both models are missing.
 #include "check.h"
 #include "core/check.h"
@@ -35,11 +39,16 @@ namespace {
 constexpr double k_grid_snr_db = 120.0;
 constexpr double k_velocity_snr_db = 55.0;
 constexpr double k_latent_snr_db = 50.0;
+// 16-bit resident DiT layers: the FP32 checkpoint rounded once per weight; the latent also carries that rounding
+// through every Euler step and the block history.
+constexpr double k_half_velocity_snr_db = 45.0;
+constexpr double k_half_latent_snr_db = 35.0;
 constexpr double k_wav_snr_db = 55.0;
 constexpr double k_wav_max_abs = 1e-3;
 
 struct Args {
   fs::path dit, vocoder, ref, wav_out;
+  dr2::Storage storage = dr2::Storage::f32;
 };
 
 Args parse(int argc, char** argv) {
@@ -54,6 +63,7 @@ Args parse(int argc, char** argv) {
     else if (flag == "--vocoder") a.vocoder = next();
     else if (flag == "--ref") a.ref = next();
     else if (flag == "--wav-out") a.wav_out = next();
+    else if (flag == "--dtype") a.storage = dr2::parse_storage(next());
     else throw std::runtime_error("unknown flag " + flag);
   }
   if (a.dit.empty()) a.dit = h3::os::env_var("DIFFRHYTHM2_DIT_DIR");
@@ -136,14 +146,19 @@ struct DitResult {
   std::vector<float> latent;
 };
 
-DitResult check_dit(const fs::path& dir, const h3::Safetensors& ref) {
+DitResult check_dit(const fs::path& dir, const h3::Safetensors& ref, dr2::Storage storage) {
   DitResult res;
   dr2::Dit dit;
   auto t0 = std::chrono::steady_clock::now();
-  dit.load(dir);
+  dr2::LoadOptions options;
+  options.storage = storage;
+  dit.load(dir, options);
   const dr2::DitConfig& c = dit.config();
-  std::printf("  dit load_ms=%.1f weights_mib=%.1f dim=%d depth=%d block=%d\n", ms_since(t0),
-              dit.weights_bytes() / 1048576.0, c.dim, c.depth, c.block_size);
+  const bool half = storage != dr2::Storage::f32;
+  const double velocity_bar = half ? k_half_velocity_snr_db : k_velocity_snr_db;
+  const double latent_bar = half ? k_half_latent_snr_db : k_latent_snr_db;
+  std::printf("  dit load_ms=%.1f storage=%s weights_mib=%.1f dim=%d depth=%d block=%d\n", ms_since(t0),
+              dr2::storage_name(storage), dit.weights_bytes() / 1048576.0, c.dim, c.depth, c.block_size);
 
   std::vector<std::int32_t> text;
   for (const std::int64_t id : read_ints(ref, "text_ids")) text.push_back(std::int32_t(id));
@@ -168,30 +183,34 @@ DitResult check_dit(const fs::path& dir, const h3::Safetensors& ref) {
   const float t_first = read_all(ref, "times").at(0);
   const std::vector<float> x0 = slice(noise, 0, be);
   res.ok &= compare("velocity_b0_cond", dit.velocity(x0, t_first, dr2::Branch::cond),
-                    read_floats(ref, "velocity_b0_cond", be), k_velocity_snr_db);
+                    read_floats(ref, "velocity_b0_cond", be), velocity_bar);
   res.ok &= compare("velocity_b0_uncond", dit.velocity(x0, t_first, dr2::Branch::uncond),
-                    read_floats(ref, "velocity_b0_uncond", be), k_velocity_snr_db);
+                    read_floats(ref, "velocity_b0_uncond", be), velocity_bar);
   if (ref.has("velocity_b1_cond") && noise.size() >= 2 * be) {
     dit.commit(read_floats(ref, "block0", be));
     const std::vector<float> x1 = slice(noise, be, be);
     res.ok &= compare("velocity_b1_cond", dit.velocity(x1, t_first, dr2::Branch::cond),
-                      read_floats(ref, "velocity_b1_cond", be), k_velocity_snr_db);
+                      read_floats(ref, "velocity_b1_cond", be), velocity_bar);
     res.ok &= compare("velocity_b1_uncond", dit.velocity(x1, t_first, dr2::Branch::uncond),
-                      read_floats(ref, "velocity_b1_uncond", be), k_velocity_snr_db);
+                      read_floats(ref, "velocity_b1_uncond", be), velocity_bar);
   }
 
-  dit.prepare(song);
+  const std::vector<float> latent = read_all(ref, "latent");
   dr2::Sampling sampling;
   sampling.steps = steps;
   sampling.cfg_strength = cfg;
   sampling.noise = noise;
-  t0 = std::chrono::steady_clock::now();
-  res.latent = dit.sample(sampling);
-  const double sample_ms = ms_since(t0);
-  const std::vector<float> latent = read_all(ref, "latent");
-  std::printf("  sample frames=%zu (ref %zu) sample_ms=%.1f\n", res.latent.size() / c.mel_dim,
-              latent.size() / c.mel_dim, sample_ms);
-  res.ok &= compare("latent", res.latent, latent, k_latent_snr_db);
+  for (const bool batched : {true, false}) {
+    dit.prepare(song);
+    sampling.batched_cfg = batched;
+    t0 = std::chrono::steady_clock::now();
+    std::vector<float> got = dit.sample(sampling);
+    const double sample_ms = ms_since(t0);
+    std::printf("  sample cfg=%s frames=%zu (ref %zu) sample_ms=%.1f\n", batched ? "batched" : "split",
+                got.size() / c.mel_dim, latent.size() / c.mel_dim, sample_ms);
+    res.ok &= compare(batched ? "latent" : "latent_split", got, latent, latent_bar);
+    if (batched) res.latent = std::move(got);
+  }
   return res;
 }
 
@@ -240,7 +259,7 @@ int main(int argc, char** argv) {
     bool ok = true, ran = false;
     DitResult dit;
     if (!args.dit.empty() && ref.has("text_ids")) {
-      dit = check_dit(args.dit, ref);
+      dit = check_dit(args.dit, ref, args.storage);
       ok &= dit.ok;
       ran = true;
     }
@@ -257,6 +276,7 @@ int main(int argc, char** argv) {
       if (!args.wav_out.empty() && !dit.latent.empty()) write_song(voc, dit.latent, args.wav_out);
     }
     if (!ran) throw check::Skip{"the ref holds no section for the models given"};
-    check::require(ok, "DiffRhythm 2 parity below its bars (velocity 55 dB, latent 50 dB, wav 55 dB / 1e-3)");
+    check::require(ok, "DiffRhythm 2 parity below its bars (velocity 55 / latent 50 dB, 16-bit DiT 45 / 35 dB, "
+                       "wav 55 dB / 1e-3)");
   });
 }

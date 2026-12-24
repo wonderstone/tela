@@ -3,6 +3,8 @@
 #include "core/check.h"
 #include "core/math.h"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -109,6 +111,12 @@ __global__ void modulate_kernel(const float* __restrict__ x, const float* __rest
     const float normed = (row[c] - mean) * rstd;
     dst[c] = __fadd_rn(__fmul_rn(normed, __fadd_rn(1.0f, mod[c])), mod[cols + c]);
   }
+}
+
+__global__ void widen_kernel(const std::uint16_t* __restrict__ x, std::size_t n, bool half, float* __restrict__ y) {
+  const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+    y[i] = half ? __half2float(__ushort_as_half(x[i])) : __uint_as_float(std::uint32_t(x[i]) << 16);
 }
 
 __global__ void euler_kernel(float* __restrict__ x, const float* __restrict__ pred, const float* __restrict__ null,
@@ -233,6 +241,14 @@ void modulate(const float* x, const float* mod, int rows, int cols, float eps, f
   require(x && mod && out && x != out && cols > 0, "modulate needs x, mod and a distinct out");
   if (rows <= 0) return;
   modulate_kernel<<<rows, k_threads, 0, stream>>>(x, mod, cols, eps, out);
+  launched();
+}
+
+void widen(const std::uint16_t* x, std::size_t n, bool half, float* y, cudaStream_t stream) {
+  require(x && y, "widen needs x and y");
+  if (n == 0) return;
+  const unsigned blocks = std::min(blocks_for(n, k_threads), 4096u);
+  widen_kernel<<<blocks, k_threads, 0, stream>>>(x, n, half, y);
   launched();
 }
 
