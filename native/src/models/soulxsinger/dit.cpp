@@ -211,7 +211,7 @@ void Dit::Impl::load_params(const Safetensors& sf) {
   s.fill(s.block(rope.size(), &inv_freq), 0, std::move(rope));
   const int half = H / 2;
   const float step = float(-(std::log(10000.0) / double(half - 1)));
-  std::vector<float> sin_freqs(std::size_t(half));
+  std::vector<float> sin_freqs(static_cast<std::size_t>(half));
   for (int i = 0; i < half; ++i) sin_freqs[std::size_t(i)] = std::exp(float(i) * step);
   s.fill(s.block(sin_freqs.size(), &freqs), 0, std::move(sin_freqs));
 
