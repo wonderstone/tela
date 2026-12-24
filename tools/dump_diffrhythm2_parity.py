@@ -239,7 +239,7 @@ def main() -> int:
     if not out:
         sys.exit("nothing to dump")
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    save_file(out, str(args.out), metadata=meta)
+    save_file({k: v.contiguous().clone() for k, v in out.items()}, str(args.out), metadata=meta)
     print(f"wrote {args.out} ({len(out)} tensors) sha256={sha256(args.out)}")
     return 0
 

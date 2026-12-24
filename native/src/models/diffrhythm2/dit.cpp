@@ -264,7 +264,8 @@ void Dit::Impl::upload(const Safetensors& sf, const std::vector<Upload>& uploads
   }
 
   // SinusPositionEmbedding: exp(i * -(ln(1e4) / (half - 1))) in FP32; LlamaRotaryEmbedding: 1 / theta^(2i / hd).
-  std::vector<float> freq(std::size_t(half)), rope(std::size_t(rot));
+  std::vector<float> freq(static_cast<std::size_t>(half));
+  std::vector<float> rope(static_cast<std::size_t>(rot));
   const float step = float(-(std::log(10000.0) / double(half - 1)));
   for (int i = 0; i < half; ++i) freq[std::size_t(i)] = std::exp(float(i) * step);
   for (int i = 0; i < rot; ++i)
