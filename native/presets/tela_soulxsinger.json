@@ -1,0 +1,20 @@
+{
+  "service": "soulxsinger",
+  "mode": "svc",
+  "host": "127.0.0.1",
+  "port": 18690,
+  "models": "D:/MusicModels/tela/soulxsinger",
+  "components": {
+    "rmvpe": "rmvpe",
+    "svc": "svc",
+    "vocoder": "vocoder"
+  },
+  "f0": {
+    "extractor": "rmvpe",
+    "sample_rate": 16000,
+    "threshold": 0.03
+  },
+  "output": {
+    "peak_dbfs": -1.0
+  }
+}
