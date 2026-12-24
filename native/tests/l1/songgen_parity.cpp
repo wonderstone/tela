@@ -4,6 +4,7 @@
 //                       [--flow-root <root> --rvq-ref songgen_rvq_ref.safetensors --flow-ref songgen_flow_ref.safetensors]
 //                       [--root <root> --conditions songgen_conditions.safetensors --seconds 10
 //                        --tokens-out tokens.safetensors --audio-out audio.safetensors --tokens-only]
+//                       [--dtype f32|bf16|f16]   (LM layers + flow estimator storage; f32 default = the bars below)
 // LM: call 0 (the reference's primary + track condition rows and the first column) and each recorded decode call
 // (codes embedded here) must match the reference's logits on every codebook (>= 55 dB, top-1 equal), and the
 // bridge-derived secondary inputs the reference's transformer2 inputs (>= 55 dB). A multi-row step must match the
@@ -46,11 +47,32 @@ constexpr double k_velocity_db = 55.0;
 constexpr double k_latents_db = 50.0;  // 10 Euler steps of a 16-layer estimator: FP32 reassociation compounds
 constexpr double k_song_db = 40.0;     // windows x (10 steps + chunked VAE decode)
 
+// The bars that depend on the weight storage. FP32 is the parity tier; bf16 / f16 round the LM layers' and the flow
+// estimator's matrices (FP32 math), so their bars measure the rounding and top-1 agreement is reported, not required.
+struct Bars {
+  double logits = k_logits_db, rows = k_rows_db, velocity = k_velocity_db, latents = k_latents_db, song = k_song_db;
+  bool require_top1 = true;
+};
+Bars bars;
+
+Bars bars_for(h3::songgen::Storage storage) {
+  Bars b;
+  if (storage == h3::songgen::Storage::f32) return b;
+  b.logits = 30.0;
+  b.rows = 30.0;
+  b.velocity = 35.0;
+  b.latents = 25.0;
+  b.song = 20.0;
+  b.require_top1 = false;
+  return b;
+}
+
 struct Args {
   fs::path lm, lm_ref, vae, vae_ref, flow_root, rvq_ref, flow_ref, root, conditions, tokens_out, audio_out;
   double seconds = 10.0;
   std::uint64_t seed = 1234;
   bool tokens_only = false;
+  h3::songgen::Storage storage = h3::songgen::Storage::f32;  // --dtype: the LM layers and the flow estimator
 };
 
 Args parse(int argc, char** argv) {
@@ -75,6 +97,7 @@ Args parse(int argc, char** argv) {
     else if (flag == "--tokens-only") a.tokens_only = true;
     else if (flag == "--seconds") a.seconds = std::stod(next());
     else if (flag == "--seed") a.seed = std::stoull(next());
+    else if (flag == "--dtype") a.storage = h3::songgen::parse_storage(next());
     else throw std::runtime_error("unknown flag " + flag);
   }
   const std::string root = h3::os::env_var("SONGGEN_ROOT"), ref = h3::os::env_var("SONGGEN_REF");
@@ -171,8 +194,10 @@ bool top1(const std::string& label, const std::vector<float>& got, const std::ve
     const float* f = ref.data() + std::size_t(r) * v;
     agree += (std::max_element(g, g + v) - g) == (std::max_element(f, f + v) - f);
   }
-  std::printf("  %-34s top1 %d / %d %s\n", label.c_str(), agree, rows, agree == rows ? "PASS" : "FAIL");
-  return agree == rows;
+  const bool ok = agree == rows || !bars.require_top1;
+  std::printf("  %-34s top1 %d / %d %s\n", label.c_str(), agree, rows,
+              agree == rows ? "PASS" : (ok ? "INFO (16-bit storage)" : "FAIL"));
+  return ok;
 }
 
 bool check_slot(lm::Model& model, const h3::Safetensors& ref, int b, int calls) {
@@ -195,10 +220,10 @@ bool check_slot(lm::Model& model, const h3::Safetensors& ref, int b, int calls) 
     const std::vector<float> s_ref =
         batch_rows(h3::read_as<float>(ref, "call0.secondary_in"), shape_of(ref, "call0.secondary_in"), b, 0, r0);
     ok &= compare(tag + "call0 secondary_in (bridge)", model.taps().secondary_in.data(), s_ref.data(), s_ref.size(),
-                  k_rows_db).ok;
+                  bars.rows).ok;
   }
   std::vector<float> want = ref_logits(ref, "call0.logits", b, keep0, depth, v);
-  ok &= compare(tag + "call0 logits", logits.data(), want.data(), want.size(), k_logits_db).ok;
+  ok &= compare(tag + "call0 logits", logits.data(), want.data(), want.size(), bars.logits).ok;
   ok &= top1(tag + "call0 logits", logits, want, v);
 
   std::vector<std::int32_t> columns;
@@ -216,21 +241,21 @@ bool check_slot(lm::Model& model, const h3::Safetensors& ref, int b, int calls) 
     const std::vector<std::int64_t> sp = shape_of(ref, c + ".primary_in");
     const std::vector<float> p_ref = batch_rows(h3::read_as<float>(ref, c + ".primary_in"), sp, b, int(sp[1]) - 1, 1);
     ok &= compare(tag + c + " primary_in (embed)", model.taps().primary_in.data(), p_ref.data(), p_ref.size(),
-                  k_rows_db).ok;
+                  bars.rows).ok;
     if (ref.has(c + ".track_in")) {
       const std::vector<std::int64_t> sk = shape_of(ref, c + ".track_in");
       const std::vector<float> k_ref = batch_rows(h3::read_as<float>(ref, c + ".track_in"), sk, b, int(sk[1]) - 1, 1);
       ok &= compare(tag + c + " track_in (embed)", model.taps().track_in.data(), k_ref.data(), k_ref.size(),
-                    k_rows_db).ok;
+                    bars.rows).ok;
     }
     if (ref.has(c + ".secondary_in")) {
       const std::vector<std::int64_t> sq = shape_of(ref, c + ".secondary_in");
       const std::vector<float> s_ref = batch_rows(h3::read_as<float>(ref, c + ".secondary_in"), sq, b, int(sq[1]) - 1, 1);
       ok &= compare(tag + c + " secondary_in (bridge)", model.taps().secondary_in.data(), s_ref.data(), s_ref.size(),
-                    k_rows_db).ok;
+                    bars.rows).ok;
     }
     want = ref_logits(ref, c + ".logits", b, 1, depth, v);
-    ok &= compare(tag + c + " logits", logits.data(), want.data(), want.size(), k_logits_db).ok;
+    ok &= compare(tag + c + " logits", logits.data(), want.data(), want.size(), bars.logits).ok;
     ok &= top1(tag + c + " logits", logits, want, v);
   }
   model.taps().enabled = false;
@@ -248,12 +273,15 @@ bool run_lm(const Args& a) {
   std::printf("LM parity: %s vs %s\n", a.lm.string().c_str(), a.lm_ref.string().c_str());
   lm::Model model;
   const auto t0 = std::chrono::steady_clock::now();
-  model.load(a.lm);
+  lm::Options options;
+  options.storage = a.storage;
+  model.load(a.lm, options);
   const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   const lm::Config& cfg = model.config();
-  std::printf("  load_ms=%.0f weights_mib=%.0f workspace_mib=%.0f dim=%d heads=%d K=%d vocab_in=%d vocab_out=%d\n",
-              load_ms, model.weights_bytes() / 1048576.0, model.workspace_bytes() / 1048576.0, cfg.dim, cfg.heads,
-              cfg.code_depth, cfg.vocab_in, cfg.vocab_out);
+  std::printf("  load_ms=%.0f storage=%s weights_mib=%.0f workspace_mib=%.0f dim=%d heads=%d K=%d vocab_in=%d "
+              "vocab_out=%d\n",
+              load_ms, h3::songgen::storage_name(model.storage()), model.weights_bytes() / 1048576.0,
+              model.workspace_bytes() / 1048576.0, cfg.dim, cfg.heads, cfg.code_depth, cfg.vocab_in, cfg.vocab_out);
   const h3::Safetensors ref(a.lm_ref);
   int calls = 0;
   while (ref.has("call" + std::to_string(calls) + ".logits")) ++calls;
@@ -316,12 +344,13 @@ bool run_flow(const Args& a) {
   std::printf("Flow1dVAE parity: %s vs %s\n", (a.flow_root / "flow_septoken").string().c_str(),
               a.flow_ref.string().c_str());
   fv::Flow flow;
-  flow.load(a.flow_root / "flow_septoken");
+  flow.load(a.flow_root / "flow_septoken", a.storage);
   const fv::FlowConfig& cfg = flow.config();
   check::require(cfg.has_estimator, "flow_septoken has no estimator: re-run tools/convert_songgen_weights.py");
   const int l = cfg.latent_dim;
-  std::printf("  weights_mib=%.0f normfeat_counts=%.0f steps=%d guidance=%.2f\n", flow.weights_bytes() / 1048576.0,
-              cfg.normfeat_counts, cfg.steps, cfg.guidance);
+  std::printf("  storage=%s weights_mib=%.0f normfeat_counts=%.0f steps=%d guidance=%.2f\n",
+              h3::songgen::storage_name(flow.storage()), flow.weights_bytes() / 1048576.0, cfg.normfeat_counts,
+              cfg.steps, cfg.guidance);
   const h3::Safetensors ref(a.flow_ref);
   const std::vector<std::int64_t> ns = shape_of(ref, "flow.noise");
   check::require(ns.size() == 2 && ns[1] == l, "flow.noise: expected [T, latent_dim]");
@@ -341,7 +370,7 @@ bool run_flow(const Args& a) {
   const double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   std::printf("  frames=%d width=%lld t=%.4f velocity_ms=%.1f\n", frames, static_cast<long long>(is[1]), t0, v_ms);
   check::require(v.size() == est_v.size(), "velocity size differs from flow.est_v");
-  ok &= compare("estimator velocity (ref inputs)", v.data(), est_v.data(), v.size(), k_velocity_db).ok;
+  ok &= compare("estimator velocity (ref inputs)", v.data(), est_v.data(), v.size(), bars.velocity).ok;
 
   // inference_codes without in-context frames: input assembly (RVQ, normfeat, mask_emb) and the CFG Euler ODE.
   const std::vector<float> noise = h3::read_as<float>(ref, "flow.noise");
@@ -353,10 +382,10 @@ bool run_flow(const Args& a) {
   std::printf("  window_ms=%.1f (%d steps, CFG batch 2)\n", w_ms, cfg.steps);
   check::require(flow.taps().input.size() == est_in.size(), "window input tap size differs from flow.est_in");
   ok &= compare("window step-0 inputs", flow.taps().input.data(), est_in.data(), est_in.size(), k_features_db).ok;
-  ok &= compare("window step-0 velocity", flow.taps().velocity.data(), est_v.data(), est_v.size(), k_velocity_db).ok;
+  ok &= compare("window step-0 velocity", flow.taps().velocity.data(), est_v.data(), est_v.size(), bars.velocity).ok;
   const std::vector<float> want = h3::read_as<float>(ref, "flow.latents");
   check::require(lat.size() == want.size(), "latents size differs from flow.latents");
-  ok &= compare("inference_codes latents", lat.data(), want.data(), want.size(), k_latents_db).ok;
+  ok &= compare("inference_codes latents", lat.data(), want.data(), want.size(), bars.latents).ok;
 
   if (ref.has("flow.latents2")) {  // the next-window case: 250 in-context frames pinned and mixed into x
     const std::vector<std::int64_t> cs = shape_of(ref, "flow.incontext");
@@ -365,7 +394,7 @@ bool run_flow(const Args& a) {
                                                 h3::read_as<float>(ref, "flow.noise2"));
     const std::vector<float> want2 = h3::read_as<float>(ref, "flow.latents2");
     check::require(lat2.size() == want2.size(), "latents2 size differs from flow.latents2");
-    ok &= compare("inference_codes latents (in-context)", lat2.data(), want2.data(), want2.size(), k_latents_db).ok;
+    ok &= compare("inference_codes latents (in-context)", lat2.data(), want2.data(), want2.size(), bars.latents).ok;
   }
 
   if (ref.has("audio.wav") && ready(a.vae, a.flow_ref)) {  // Tango.code2sound end to end under the reference noise
@@ -384,7 +413,7 @@ bool run_flow(const Args& a) {
     check::require(res.windows == int(ws[0]), "decode_tracks ran a different window count than the reference");
     const std::vector<float> wav = h3::read_as<float>(ref, "audio.wav");
     check::require(res.audio.size() == wav.size(), "decoded song length differs from audio.wav");
-    ok &= compare("code2sound audio", res.audio.data(), wav.data(), wav.size(), k_song_db).ok;
+    ok &= compare("code2sound audio", res.audio.data(), wav.data(), wav.size(), bars.song).ok;
   }
   return ok;
 }
@@ -401,6 +430,8 @@ void run_e2e(const Args& a) {
   h3::songgen::PipelineOptions options;
   options.load_vae = !a.tokens_only;
   options.load_flow = !a.tokens_only;
+  options.lm.storage = a.storage;
+  options.flow_storage = a.storage;
   pipeline.load(a.root, options);
   h3::songgen::SongRequest req;
   req.conditions = a.conditions;
@@ -429,6 +460,11 @@ int main(int argc, char** argv) {
     int devs = 0;
     if (cudaGetDeviceCount(&devs) != cudaSuccess || devs <= 0) throw check::Skip{"no CUDA GPU"};
     const Args a = parse(argc, argv);
+    bars = bars_for(a.storage);
+    if (a.storage != h3::songgen::Storage::f32)
+      std::printf("storage=%s: LM logits/rows %.0f dB, flow velocity %.0f / latents %.0f / song %.0f dB, top-1 "
+                  "reported\n",
+                  h3::songgen::storage_name(a.storage), bars.logits, bars.velocity, bars.latents, bars.song);
     const bool do_lm = ready(a.lm, a.lm_ref), do_vae = ready(a.vae, a.vae_ref), do_rvq = ready(a.flow_root, a.rvq_ref);
     const bool do_flow = ready(a.flow_root, a.flow_ref);
     const bool do_e2e = !a.root.empty() && !a.conditions.empty();

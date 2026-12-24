@@ -8,6 +8,7 @@
 #include "models/audio_codec/oobleck.h"
 #include "models/songgen/llama.h"
 #include "models/songgen/ops.h"
+#include "models/songgen/storage.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
@@ -259,7 +260,11 @@ struct Flow::Impl {
     const float *ln1_w = nullptr, *ln1_b = nullptr, *qkv = nullptr, *qkv_b = nullptr, *o = nullptr, *o_b = nullptr;
     const float *ln2_w = nullptr, *ln2_b = nullptr, *fc = nullptr, *fc_b = nullptr, *proj = nullptr;
     const float *proj_b = nullptr, *sst = nullptr;  // sst [6, width]: shift / scale / gate (attn), (mlp)
+    const std::uint16_t* m16 = nullptr;  // 16-bit storage: [qkv, o, fc, proj] (the slot's offsets); null under f32
   };
+  Storage storage = Storage::f32;
+  float* slot = nullptr;  // 16-bit storage: every block's matrix pointers name this FP32 slot
+  std::size_t matrix_elems = 0;
   Arena est;
   int width = 0, inner = 0, positions = 0, head_dim = 0, mask_dim = 0, feat_dim = 0;
   std::vector<Layer> layers;
@@ -326,7 +331,14 @@ void Flow::Impl::load_estimator(const Safetensors& sf) {
                              std::size_t(6 * d) * d + std::size_t(6) * d + std::size_t(2) * d + std::size_t(2) * d +
                              std::size_t(l) * d + l + std::size_t(head_dim / 2);
   const std::size_t tensors = std::size_t(count) * 13 + 13;  // 13 per block + 13 global, each padded to 256 B
-  est.resize((std::size_t(count) * per_layer + global) * sizeof(float) + tensors * 256);
+  // 16-bit storage keeps each block's [qkv, o, fc, proj] as one 16-bit block and widens it into one FP32 slot.
+  const bool narrow = storage != Storage::f32;
+  const std::size_t off_o = std::size_t(3 * d) * d, off_fc = off_o + std::size_t(d) * d;
+  const std::size_t off_proj = off_fc + std::size_t(inner) * d;
+  matrix_elems = narrow ? off_proj + std::size_t(d) * inner : 0;
+  const std::size_t narrow_bytes =
+      narrow ? std::size_t(count) * matrix_elems * sizeof(std::uint16_t) + matrix_elems * sizeof(float) + 2 * 256 : 0;
+  est.resize((std::size_t(count) * (per_layer - matrix_elems) + global) * sizeof(float) + tensors * 256 + narrow_bytes);
   Bump b = Bump::over(est.at(0), est.capacity());
   const auto up = [&](const std::vector<float>& host) {
     float* dev = b.alloc<float>(host.size());
@@ -335,6 +347,16 @@ void Flow::Impl::load_estimator(const Safetensors& sf) {
     return static_cast<const float*>(dev);
   };
   const auto vec = [&](const std::string& name, std::int64_t n) { return up(read_f32(sf, name, {n})); };
+  std::uint16_t* packed = narrow ? b.alloc<std::uint16_t>(std::size_t(count) * matrix_elems) : nullptr;
+  slot = narrow ? b.alloc<float>(matrix_elems) : nullptr;
+  std::vector<float> staged(matrix_elems);
+  std::vector<std::uint16_t> narrowed(matrix_elems);
+  // f32: upload the matrix; 16-bit: stage it at its slot offset (uploaded with the block below).
+  const auto matrix = [&](const std::vector<float>& host, std::size_t offset) {
+    if (!narrow) return up(host);
+    std::copy(host.begin(), host.end(), staged.begin() + std::ptrdiff_t(offset));
+    return static_cast<const float*>(slot + offset);
+  };
 
   layers.resize(std::size_t(count));
   for (int i = 0; i < count; ++i) {
@@ -342,17 +364,25 @@ void Flow::Impl::load_estimator(const Safetensors& sf) {
     Layer& L = layers[std::size_t(i)];
     L.ln1_w = vec(p + "ln_1.weight", d);
     L.ln1_b = vec(p + "ln_1.bias", d);
-    L.qkv = up(conv1d_weight(sf, p + "attn.c_attn.weight", d, 3 * d));
+    L.qkv = matrix(conv1d_weight(sf, p + "attn.c_attn.weight", d, 3 * d), 0);
     L.qkv_b = vec(p + "attn.c_attn.bias", 3 * d);
-    L.o = up(conv1d_weight(sf, p + "attn.c_proj.weight", d, d));
+    L.o = matrix(conv1d_weight(sf, p + "attn.c_proj.weight", d, d), off_o);
     L.o_b = vec(p + "attn.c_proj.bias", d);
     L.ln2_w = vec(p + "ln_2.weight", d);
     L.ln2_b = vec(p + "ln_2.bias", d);
-    L.fc = up(conv1d_weight(sf, p + "mlp.c_fc.weight", d, inner));
+    L.fc = matrix(conv1d_weight(sf, p + "mlp.c_fc.weight", d, inner), off_fc);
     L.fc_b = vec(p + "mlp.c_fc.bias", inner);
-    L.proj = up(conv1d_weight(sf, p + "mlp.c_proj.weight", inner, d));
+    L.proj = matrix(conv1d_weight(sf, p + "mlp.c_proj.weight", inner, d), off_proj);
     L.proj_b = vec(p + "mlp.c_proj.bias", d);
     L.sst = up(read_f32(sf, p + "scale_shift_table", {6, d}));
+    if (narrow) {
+      songgen::storage::narrow(staged.data(), matrix_elems, storage, narrowed.data(), p + "*");
+      std::uint16_t* block = packed + std::size_t(i) * matrix_elems;
+      CUDA_CHECK(cudaMemcpyAsync(block, narrowed.data(), matrix_elems * sizeof(std::uint16_t), cudaMemcpyHostToDevice,
+                                 stream));
+      gpu::sync_setup(stream);  // narrowed is reused by the next block
+      L.m16 = block;
+    }
   }
   wpe = up(read_f32(sf, e + "wpe.weight", {positions, d}));
   const std::string te = e + "adaln_single.emb.timestep_embedder.";
@@ -462,6 +492,7 @@ void Flow::Impl::forward(int step, int batches, int frames) {
   const auto mod = [&](const float* table, int j) { return table + std::size_t(j) * d; };
   ops::add_positions(h, x_in, wpe, rows, frames, d, stream);
   for (const Layer& L : layers) {
+    if (L.m16) ops::widen(L.m16, matrix_elems, storage == Storage::f16, slot, stream);
     ops::ada_layer_norm(ops::AdaNorm{h, L.ln1_w, L.ln1_b, mod(L.sst, 1), mod(ad, 1), mod(L.sst, 0), mod(ad, 0), rows, d,
                                      cfg.layer_norm_eps, n},
                         stream);
@@ -510,9 +541,10 @@ Flow::~Flow() = default;
 Flow::Flow(Flow&&) noexcept = default;
 Flow& Flow::operator=(Flow&&) noexcept = default;
 
-void Flow::load(const fs::path& flow_dir) {
+void Flow::load(const fs::path& flow_dir, Storage storage) {
   release();
   Impl& m = *impl_;
+  m.storage = storage;
   m.cfg = read_flow_config(flow_dir);
   const Safetensors sf(flow_dir / "model.safetensors");
   std::vector<std::vector<float>> host;
@@ -568,11 +600,14 @@ void Flow::release() {
   m.work.release();
   m.layers.clear();
   m.est.release();
+  m.slot = nullptr;
+  m.matrix_elems = 0;
   m.ws.release();
   m.ws_rows = 0;
 }
 
 bool Flow::loaded() const noexcept { return impl_->loaded; }
+Storage Flow::storage() const noexcept { return impl_->storage; }
 const FlowConfig& Flow::config() const { return impl_->cfg; }
 int Flow::group(const std::string& prefix) const { return impl_->group_of(prefix); }
 std::size_t Flow::weights_bytes() const noexcept { return impl_->weights.capacity() + impl_->est.capacity(); }

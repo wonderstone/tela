@@ -5,6 +5,8 @@
 // enter as prepended embedding rows.
 #pragma once
 
+#include "h3/songgen_storage.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -40,6 +42,7 @@ Config read_config(const std::filesystem::path& lm_dir);
 struct Options {
   int capacity = 0;      // rows per sequence (conditions + pattern columns); 0 = max_dur * frame_rate + delays + 1024
   int chunk_rows = 256;  // rows per stack call: the workspace's size
+  Storage storage = Storage::f32;  // the Llama layers' matrices (h3/songgen_storage.h); tables and heads stay FP32
 };
 
 constexpr int k_slots = 2;  // 0 = conditional, 1 = unconditional (CFG)
@@ -62,8 +65,12 @@ class Model {
   // lm/{config.json, model.safetensors}.
   void load(const std::filesystem::path& lm_dir, const Options& options = {});
   void release();
+  // Frees the K/V caches and the chunk workspace and keeps the weights; the next reset / append / step plans them
+  // again (a resident service trims between songs so the flow decoder and the VAE run without the LM's caches).
+  void trim();
 
   bool loaded() const noexcept;
+  Storage storage() const noexcept;
   const Config& config() const;
   int capacity() const noexcept;
   int length(int slot) const;

@@ -4,6 +4,8 @@
 // 16-layer GPT2 estimator with adaLN-single timestep modulation, CFG Euler ODE) windowed as Tango.code2sound does.
 #pragma once
 
+#include "h3/songgen_storage.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -85,9 +87,12 @@ class Flow {
   Flow(Flow&&) noexcept;
   Flow& operator=(Flow&&) noexcept;
 
-  void load(const std::filesystem::path& flow_dir);
+  // storage applies to the estimator blocks' four matrices (h3/songgen_storage.h); RVQ tables, norms, biases and the
+  // timestep / output layers stay FP32.
+  void load(const std::filesystem::path& flow_dir, Storage storage = Storage::f32);
   void release();
   bool loaded() const noexcept;
+  Storage storage() const noexcept;
   const FlowConfig& config() const;
   int group(const std::string& prefix) const;  // index into config().rvq; throws when absent
   std::size_t weights_bytes() const noexcept;

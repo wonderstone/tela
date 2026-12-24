@@ -108,6 +108,7 @@ struct Model::Impl {
   Options options;
   Config cfg;
   bool loaded = false;
+  bool planned = false;  // caches and workspace allocated (trim() drops them)
   cudaStream_t stream = nullptr;
   int chunk = 0, capacity = 0;
 
@@ -137,7 +138,9 @@ struct Model::Impl {
 
   void load_tables(const Safetensors& sf);
   void plan_work();
+  void drop_work();
   void check_slot(int slot) const;
+  void ready_slot(int slot);  // check_slot + plan the caches when trimmed
   void run_chunk(int slot, int rows);
   void score(int first_row, int keep_rows, float* host_out, int out_row0);
   void tap(std::vector<float>& dst, const float* src, int rows);
@@ -203,11 +206,28 @@ void Model::Impl::plan_work() {
     cache_primary[s].plan(primary.config(), capacity, stream);
     cache_secondary[s].plan(secondary.config(), capacity, stream);
   }
+  planned = true;
+}
+
+void Model::Impl::drop_work() {
+  planned = false;
+  for (int s = 0; s < k_slots; ++s) {
+    cache_primary[s].release();
+    cache_secondary[s].release();
+  }
+  ws_primary.release();
+  ws_secondary.release();
+  work.release();
 }
 
 void Model::Impl::check_slot(int slot) const {
   if (!loaded) fail("model not loaded");
   if (slot < 0 || slot >= k_slots) fail("slot outside [0, k_slots)");
+}
+
+void Model::Impl::ready_slot(int slot) {
+  check_slot(slot);
+  if (!planned) plan_work();
 }
 
 void Model::Impl::tap(std::vector<float>& dst, const float* src, int rows) {
@@ -274,8 +294,8 @@ void Model::load(const fs::path& lm_dir, const Options& options) {
   const Safetensors sf(lm_dir / "model.safetensors");
   const llama::Config pc = llama::infer(sf, "primary.", m.cfg.dim, m.cfg.heads, m.cfg.eps, m.cfg.rope_theta);
   const llama::Config sc = llama::infer(sf, "secondary.", m.cfg.dim, m.cfg.heads, m.cfg.eps, m.cfg.rope_theta_sub);
-  m.primary.load(sf, "primary.", pc, m.stream);
-  m.secondary.load(sf, "secondary.", sc, m.stream);
+  m.primary.load(sf, "primary.", pc, m.stream, options.storage);
+  m.secondary.load(sf, "secondary.", sc, m.stream, options.storage);
   m.load_tables(sf);
   m.chunk = options.chunk_rows;
   if (m.chunk <= 0 || m.chunk > 4096) fail("chunk_rows outside (0, 4096]");
@@ -290,13 +310,7 @@ void Model::load(const fs::path& lm_dir, const Options& options) {
 void Model::release() {
   Impl& m = *impl_;
   m.loaded = false;
-  for (int s = 0; s < k_slots; ++s) {
-    m.cache_primary[s].release();
-    m.cache_secondary[s].release();
-  }
-  m.ws_primary.release();
-  m.ws_secondary.release();
-  m.work.release();
+  m.drop_work();
   m.tables.release();
   m.primary.release();
   m.secondary.release();
@@ -304,7 +318,12 @@ void Model::release() {
   m.heads.clear();
 }
 
+void Model::trim() {
+  if (impl_->loaded) impl_->drop_work();
+}
+
 bool Model::loaded() const noexcept { return impl_->loaded; }
+Storage Model::storage() const noexcept { return impl_->options.storage; }
 const Config& Model::config() const { return impl_->cfg; }
 int Model::capacity() const noexcept { return impl_->capacity; }
 int Model::length(int slot) const {
@@ -322,14 +341,14 @@ std::size_t Model::workspace_bytes() const noexcept {
 Taps& Model::taps() { return impl_->taps; }
 
 void Model::reset(int slot) {
-  impl_->check_slot(slot);
+  impl_->ready_slot(slot);
   impl_->cache_primary[slot].reset(impl_->stream);
   impl_->cache_secondary[slot].reset(impl_->stream);
 }
 
 std::vector<float> Model::append(int slot, std::span<const float> primary, std::span<const float> track, int keep) {
   Impl& m = *impl_;
-  m.check_slot(slot);
+  m.ready_slot(slot);
   const std::size_t d = std::size_t(m.cfg.dim);
   if (primary.empty() || primary.size() % d != 0) fail("append: primary rows must be [rows, dim]");
   const int rows = int(primary.size() / d);
@@ -356,7 +375,7 @@ std::vector<float> Model::append(int slot, std::span<const float> primary, std::
 
 std::vector<float> Model::step(int slot, std::span<const std::int32_t> columns, int keep) {
   Impl& m = *impl_;
-  m.check_slot(slot);
+  m.ready_slot(slot);
   const int depth = m.cfg.code_depth, d = m.cfg.dim;
   if (columns.empty() || columns.size() % std::size_t(depth) != 0) fail("step: columns must be [steps, code_depth]");
   const int rows = int(columns.size() / std::size_t(depth));

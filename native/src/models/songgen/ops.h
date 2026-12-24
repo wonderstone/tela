@@ -87,6 +87,20 @@ void euler_cfg(float* x, const float* v, int ld, int frames, int channels, int b
 void incontext_mix(float* x, const float* noise, const float* target, int frames, int channels, float t_now,
                    float sigma_min, cudaStream_t stream);
 
+// ---- 16-bit weight storage (h3/songgen_storage.h) ----
+
+// Rows a gemv16 call takes (a decode step is one row per CFG slot).
+constexpr int k_gemv16_rows = 4;
+
+// y = float(x) over n 16-bit weights: IEEE half when half, else BF16 (exact either way).
+void widen(const std::uint16_t* x, std::size_t n, bool half, float* y, cudaStream_t stream);
+
+// y[r, n] = beta * y[r, n] + sum_k x[r, k] * w[n, k] for 0 < rows <= k_gemv16_rows, w 16-bit [out, in] row-major
+// (IEEE half when half, else BF16) read directly, FP32 accumulation. in even, w 4-byte and x 8-byte aligned, y not
+// aliasing x; beta == 0 never reads y.
+void gemv16(const std::uint16_t* w, bool half, const float* x, int rows, int out, int in, float* y, float beta,
+            cudaStream_t stream);
+
 // out[r, c] = sum_q table_q[codes[q, r], c] for n_q codebooks of [rows_q, dim] (RVQ codebook gather).
 void gather_codes(const float* tables, int n_q, int table_rows, int dim, const std::int32_t* codes, int frames,
                   float* out, cudaStream_t stream);

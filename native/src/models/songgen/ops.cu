@@ -2,7 +2,11 @@
 
 #include "core/check.h"
 
+#include <cuda_fp16.h>
+
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -248,11 +252,74 @@ __global__ void incontext_mix_kernel(float* x, const float* __restrict__ noise, 
   x[idx] = (1.0f - (1.0f - sigma_min) * t_now) * noise[idx] + t_now * target[idx];
 }
 
+__device__ __forceinline__ float widen_one(std::uint32_t bits16, bool half) {
+  return half ? __half2float(__ushort_as_half(static_cast<unsigned short>(bits16))) : __uint_as_float(bits16 << 16);
+}
+
+__global__ void widen_kernel(const std::uint16_t* __restrict__ x, std::size_t n, bool half, float* __restrict__ y) {
+  const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
+  for (std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+    y[i] = widen_one(x[i], half);
+}
+
+// One warp per output column: lanes stride the row in weight pairs (one 32-bit load = two 16-bit weights, 128 bytes
+// per warp step), every input row accumulates in a register, then a warp reduction.
+__global__ void gemv16_kernel(const std::uint32_t* __restrict__ w, bool half, const float* __restrict__ x, int rows,
+                              int out, int in, float* __restrict__ y, float beta) {
+  const int col = int((std::size_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5);
+  const int lane = threadIdx.x & 31;
+  if (col >= out) return;  // the whole warp shares col
+  const int pairs = in / 2;
+  const std::uint32_t* row = w + std::size_t(col) * pairs;
+  float acc[k_gemv16_rows] = {};
+  for (int p = lane; p < pairs; p += 32) {
+    const std::uint32_t bits = row[p];
+    const float w0 = widen_one(bits & 0xffffu, half), w1 = widen_one(bits >> 16, half);
+#pragma unroll
+    for (int r = 0; r < k_gemv16_rows; ++r) {
+      if (r < rows) {
+        const float2 xv = reinterpret_cast<const float2*>(x + std::size_t(r) * in)[p];
+        acc[r] = fmaf(w1, xv.y, fmaf(w0, xv.x, acc[r]));
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < k_gemv16_rows; ++r) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], o);
+  }
+  if (lane != 0) return;
+  for (int r = 0; r < rows; ++r) {
+    float* dst = y + std::size_t(r) * out + col;
+    *dst = beta == 0.0f ? acc[r] : fmaf(beta, *dst, acc[r]);
+  }
+}
+
 void require(bool ok, const char* what) {
   if (!ok) throw std::runtime_error(std::string("songgen ops: ") + what);
 }
 
+bool aligned(const void* p, std::uintptr_t bytes) { return (reinterpret_cast<std::uintptr_t>(p) & (bytes - 1)) == 0; }
+
 }  // namespace
+
+void widen(const std::uint16_t* x, std::size_t n, bool half, float* y, cudaStream_t stream) {
+  require(x && y, "widen: null pointer");
+  if (n == 0) return;
+  const unsigned blocks = unsigned(std::min<std::size_t>(blocks_for(n), 4096));
+  widen_kernel<<<blocks, k_threads, 0, stream>>>(x, n, half, y);
+  launched();
+}
+
+void gemv16(const std::uint16_t* w, bool half, const float* x, int rows, int out, int in, float* y, float beta,
+            cudaStream_t stream) {
+  require(w && x && y && rows > 0 && rows <= k_gemv16_rows && out > 0 && in > 0, "gemv16: bad arguments");
+  require(in % 2 == 0 && aligned(w, 4) && aligned(x, 8), "gemv16: needs an even width, 4-byte w and 8-byte x");
+  const std::size_t threads = std::size_t(out) * 32;
+  gemv16_kernel<<<blocks_for(threads), k_threads, 0, stream>>>(reinterpret_cast<const std::uint32_t*>(w), half, x,
+                                                               rows, out, in, y, beta);
+  launched();
+}
 
 void rms_norm(const float* x, const float* w, int rows, int cols, float eps, float* y, cudaStream_t stream) {
   require(x && w && y && rows > 0 && cols > 0, "rms_norm: bad arguments");

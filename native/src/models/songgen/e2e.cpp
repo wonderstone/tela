@@ -108,7 +108,7 @@ void Pipeline::load(const fs::path& root, const PipelineOptions& options) {
   lm_.load(root / "lm", options.lm);
   if (options.load_vae) vae_.load(root / "vae");
   if (options.load_flow) {
-    flow_.load(root / "flow_septoken");
+    flow_.load(root / "flow_septoken", options.flow_storage);
     if (!flow_.config().has_estimator)
       fail((root / "flow_septoken").string() + " has no estimator config (re-run tools/convert_songgen_weights.py)");
   }
@@ -122,14 +122,24 @@ void Pipeline::release() {
 
 flow_vae::DecodeResult Pipeline::decode(const lm::Result& tokens, Output output,
                                         const flow_vae::DecodeOptions& options) {
-  if (output == Output::separate) fail("decode: pick mixed, vocal or bgm");
   if (tokens.code_depth < 3 || tokens.frames <= 0) fail("decode: tokens need the vocal and bgm codebooks");
+  const std::vector<std::int32_t> vocal = track_row(tokens, 1), bgm = track_row(tokens, 2);
+  return decode_tracks(vocal, bgm, output, options);
+}
+
+flow_vae::DecodeResult Pipeline::decode_tracks(std::span<const std::int32_t> vocal_codes,
+                                               std::span<const std::int32_t> bgm_codes, Output output,
+                                               const flow_vae::DecodeOptions& options) {
+  if (output == Output::separate) fail("decode: pick mixed, vocal or bgm");
+  if (vocal_codes.empty() || vocal_codes.size() != bgm_codes.size()) fail("decode: vocal / bgm codes must be [frames]");
   const flow_vae::FlowConfig& fc = flow_.config();
-  std::vector<std::int32_t> vocal = track_row(tokens, 1), bgm = track_row(tokens, 2);
+  std::vector<std::int32_t> vocal(vocal_codes.begin(), vocal_codes.end());
+  std::vector<std::int32_t> bgm(bgm_codes.begin(), bgm_codes.end());
   // codeclm.py generate_audio: 'bgm' silences the vocal track with code 3142, 'vocal' the bgm track with 9670.
   if (output == Output::bgm) std::fill(vocal.begin(), vocal.end(), fc.fill_vocal);
   if (output == Output::vocal) std::fill(bgm.begin(), bgm.end(), fc.fill_bgm);
-  return flow_vae::decode_tracks(flow_, vae_, vocal, bgm, tokens.frames, options);
+  const int frames = int(vocal.size());
+  return flow_vae::decode_tracks(flow_, vae_, vocal, bgm, frames, options);
 }
 
 SongResult Pipeline::generate(const SongRequest& request) {

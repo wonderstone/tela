@@ -1,6 +1,6 @@
 {
   "service": "tela-songgen",
-  "milestone": "M3 template (serve wiring lands in M3; M1 ships the converter, LeLM, VAE and RVQ front end)",
+  "milestone": "M1 layout notes; the M3 service template is native/presets/songgen_service.json (h3 serve --songgen)",
   "listen": "127.0.0.1:18700",
   "model_root": "E:/TelaModels/songgen",
   "layout": {

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,9 +22,10 @@ Output parse_output(std::string_view name);  // "mixed" | "separate" | "vocal" |
 const char* output_name(Output output);
 
 struct PipelineOptions {
-  lm::Options lm;
+  lm::Options lm;  // lm.storage: the Llama layers
   bool load_vae = true;
   bool load_flow = true;  // flow_septoken (the decoder); flow_1rvq only tokenizes prompts and is not loaded
+  Storage flow_storage = Storage::f32;  // the estimator blocks; the VAE is FP32 in every mode
 };
 
 struct SongRequest {
@@ -60,6 +62,10 @@ class Pipeline {
   SongResult generate(const SongRequest& request);
   // codes [code_depth, frames] (lm::Result layout) -> audio for one output (not separate).
   flow_vae::DecodeResult decode(const lm::Result& tokens, Output output, const flow_vae::DecodeOptions& options);
+  // vocal / bgm codes [frames] -> audio for one output (not separate): 'bgm' silences the vocal track (fill_vocal),
+  // 'vocal' the bgm track (fill_bgm), as codeclm.py generate_audio does.
+  flow_vae::DecodeResult decode_tracks(std::span<const std::int32_t> vocal, std::span<const std::int32_t> bgm,
+                                       Output output, const flow_vae::DecodeOptions& options);
 
  private:
   lm::Model lm_;

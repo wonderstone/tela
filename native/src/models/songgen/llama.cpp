@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "kernels/linear/blas.h"
 #include "models/songgen/ops.h"
+#include "models/songgen/storage.h"
 
 #include <algorithm>
 #include <cmath>
@@ -70,10 +71,52 @@ Config infer(const Safetensors& sf, const std::string& prefix, int hidden, int h
   return c;
 }
 
-void Stack::load(const Safetensors& sf, const std::string& prefix, const Config& cfg, cudaStream_t stream) {
+namespace {
+
+// The final norm and the RoPE inverse frequencies, shared by both storage layouts.
+void load_tail(const Safetensors& sf, const std::string& prefix, const Config& cfg, Bump& b, cudaStream_t stream,
+               const float*& norm_out, float*& inv_out) {
+  const std::int64_t h = cfg.hidden;
+  const std::string norm_name = prefix + "norm";
+  tensor(sf, norm_name, {h});
+  std::vector<float> norm(static_cast<std::size_t>(h));
+  read_into(sf, norm_name, norm.data(), norm.size());
+  float* norm_dev = b.alloc<float>(std::size_t(h));
+  CUDA_CHECK(cudaMemcpyAsync(norm_dev, norm.data(), norm.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  norm_out = norm_dev;
+
+  std::vector<float> inv(static_cast<std::size_t>(cfg.head_dim / 2));
+  for (std::size_t i = 0; i < inv.size(); ++i) {
+    const float exponent = float(2 * i) / float(cfg.head_dim);
+    inv[i] = 1.0f / float(std::pow(double(float(cfg.rope_theta)), double(exponent)));
+  }
+  inv_out = b.alloc<float>(inv.size());
+  CUDA_CHECK(cudaMemcpyAsync(inv_out, inv.data(), inv.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  gpu::sync_setup(stream);  // norm and inv are stack temporaries
+}
+
+}  // namespace
+
+void Stack::load(const Safetensors& sf, const std::string& prefix, const Config& cfg, cudaStream_t stream,
+                 Storage storage) {
   release();
   cfg_ = cfg;
+  storage_ = storage;
   const std::int64_t h = cfg.hidden, qw = cfg.q_width(), kvw = cfg.kv_width(), in = cfg.intermediate;
+  if (storage != Storage::f32) {
+    matrix_elems_ = std::size_t(cfg.qkv_width()) * h + std::size_t(h) * qw + std::size_t(3 * in) * h;
+    Bump plan = Bump::measure();
+    for (int i = 0; i < cfg.layers; ++i) plan.alloc<float>(std::size_t(2 * h));
+    plan.alloc<float>(std::size_t(h));
+    plan.alloc<float>(std::size_t(cfg.head_dim / 2));
+    plan.alloc<std::uint16_t>(std::size_t(cfg.layers) * matrix_elems_);
+    plan.alloc<float>(matrix_elems_);
+    arena_.resize(plan.offset);
+    Bump b = Bump::over(arena_.at(0), arena_.capacity());
+    load_narrow(sf, prefix, b, stream);
+    sf.advise_dontneed();
+    return;
+  }
   const std::size_t layer_floats =
       std::size_t(2 * h) + std::size_t(cfg.qkv_width()) * h + std::size_t(h) * qw + std::size_t(3 * in) * h;
   Bump plan = Bump::measure();
@@ -107,23 +150,72 @@ void Stack::load(const Safetensors& sf, const std::string& prefix, const Config&
     l.gate_up = l.mlp_norm + h;  // gate then up, contiguous
     l.down = l.gate_up + std::size_t(2 * in) * h;
   }
-  const std::string norm_name = prefix + "norm";
-  tensor(sf, norm_name, {h});
-  std::vector<float> norm(static_cast<std::size_t>(h));
-  read_into(sf, norm_name, norm.data(), norm.size());
-  float* norm_dev = b.alloc<float>(std::size_t(h));
-  CUDA_CHECK(cudaMemcpyAsync(norm_dev, norm.data(), norm.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-  norm_ = norm_dev;
-
-  std::vector<float> inv(std::size_t(cfg.head_dim / 2));
-  for (std::size_t i = 0; i < inv.size(); ++i) {
-    const float exponent = float(2 * i) / float(cfg.head_dim);
-    inv[i] = 1.0f / float(std::pow(double(float(cfg.rope_theta)), double(exponent)));
-  }
-  inv_freq_ = b.alloc<float>(inv.size());
-  CUDA_CHECK(cudaMemcpyAsync(inv_freq_, inv.data(), inv.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-  gpu::sync_setup(stream);
+  load_tail(sf, prefix, cfg, b, stream, norm_, inv_freq_);
   sf.advise_dontneed();
+}
+
+// 16-bit layout: per layer the two FP32 norms, then the final norm and inv_freq, then every layer's matrices
+// [q; k; v, o, gate; up, down] rounded to 16 bits (the FP32 slot's in-layer offsets), then the one FP32 slot.
+void Stack::load_narrow(const Safetensors& sf, const std::string& prefix, Bump& b, cudaStream_t stream) {
+  const Config& cfg = cfg_;
+  const std::int64_t h = cfg.hidden, qw = cfg.q_width(), kvw = cfg.kv_width(), in = cfg.intermediate;
+  std::vector<float*> norms(static_cast<std::size_t>(cfg.layers));
+  for (float*& n : norms) n = b.alloc<float>(std::size_t(2 * h));
+  load_tail(sf, prefix, cfg, b, stream, norm_, inv_freq_);
+  std::uint16_t* packed = b.alloc<std::uint16_t>(std::size_t(cfg.layers) * matrix_elems_);
+  slot_ = b.alloc<float>(matrix_elems_);
+  packed_ = packed;
+
+  const std::size_t off_o = std::size_t(cfg.qkv_width()) * h;
+  const std::size_t off_gate_up = off_o + std::size_t(h) * qw;
+  const std::size_t off_down = off_gate_up + std::size_t(2 * in) * h;
+  std::vector<float> staged(matrix_elems_);
+  std::vector<float> norm_pair(static_cast<std::size_t>(2 * h));
+  std::vector<std::uint16_t> narrowed(matrix_elems_);
+  const std::vector<std::vector<std::int64_t>> shapes = {{qw, h}, {kvw, h}, {kvw, h}, {h, qw},
+                                                         {in, h}, {in, h}, {h, in}};
+  const char* const leaves[] = {"q", "k", "v", "o", "gate", "up", "down"};
+  layers_.resize(std::size_t(cfg.layers));
+  for (int i = 0; i < cfg.layers; ++i) {
+    const std::string p = prefix + "layers." + std::to_string(i) + ".";
+    tensor(sf, p + "attn_norm", {h});
+    tensor(sf, p + "mlp_norm", {h});
+    read_into(sf, p + "attn_norm", norm_pair.data(), std::size_t(h));
+    read_into(sf, p + "mlp_norm", norm_pair.data() + h, std::size_t(h));
+    float* dst = staged.data();
+    for (std::size_t t = 0; t < shapes.size(); ++t) {
+      const std::string name = p + leaves[t];
+      const TensorView& v = tensor(sf, name, shapes[t]);
+      read_into(sf, name, dst, elems(v));
+      dst += elems(v);
+    }
+    if (std::size_t(dst - staged.data()) != matrix_elems_) fail(p + ": matrix layout mismatch");
+    songgen::storage::narrow(staged.data(), matrix_elems_, storage_, narrowed.data(), p + "*");
+    std::uint16_t* layer16 = packed + std::size_t(i) * matrix_elems_;
+    float* layer_norms = norms[std::size_t(i)];
+    CUDA_CHECK(cudaMemcpyAsync(layer16, narrowed.data(), matrix_elems_ * sizeof(std::uint16_t), cudaMemcpyHostToDevice,
+                               stream));
+    CUDA_CHECK(cudaMemcpyAsync(layer_norms, norm_pair.data(), norm_pair.size() * sizeof(float), cudaMemcpyHostToDevice,
+                               stream));
+    gpu::sync_setup(stream);  // narrowed and norm_pair are reused by the next layer
+    Layer& l = layers_[std::size_t(i)];
+    l.attn_norm = layer_norms;
+    l.mlp_norm = layer_norms + h;
+    l.qkv = slot_;
+    l.o = slot_ + off_o;
+    l.gate_up = slot_ + off_gate_up;
+    l.down = slot_ + off_down;
+    l.qkv16 = layer16;
+    l.o16 = layer16 + off_o;
+    l.gate_up16 = layer16 + off_gate_up;
+    l.down16 = layer16 + off_down;
+  }
+}
+
+void Stack::stage(int layer, cudaStream_t stream) const {
+  if (!narrow()) return;
+  if (layer < 0 || layer >= cfg_.layers) fail("stage: layer out of range");
+  ops::widen(packed_ + std::size_t(layer) * matrix_elems_, matrix_elems_, storage_ == Storage::f16, slot_, stream);
 }
 
 void Stack::release() {
@@ -131,6 +223,9 @@ void Stack::release() {
   arena_.release();
   norm_ = nullptr;
   inv_freq_ = nullptr;
+  packed_ = nullptr;
+  slot_ = nullptr;
+  matrix_elems_ = 0;
 }
 
 void Cache::plan(const Config& cfg, int capacity, cudaStream_t stream) {
@@ -244,10 +339,18 @@ void forward(const Stack& stack, Workspace& ws, float* hidden, int rows, Cache& 
   cudaStream_t s = ws.stream;
   const int pos0 = cache.length(), qkvw = c.qkv_width(), kvw = c.kv_width();
   const std::size_t row_bytes = std::size_t(kvw) * sizeof(float), pitch = std::size_t(qkvw) * sizeof(float);
+  const bool direct = stack.narrow() && rows <= ops::k_gemv16_rows;  // read the 16-bit weights in place
+  const bool half = stack.storage() == Storage::f16;
+  const auto matmul = [&](int out, int in, const float* x, const float* w, const std::uint16_t* w16, float* y,
+                          float beta) {
+    if (direct) ops::gemv16(w16, half, x, rows, out, in, y, beta, s);
+    else project(ws, rows, out, in, x, w, y, beta);
+  };
   for (int i = 0; i < c.layers; ++i) {
     const Layer& l = stack.layers()[std::size_t(i)];
+    if (!direct) stack.stage(i, s);
     ops::rms_norm(hidden, l.attn_norm, rows, c.hidden, c.eps, ws.normed, s);
-    project(ws, rows, qkvw, c.hidden, ws.normed, l.qkv, ws.qkv, 0.0f);
+    matmul(qkvw, c.hidden, ws.normed, l.qkv, l.qkv16, ws.qkv, 0.0f);
     ops::rope(ws.qkv, qkvw, rows, c.heads, c.head_dim, pos0, stack.inv_freq(), s);
     ops::rope(ws.qkv + c.q_width(), qkvw, rows, c.kv_heads, c.head_dim, pos0, stack.inv_freq(), s);
     CUDA_CHECK(cudaMemcpy2DAsync(cache.keys(i) + std::size_t(pos0) * kvw, row_bytes, ws.qkv + c.q_width(), pitch,
@@ -268,11 +371,11 @@ void forward(const Stack& stack, Workspace& ws, float* hidden, int rows, Cache& 
                  .causal = true,
                  .out = ws.attn},
                 s);
-    project(ws, rows, c.hidden, c.q_width(), ws.attn, l.o, hidden, 1.0f);
+    matmul(c.hidden, c.q_width(), ws.attn, l.o, l.o16, hidden, 1.0f);
     ops::rms_norm(hidden, l.mlp_norm, rows, c.hidden, c.eps, ws.normed, s);
-    project(ws, rows, 2 * c.intermediate, c.hidden, ws.normed, l.gate_up, ws.gate_up, 0.0f);
+    matmul(2 * c.intermediate, c.hidden, ws.normed, l.gate_up, l.gate_up16, ws.gate_up, 0.0f);
     ops::silu_mul(ws.gate_up, rows, c.intermediate, ws.act, s);
-    project(ws, rows, c.hidden, c.intermediate, ws.act, l.down, hidden, 1.0f);
+    matmul(c.hidden, c.intermediate, ws.act, l.down, l.down16, hidden, 1.0f);
   }
   cache.advance(rows);
 }

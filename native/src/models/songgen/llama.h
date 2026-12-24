@@ -3,11 +3,14 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/bump.h"
 #include "core/safetensors.h"
+#include "h3/songgen_storage.h"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -27,6 +30,9 @@ struct Config {
 // intermediate and kv_heads come from the file (shapes checked), heads / eps / rope_theta from the caller.
 Config infer(const Safetensors& sf, const std::string& prefix, int hidden, int heads, float eps, double rope_theta);
 
+// Under 16-bit storage the matrix pointers name the stack's shared FP32 slot (valid after Stack::stage) and the *16
+// pointers the layer's own 16-bit copy; under f32 the matrix pointers are resident and the *16 pointers null. The norms
+// are FP32 and resident in every mode.
 struct Layer {
   const float* attn_norm = nullptr;
   const float* qkv = nullptr;  // [q; k; v] rows, [qkv_width, hidden]
@@ -34,11 +40,16 @@ struct Layer {
   const float* mlp_norm = nullptr;
   const float* gate_up = nullptr;  // [gate; up] rows, [2 * intermediate, hidden]
   const float* down = nullptr;     // [hidden, intermediate]
+  const std::uint16_t* qkv16 = nullptr;
+  const std::uint16_t* o16 = nullptr;
+  const std::uint16_t* gate_up16 = nullptr;
+  const std::uint16_t* down16 = nullptr;
 };
 
 class Stack {
  public:
-  void load(const Safetensors& sf, const std::string& prefix, const Config& cfg, cudaStream_t stream);
+  void load(const Safetensors& sf, const std::string& prefix, const Config& cfg, cudaStream_t stream,
+            Storage storage = Storage::f32);
   void release();
 
   const Config& config() const { return cfg_; }
@@ -46,13 +57,23 @@ class Stack {
   const float* norm() const { return norm_; }
   const float* inv_freq() const { return inv_freq_; }
   std::size_t bytes() const { return arena_.capacity(); }
+  Storage storage() const { return storage_; }
+  bool narrow() const { return storage_ != Storage::f32; }
+  // 16-bit storage: widens layer `layer`'s matrices into the slot its FP32 pointers name. A no-op under f32.
+  void stage(int layer, cudaStream_t stream) const;
 
  private:
+  void load_narrow(const Safetensors& sf, const std::string& prefix, Bump& b, cudaStream_t stream);
+
   Config cfg_;
   Arena arena_;
   std::vector<Layer> layers_;
   const float* norm_ = nullptr;
   float* inv_freq_ = nullptr;
+  Storage storage_ = Storage::f32;
+  const std::uint16_t* packed_ = nullptr;  // layer l's matrices at packed_ + l * matrix_elems_
+  float* slot_ = nullptr;
+  std::size_t matrix_elems_ = 0;
 };
 
 // One sequence's K/V rows per layer, [capacity, kv_width] each, and an additive key bias row (0 or -inf).
@@ -101,7 +122,8 @@ void gemm(void* blas, std::size_t blas_bytes, cudaStream_t stream, int rows, int
 void project(const Workspace& ws, int rows, int out, int in, const float* x, const float* w, float* y, float beta);
 
 // hidden [rows, hidden] continues the cache's sequence (positions cache.length .. + rows) through every layer, in
-// place; the final norm is not applied.
+// place; the final norm is not applied. Under 16-bit storage a pass of at most ops::k_gemv16_rows rows reads the 16-bit
+// matrices directly (gemv16); a longer one widens each layer into the slot and runs the FP32 GEMMs.
 void forward(const Stack& stack, Workspace& ws, float* hidden, int rows, Cache& cache);
 
 }  // namespace h3::songgen::llama
