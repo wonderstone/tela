@@ -381,6 +381,8 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
     if (r.mode == Mode::separate) {
       r.out_vocal = detail::confine(stem_path(raw, r.mode, "vocal"), name + " vocal stem", k_exts, lim.allowed_roots);
       r.out_bgm = detail::confine(stem_path(raw, r.mode, "bgm"), name + " bgm stem", k_exts, lim.allowed_roots);
+      if (r.out == r.out_vocal || r.out == r.out_bgm || r.out_vocal == r.out_bgm)
+        reject(name + ": separate output destinations must resolve to three distinct files");
     }
   }
   if (r.out.empty() && !r.base64) reject("'output_path' (or 'out') is required unless \"response_format\": \"base64\"");

@@ -293,6 +293,12 @@ void check_roots(const fs::path& tmp) {
   const sg::Request ir = sg::parse_request(inner, rooted);
   check::require(ir.out_vocal == allowed_c / "sub" / "kept_vocal.wav" && ir.out_bgm == allowed_c / "inner_bgm.wav",
                  "an in-root stem link resolves to its in-root target");
+
+  // Regression: an in-root main symlink aliasing its own vocal stem must be rejected (HTTP 400).
+  fs::create_symlink(allowed / "alias_vocal.wav", allowed / "alias.wav");
+  json aliased = sep;
+  aliased["output_path"] = (allowed / "alias.wav").string();
+  expect_reject(aliased, rooted, "three distinct files", "aliased separate mix and vocal stem");
 }
 
 std::vector<float> sine(int frames, float amplitude, float hz) {
