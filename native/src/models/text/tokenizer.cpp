@@ -746,6 +746,55 @@ Tokenizer Tokenizer::from_json_str(std::string_view json_text, bool add_h3_extra
   return tok;
 }
 
+Tokenizer Tokenizer::from_base_bpe(const std::filesystem::path& dir,
+                                   std::span<const std::pair<std::string_view, std::int32_t>> added_tokens) {
+  namespace fs = std::filesystem;
+  Tokenizer tok;
+  tok.vocab_.reserve(200000);
+  tok.ranks_.reserve(200000);
+  tok.added_map_.reserve(added_tokens.size() + 8);
+  std::error_code ec;
+  const fs::path vocab_path = dir / "vocab.json";
+  const fs::path merges_path = dir / "merges.txt";
+  const fs::path tok_json_path = dir / "tokenizer.json";
+  if (fs::is_regular_file(vocab_path, ec) && fs::is_regular_file(merges_path, ec)) {
+    const std::string json_buf = read_file(vocab_path);
+    VocabSax sax(tok.vocab_);
+    if (!nlohmann::json::sax_parse(json_buf, &sax) || sax.depth != 0)
+      throw std::runtime_error("tokenizer: malformed vocab.json in " + dir.string());
+    const std::string merges_buf = read_file(merges_path);
+    const std::string_view sv(merges_buf);
+    std::size_t pos = 0;
+    int rank = 0;
+    while (pos < sv.size()) {
+      std::size_t nl = sv.find('\n', pos);
+      if (nl == std::string_view::npos) nl = sv.size();
+      std::string_view line = sv.substr(pos, nl - pos);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      pos = nl + 1;
+      if (line.empty() || (rank == 0 && line.starts_with("#version:"))) continue;
+      tok.ranks_.emplace(std::string(line), rank++);
+    }
+  } else if (fs::is_regular_file(tok_json_path, ec)) {
+    const std::string json_buf = read_file(tok_json_path);
+    std::unordered_map<std::string, AddedToken, StringHash, StringEq> ignored;
+    TokenizerJsonSax sax(tok.vocab_, tok.ranks_, ignored);
+    if (!nlohmann::json::sax_parse(json_buf, &sax) || sax.depth != 0)
+      throw std::runtime_error("tokenizer: malformed tokenizer.json in " + dir.string());
+  } else {
+    throw std::runtime_error("tokenizer: missing Qwen2 BPE files (expected vocab.json + merges.txt or tokenizer.json) in " +
+                             dir.string());
+  }
+  tok.marks_ = false;
+  for (const auto& [content, id] : added_tokens) {
+    if (content.empty() || id < 0)
+      throw std::runtime_error("tokenizer: invalid added token in " + dir.string());
+    tok.added_map_.insert_or_assign(std::string(content), AddedToken{id, true});
+  }
+  tok.finalize(false, dir.string());
+  return tok;
+}
+
 void Tokenizer::finalize(bool add_h3_extras, std::string_view label) {
   std::int32_t max_id = 0;
   for (const auto& [_, id] : vocab_) {

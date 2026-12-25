@@ -483,7 +483,9 @@ void* alloc_hugepage(std::size_t bytes) {
   if (start > base) ::munmap(raw, start - base);
   if (base + span > start + mapped) ::munmap(reinterpret_cast<void*>(start + mapped), base + span - start - mapped);
   void* ptr = reinterpret_cast<void*>(start);
+#ifdef MADV_HUGEPAGE
   ::madvise(ptr, mapped, MADV_HUGEPAGE);
+#endif
   return ptr;
 #endif
 }

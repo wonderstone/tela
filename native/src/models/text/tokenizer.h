@@ -33,6 +33,9 @@ class Tokenizer {
   Tokenizer() = default;
   explicit Tokenizer(const std::filesystem::path& dir, bool add_h3_extras = true);
   static Tokenizer from_json_str(std::string_view json_text, bool add_h3_extras = false);
+  // Loads base Qwen2 BPE (vocab.json + merges.txt, or tokenizer.json) with only explicit added tokens.
+  static Tokenizer from_base_bpe(const std::filesystem::path& dir,
+                                 std::span<const std::pair<std::string_view, std::int32_t>> added_tokens);
 
   std::vector<std::int32_t> encode(std::string_view text) const;
   std::string decode(std::span<const std::int32_t> ids, bool skip_special_tokens = false) const;

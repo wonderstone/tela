@@ -68,7 +68,7 @@ std::string usage_text() {
       "       tela serve --acemusic-flash --acemusic-model-dir <models> [--listen 127.0.0.1:18650] [--lm-f32-resident] [--dit-f32-resident] [--acemusic-allow-root <dir> ...] [--acemusic-max-duration 600] [--acemusic-no-preload]\n"
       "       tela serve --diffrhythm2 --diffrhythm2-model-dir <dr2_tela> [--listen 127.0.0.1:18710] [--diffrhythm2-dtype f32|bf16|f16] [--diffrhythm2-dit <dir>] [--diffrhythm2-vocoder <dir>] [--diffrhythm2-allow-root <dir> ...] [--diffrhythm2-max-duration 600] [--diffrhythm2-no-preload]\n"
       "       tela serve --soulxsinger --model-dir <models/soulxsinger> [--listen 127.0.0.1:18690] [--dtype fp32|bf16] [--peer-yields default|<port,...>] [--peer-yield-path /free] [--soulxsinger-allow-root <dir> ...] [--soulxsinger-max-seconds 300] [--soulxsinger-max-prompt-seconds 30] [--soulxsinger-no-preload]\n"
-      "       tela serve --songgen --songgen-model-dir <songgen_root> [--listen 127.0.0.1:18700] [--songgen-dtype bf16|f16|f32] [--songgen-allow-root <dir> ...] [--songgen-max-duration 150] [--songgen-no-preload]\n"
+      "       tela serve --songgen --songgen-model-dir <songgen_root> [--songgen-tokenizer-dir <dir>] [--listen 127.0.0.1:18700] [--songgen-dtype bf16|f16|f32] [--songgen-allow-root <dir> ...] [--songgen-max-duration 150] [--songgen-no-preload]\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -406,6 +406,9 @@ cli::ServeConfig parse_serve(const std::vector<std::string>& args) {
     } else if (key == "songgen-model-dir") {
       cfg.songgen.enabled = true;
       cfg.songgen.model_dir = cur.need(key, eq);
+    } else if (key == "songgen-tokenizer-dir") {
+      cfg.songgen.enabled = true;
+      cfg.songgen.tokenizer_dir = cur.need(key, eq);
     } else if (key == "songgen-dtype") {
       cfg.songgen.enabled = true;
       cfg.songgen.dtype = cur.need(key, eq);

@@ -3,6 +3,7 @@
 // generate.py with the separate tokenizer does (the mixed codebook only steers the LM; decoding reads codebooks 1, 2).
 #pragma once
 
+#include "h3/songgen_conditioner.h"
 #include "h3/songgen_flow_vae.h"
 #include "h3/songgen_lm.h"
 
@@ -26,12 +27,14 @@ struct PipelineOptions {
   bool load_vae = true;
   bool load_flow = true;  // flow_septoken (the decoder); flow_1rvq only tokenizes prompts and is not loaded
   Storage flow_storage = Storage::f32;  // the estimator blocks; the VAE is FP32 in every mode
+  bool load_conditioner = false;        // native Qwen2 text frontend (lm/model.safetensors cond.* + tokenizer)
+  std::filesystem::path tokenizer_dir;  // optional explicit tokenizer dir; empty = find_tokenizer_dir(root)
 };
 
 struct SongRequest {
-  // safetensors from tools/dump_songgen_parity.py --conditions: cond_prefix / cond_track F32 [P, D], uncond_prefix /
-  // uncond_track F32 [Pu, D], optional banned_mixed I32 [n]. For Output::bgm the reference conditions on lyrics '.'.
+  // Either `conditions` (safetensors from tools/dump_songgen_parity.py --conditions) OR `text` (native frontend).
   std::filesystem::path conditions;
+  std::optional<TextPrompt> text;
   double duration_seconds = 30.0;
   std::uint64_t seed = 0;
   std::optional<lm::Sampling> sampling;  // nullopt = lm/config.json's defaults
@@ -58,6 +61,7 @@ class Pipeline {
   lm::Model& lm() { return lm_; }
   flow_vae::Vae& vae() { return vae_; }
   flow_vae::Flow& flow() { return flow_; }
+  TextConditioner& conditioner() { return conditioner_; }
 
   SongResult generate(const SongRequest& request);
   // codes [code_depth, frames] (lm::Result layout) -> audio for one output (not separate).
@@ -71,6 +75,7 @@ class Pipeline {
   lm::Model lm_;
   flow_vae::Vae vae_;
   flow_vae::Flow flow_;
+  TextConditioner conditioner_;
 };
 
 // Fills the cond / uncond rows (and banned_mixed) of a request from a conditions file.
