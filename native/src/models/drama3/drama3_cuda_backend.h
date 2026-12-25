@@ -8,6 +8,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace h3::drama3 {
 
@@ -77,7 +78,51 @@ class Drama3Backend {
   //   y_sh_out = down_shexp(silu(gate_shexp(x)) * up_shexp(x)).
   virtual void shared_expert_swiglu_forward(int layer_idx, const float* x_normed,
                                             float* y_sh_out) = 0;
+
+  // Causal 1D convolution with exact left-padding `(kernel_size - 1) * dilation` and right_pad = 0.
+  // Supports groups == 1 (weight [out_channels, in_channels, kernel_size]) and depthwise
+  // groups == in_channels == out_channels (weight [out_channels, kernel_size]).
+  // x_ct is [in_channels, in_frames]; out_ct is [out_channels, (in_frames - 1) / stride + 1].
+  // bias_o may be nullptr.
+  virtual void causal_conv1d(const float* x_ct, int in_channels, int out_channels, int in_frames,
+                             const float* weight, const float* bias_o, int kernel_size, int stride,
+                             int dilation, int groups, float* out_ct) = 0;
+
+  // Causal 1D transposed convolution with exact right-only crop `max(0, kernel_size - stride)`.
+  // weight is [in_channels, out_channels, kernel_size]; x_ct is [in_channels, in_frames];
+  // out_ct is [out_channels, (in_frames - 1) * stride - max(0, kernel_size - stride) + kernel_size].
+  // bias_o may be nullptr.
+  virtual void causal_conv_transpose1d(const float* x_ct, int in_channels, int out_channels,
+                                       int in_frames, const float* weight, const float* bias_o,
+                                       int kernel_size, int stride, float* out_ct) = 0;
+
+  // In-place Snake / SnakeBeta activation on x_ct [channels, frames].
+  // When beta_c == nullptr: x + sin^2(alpha * x) / alpha (no-op when |alpha| < 1e-12).
+  // When beta_c != nullptr: Fish DAC log-parameterized SnakeBeta with
+  //   a = exp(clamp(alpha, -10, 10)), inv_b = exp(-clamp(beta, -10, 10)),
+  //   x + sin^2(a * x) * inv_b.
+  virtual void snake_activation(float* x_ct, int channels, int frames, const float* alpha_c,
+                                const float* beta_c) = 0;
+
+  // End-to-end vocoder decode (Stage 3 ConvNeXt upsampler + Stage 4 Fish DAC decoder + tanh).
+  // latents_ct is [wav_latent_dim, frames]; writes PCM samples to out_pcm.
+  // On CUDA, runs entirely on GPU with resident vocoder weights and only 1 final D2H PCM copy.
+  virtual void decode_vocoder_latents(const float* latents_ct, int frames,
+                                      std::vector<float>& out_pcm) = 0;
 };
+
+inline int causal_conv1d_out_frames(int in_frames, int stride) noexcept {
+  return (in_frames > 0 && stride > 0) ? ((in_frames - 1) / stride + 1) : 0;
+}
+
+inline int causal_conv_transpose1d_out_frames(int in_frames, int kernel_size, int stride) noexcept {
+  if (in_frames <= 0 || kernel_size <= 0 || stride <= 0) return 0;
+  const int right_pad = (kernel_size > stride) ? (kernel_size - stride) : 0;
+  const std::int64_t out = static_cast<std::int64_t>(in_frames - 1) * static_cast<std::int64_t>(stride) -
+                           static_cast<std::int64_t>(right_pad) +
+                           static_cast<std::int64_t>(kernel_size);
+  return (out > 0) ? static_cast<int>(out) : 0;
+}
 
 #if defined(H3_HAS_CUDA) || defined(TELA_HAS_CUDA) || defined(__CUDACC__)
 

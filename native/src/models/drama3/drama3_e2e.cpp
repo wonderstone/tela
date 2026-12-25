@@ -308,13 +308,15 @@ void apply_rope_partial(float* data, int num_heads, int head_dim, int rope_dim, 
   }
 }
 
-void snake_beta_inplace_cpu(float* x_ct, const std::vector<float>& alpha,
-                            const std::vector<float>& beta, int channels, int frames) {
-  const bool has_beta = !beta.empty();
+void snake_beta_inplace_cpu(float* x_ct, const float* alpha, const float* beta, int channels,
+                            int frames) {
+  if (!x_ct || !alpha || channels <= 0 || frames <= 0) {
+    throw std::invalid_argument("drama3 e2e: invalid arguments to snake_beta_inplace_cpu");
+  }
   for (int c = 0; c < channels; ++c) {
     float* row = x_ct + std::size_t(c) * std::size_t(frames);
-    if (!has_beta) {
-      const float a = alpha[static_cast<std::size_t>(c)];
+    if (!beta) {
+      const float a = alpha[c];
       if (std::fabs(a) < k_snake_alpha_eps) continue;
       const float inv_a = 1.0f / a;
       for (int t = 0; t < frames; ++t) {
@@ -323,13 +325,119 @@ void snake_beta_inplace_cpu(float* x_ct, const std::vector<float>& alpha,
         row[t] = x + (s * s) * inv_a;
       }
     } else {
-      const float a = std::exp(std::clamp(alpha[static_cast<std::size_t>(c)], -10.0f, 10.0f));
-      const float inv_b = std::exp(-std::clamp(beta[static_cast<std::size_t>(c)], -10.0f, 10.0f));
+      const float a = std::exp(std::clamp(alpha[c], -10.0f, 10.0f));
+      const float inv_b = std::exp(-std::clamp(beta[c], -10.0f, 10.0f));
       for (int t = 0; t < frames; ++t) {
         const float x = row[t];
         const float s = std::sin(a * x);
         row[t] = x + (s * s) * inv_b;
       }
+    }
+  }
+}
+
+void causal_conv1d_cpu_impl(const float* x_ct, int in_channels, int out_channels, int in_frames,
+                            const float* weight, const float* bias_o, int kernel_size, int stride,
+                            int dilation, int groups, float* out_ct) {
+  if (!x_ct || !weight || !out_ct || in_channels <= 0 || out_channels <= 0 || in_frames <= 0 ||
+      kernel_size <= 0 || stride <= 0 || dilation <= 0) {
+    throw std::invalid_argument("drama3 e2e: invalid arguments to causal_conv1d_cpu_impl");
+  }
+  const int out_frames = causal_conv1d_out_frames(in_frames, stride);
+  const int left_pad = (kernel_size - 1) * dilation;
+  if (groups == in_channels && in_channels == out_channels) {
+    for (int c = 0; c < out_channels; ++c) {
+      const float* x_row = x_ct + std::size_t(c) * std::size_t(in_frames);
+      const float* w_row = weight + std::size_t(c) * std::size_t(kernel_size);
+      float* dst = out_ct + std::size_t(c) * std::size_t(out_frames);
+      const float b = bias_o ? bias_o[c] : 0.0f;
+      for (int to = 0; to < out_frames; ++to) {
+        double acc = static_cast<double>(b);
+        const std::int64_t base_t =
+            static_cast<std::int64_t>(to) * static_cast<std::int64_t>(stride) -
+            static_cast<std::int64_t>(left_pad);
+        for (int k = 0; k < kernel_size; ++k) {
+          const std::int64_t ti =
+              base_t + static_cast<std::int64_t>(k) * static_cast<std::int64_t>(dilation);
+          if (ti >= 0 && ti < static_cast<std::int64_t>(in_frames)) {
+            acc += static_cast<double>(x_row[static_cast<std::size_t>(ti)]) *
+                   static_cast<double>(w_row[k]);
+          }
+        }
+        dst[to] = static_cast<float>(acc);
+      }
+    }
+    return;
+  }
+  if (groups != 1) {
+    throw std::invalid_argument(
+        "drama3 e2e: causal_conv1d only supports groups == 1 or depthwise groups == channels");
+  }
+  for (int oc = 0; oc < out_channels; ++oc) {
+    const float b = bias_o ? bias_o[oc] : 0.0f;
+    float* dst = out_ct + std::size_t(oc) * std::size_t(out_frames);
+    const float* w_oc =
+        weight + std::size_t(oc) * std::size_t(in_channels) * std::size_t(kernel_size);
+    for (int to = 0; to < out_frames; ++to) {
+      double acc = static_cast<double>(b);
+      const std::int64_t base_t =
+          static_cast<std::int64_t>(to) * static_cast<std::int64_t>(stride) -
+          static_cast<std::int64_t>(left_pad);
+      for (int ic = 0; ic < in_channels; ++ic) {
+        const float* x_row = x_ct + std::size_t(ic) * std::size_t(in_frames);
+        const float* w_row = w_oc + std::size_t(ic) * std::size_t(kernel_size);
+        for (int k = 0; k < kernel_size; ++k) {
+          const std::int64_t ti =
+              base_t + static_cast<std::int64_t>(k) * static_cast<std::int64_t>(dilation);
+          if (ti >= 0 && ti < static_cast<std::int64_t>(in_frames)) {
+            acc += static_cast<double>(x_row[static_cast<std::size_t>(ti)]) *
+                   static_cast<double>(w_row[k]);
+          }
+        }
+      }
+      dst[to] = static_cast<float>(acc);
+    }
+  }
+}
+
+void causal_conv_transpose1d_cpu_impl(const float* x_ct, int in_channels, int out_channels,
+                                      int in_frames, const float* weight, const float* bias_o,
+                                      int kernel_size, int stride, float* out_ct) {
+  if (!x_ct || !weight || !out_ct || in_channels <= 0 || out_channels <= 0 || in_frames <= 0 ||
+      kernel_size <= 0 || stride <= 0) {
+    throw std::invalid_argument(
+        "drama3 e2e: invalid arguments to causal_conv_transpose1d_cpu_impl");
+  }
+  const int out_frames = causal_conv_transpose1d_out_frames(in_frames, kernel_size, stride);
+  if (out_frames <= 0) {
+    throw std::invalid_argument("drama3 e2e: empty output in causal_conv_transpose1d_cpu_impl");
+  }
+  const std::int64_t stride64 = static_cast<std::int64_t>(stride);
+  const std::int64_t kernel64 = static_cast<std::int64_t>(kernel_size);
+
+  for (int oc = 0; oc < out_channels; ++oc) {
+    const float b = bias_o ? bias_o[oc] : 0.0f;
+    float* dst = out_ct + std::size_t(oc) * std::size_t(out_frames);
+    for (int to = 0; to < out_frames; ++to) {
+      const std::int64_t t_raw = static_cast<std::int64_t>(to);
+      double acc = static_cast<double>(b);
+      const std::int64_t k0 = t_raw % stride64;
+      for (std::int64_t k = k0; k < kernel64; k += stride64) {
+        const std::int64_t diff = t_raw - k;
+        if (diff < 0) continue;
+        const std::int64_t ti = diff / stride64;
+        if (ti >= static_cast<std::int64_t>(in_frames)) continue;
+        for (int ic = 0; ic < in_channels; ++ic) {
+          const std::size_t w_idx =
+              (std::size_t(ic) * std::size_t(out_channels) + std::size_t(oc)) *
+                  std::size_t(kernel_size) +
+              std::size_t(k);
+          acc += static_cast<double>(
+                     x_ct[std::size_t(ic) * std::size_t(in_frames) + static_cast<std::size_t>(ti)]) *
+                 static_cast<double>(weight[w_idx]);
+        }
+      }
+      dst[to] = static_cast<float>(acc);
     }
   }
 }
@@ -365,8 +473,9 @@ std::vector<float> read_vec_f32(const TensorDesc& desc) {
 
 class Drama3CpuBackend final : public Drama3Backend {
  public:
-  Drama3CpuBackend(const Drama3MainSchema& main_schema, int threads)
-      : main_schema_(main_schema), pool_(threads) {
+  Drama3CpuBackend(const Drama3MainSchema& main_schema, const Drama3MmprojSchema& mmproj_schema,
+                   int threads)
+      : main_schema_(main_schema), mmproj_schema_(mmproj_schema), pool_(threads) {
     const auto& cfg = main_schema_.config;
     exp_gate_.resize(static_cast<std::size_t>(cfg.expert_feed_forward_length));
     exp_up_.resize(static_cast<std::size_t>(cfg.expert_feed_forward_length));
@@ -400,6 +509,12 @@ class Drama3CpuBackend final : public Drama3Backend {
   }
 
   void matvec_desc(const TensorDesc& desc, const float* x, float* y) override {
+    const bool is_2d = (desc.shape.size() == 2u);
+    const bool is_3d_k1 = (desc.shape.size() == 3u && desc.shape[2] == 1);
+    if (!is_2d && !is_3d_k1) {
+      throw std::invalid_argument(
+          "drama3 e2e: matvec_desc requires 2D or [out, in, 1] tensor '" + desc.name + "'");
+    }
     const int rows = static_cast<int>(desc.shape[0]);
     const int cols = static_cast<int>(desc.shape[1]);
     matvec_tensor_fp32_mt(desc.type, desc.data, x, y, rows, cols, &pool_);
@@ -407,6 +522,13 @@ class Drama3CpuBackend final : public Drama3Backend {
 
   void matvec_desc_row_range(const TensorDesc& desc, int row_start, int num_rows, const float* x,
                              float* y) override {
+    const bool is_2d = (desc.shape.size() == 2u);
+    const bool is_3d_k1 = (desc.shape.size() == 3u && desc.shape[2] == 1);
+    if (!is_2d && !is_3d_k1) {
+      throw std::invalid_argument(
+          "drama3 e2e: matvec_desc_row_range requires 2D or [out, in, 1] tensor '" + desc.name +
+          "'");
+    }
     const int total_rows = static_cast<int>(desc.shape[0]);
     const int cols = static_cast<int>(desc.shape[1]);
     if (row_start < 0 || num_rows <= 0 || row_start + num_rows > total_rows) {
@@ -480,6 +602,193 @@ class Drama3CpuBackend final : public Drama3Backend {
     matvec_desc(*blk.ffn_down_shexp, sh_act_.data(), y_sh_out);
   }
 
+  void causal_conv1d(const float* x_ct, int in_channels, int out_channels, int in_frames,
+                     const float* weight, const float* bias_o, int kernel_size, int stride,
+                     int dilation, int groups, float* out_ct) override {
+    causal_conv1d_cpu_impl(x_ct, in_channels, out_channels, in_frames, weight, bias_o, kernel_size,
+                           stride, dilation, groups, out_ct);
+  }
+
+  void causal_conv_transpose1d(const float* x_ct, int in_channels, int out_channels, int in_frames,
+                               const float* weight, const float* bias_o, int kernel_size,
+                               int stride, float* out_ct) override {
+    causal_conv_transpose1d_cpu_impl(x_ct, in_channels, out_channels, in_frames, weight, bias_o,
+                                     kernel_size, stride, out_ct);
+  }
+
+  void snake_activation(float* x_ct, int channels, int frames, const float* alpha_c,
+                        const float* beta_c) override {
+    snake_beta_inplace_cpu(x_ct, alpha_c, beta_c, channels, frames);
+  }
+
+  void decode_vocoder_latents(const float* latents_ct, int frames,
+                              std::vector<float>& out_pcm) override {
+    if (frames <= 0) {
+      out_pcm.clear();
+      return;
+    }
+    if (!latents_ct) {
+      throw std::invalid_argument("drama3 e2e: null latents_ct in decode_vocoder_latents");
+    }
+    const auto& mm = mmproj_schema_;
+    const auto& cfg = mm.config;
+    int cur_ch = cfg.wav_latent_dim;
+    int cur_frames = frames;
+    std::vector<float> cur_ct(latents_ct,
+                              latents_ct + std::size_t(cur_ch) * std::size_t(cur_frames));
+
+    // ---- Stage 3: Causal ConvNeXt Upsampler (a.gen.wav.up.blk.*) ----
+    for (const auto& ub : mm.wav_up_blocks) {
+      std::vector<float> up_ct;
+      int next_frames = cur_frames;
+      const std::vector<float> conv_w = read_vec_f32(*ub.conv_weight);
+      const std::vector<float> conv_b = read_vec_f32(*ub.conv_bias);
+      if (ub.conv_is_transpose) {
+        const int stride = (ub.conv_kernel >= 2) ? 2 : 1;
+        next_frames = causal_conv_transpose1d_out_frames(cur_frames, ub.conv_kernel, stride);
+        up_ct.resize(std::size_t(ub.out_channels) * std::size_t(next_frames));
+        causal_conv_transpose1d(cur_ct.data(), ub.in_channels, ub.out_channels, cur_frames,
+                                conv_w.data(), conv_b.data(), ub.conv_kernel, stride, up_ct.data());
+      } else {
+        next_frames = causal_conv1d_out_frames(cur_frames, 1);
+        up_ct.resize(std::size_t(ub.out_channels) * std::size_t(next_frames));
+        causal_conv1d(cur_ct.data(), ub.in_channels, ub.out_channels, cur_frames, conv_w.data(),
+                      conv_b.data(), ub.conv_kernel, 1, 1, 1, up_ct.data());
+      }
+
+      const int C = ub.out_channels;
+      std::vector<float> dw_out(std::size_t(C) * std::size_t(next_frames));
+      const std::vector<float> dw_w = read_vec_f32(*ub.dwconv_weight);
+      const std::vector<float> dw_b = read_vec_f32(*ub.dwconv_bias);
+      causal_conv1d(up_ct.data(), C, C, next_frames, dw_w.data(), dw_b.data(), ub.dwconv_kernel, 1,
+                    1, C, dw_out.data());
+
+      const std::vector<float> norm_w = read_vec_f32(*ub.norm_weight);
+      const std::vector<float> norm_b = read_vec_f32(*ub.norm_bias);
+      layer_norm_channels_ct(dw_out.data(), norm_w.data(), norm_b.data(), C, next_frames,
+                             cfg.rms_norm_eps);
+
+      const std::vector<float> pw1_b = read_vec_f32(*ub.pw1_bias);
+      const std::vector<float> pw2_b = read_vec_f32(*ub.pw2_bias);
+      const std::vector<float> gamma = read_vec_f32(*ub.gamma);
+      std::vector<float> frame_in(static_cast<std::size_t>(C));
+      std::vector<float> pw_mid(static_cast<std::size_t>(ub.pw_dim));
+      std::vector<float> pw_out(static_cast<std::size_t>(C));
+
+      for (int t = 0; t < next_frames; ++t) {
+        for (int c = 0; c < C; ++c) {
+          frame_in[static_cast<std::size_t>(c)] =
+              dw_out[std::size_t(c) * std::size_t(next_frames) + std::size_t(t)];
+        }
+        matvec_desc(*ub.pw1_weight, frame_in.data(), pw_mid.data());
+        for (int i = 0; i < ub.pw_dim; ++i) {
+          pw_mid[static_cast<std::size_t>(i)] =
+              gelu_f32(pw_mid[static_cast<std::size_t>(i)] + pw1_b[static_cast<std::size_t>(i)]);
+        }
+        matvec_desc(*ub.pw2_weight, pw_mid.data(), pw_out.data());
+        for (int c = 0; c < C; ++c) {
+          const float val =
+              pw_out[static_cast<std::size_t>(c)] + pw2_b[static_cast<std::size_t>(c)];
+          up_ct[std::size_t(c) * std::size_t(next_frames) + std::size_t(t)] +=
+              gamma[static_cast<std::size_t>(c)] * val;
+        }
+      }
+
+      cur_ct.swap(up_ct);
+      cur_ch = C;
+      cur_frames = next_frames;
+    }
+
+    // ---- Stage 4: Causal 4-Stage SnakeBeta / ConvT DAC Decoder (a.gen.wav.dac.*) ----
+    {
+      const int entry_k = static_cast<int>(mm.wav_dac_entry_weight->shape[2]);
+      const std::vector<float> entry_w = read_vec_f32(*mm.wav_dac_entry_weight);
+      const std::vector<float> entry_b = read_vec_f32(*mm.wav_dac_entry_bias);
+      const int entry_frames = causal_conv1d_out_frames(cur_frames, 1);
+      std::vector<float> next_ct(std::size_t(cfg.wav_dac_decoder_dim) * std::size_t(entry_frames));
+      causal_conv1d(cur_ct.data(), cur_ch, cfg.wav_dac_decoder_dim, cur_frames, entry_w.data(),
+                    entry_b.data(), entry_k, 1, 1, 1, next_ct.data());
+      cur_ct.swap(next_ct);
+      cur_ch = cfg.wav_dac_decoder_dim;
+      cur_frames = entry_frames;
+    }
+
+    for (const auto& db : mm.wav_dac_blocks) {
+      const std::vector<float> alpha = read_vec_f32(*db.snake_alpha);
+      const std::vector<float> beta =
+          db.snake_beta ? read_vec_f32(*db.snake_beta) : std::vector<float>{};
+      snake_activation(cur_ct.data(), cur_ch, cur_frames, alpha.data(),
+                       beta.empty() ? nullptr : beta.data());
+
+      const std::vector<float> up_w = read_vec_f32(*db.conv_weight);
+      const std::vector<float> up_b = read_vec_f32(*db.conv_bias);
+      const int up_frames =
+          causal_conv_transpose1d_out_frames(cur_frames, db.up_kernel, db.up_stride);
+      std::vector<float> next_ct(std::size_t(db.out_channels) * std::size_t(up_frames));
+      causal_conv_transpose1d(cur_ct.data(), db.in_channels, db.out_channels, cur_frames,
+                              up_w.data(), up_b.data(), db.up_kernel, db.up_stride, next_ct.data());
+      cur_ct.swap(next_ct);
+      cur_ch = db.out_channels;
+      cur_frames = up_frames;
+
+      static constexpr int k_dilations[3] = {1, 3, 9};
+      for (std::size_t r = 0; r < db.res_units.size(); ++r) {
+        const auto& ru = db.res_units[r];
+        const int dil = (r < 3u) ? k_dilations[r] : 1;
+        std::vector<float> res_a = cur_ct;
+
+        const std::vector<float> a1 = read_vec_f32(*ru.act1_alpha);
+        const std::vector<float> b1 =
+            ru.act1_beta ? read_vec_f32(*ru.act1_beta) : std::vector<float>{};
+        snake_activation(res_a.data(), cur_ch, cur_frames, a1.data(),
+                         b1.empty() ? nullptr : b1.data());
+
+        const int k1 = static_cast<int>(ru.conv1_weight->shape[2]);
+        const std::vector<float> c1_w = read_vec_f32(*ru.conv1_weight);
+        const std::vector<float> c1_b = read_vec_f32(*ru.conv1_bias);
+        const int mid_frames = causal_conv1d_out_frames(cur_frames, 1);
+        std::vector<float> res_b(std::size_t(cur_ch) * std::size_t(mid_frames));
+        causal_conv1d(res_a.data(), cur_ch, cur_ch, cur_frames, c1_w.data(), c1_b.data(), k1, 1,
+                      dil, 1, res_b.data());
+
+        const std::vector<float> a2 = read_vec_f32(*ru.act2_alpha);
+        const std::vector<float> b2 =
+            ru.act2_beta ? read_vec_f32(*ru.act2_beta) : std::vector<float>{};
+        snake_activation(res_b.data(), cur_ch, mid_frames, a2.data(),
+                         b2.empty() ? nullptr : b2.data());
+
+        const int k2 = static_cast<int>(ru.conv2_weight->shape[2]);
+        const std::vector<float> c2_w = read_vec_f32(*ru.conv2_weight);
+        const std::vector<float> c2_b = read_vec_f32(*ru.conv2_bias);
+        const int end_frames = causal_conv1d_out_frames(mid_frames, 1);
+        if (end_frames != cur_frames) {
+          throw std::runtime_error("drama3 e2e: DAC residual unit frame length mismatch");
+        }
+        causal_conv1d(res_b.data(), cur_ch, cur_ch, mid_frames, c2_w.data(), c2_b.data(), k2, 1, 1,
+                      1, res_a.data());
+        add_residual_inplace_cpu(cur_ct.data(), res_a.data(), cur_ct.size());
+      }
+    }
+
+    {
+      const std::vector<float> pa = read_vec_f32(*mm.wav_dac_post_snake_alpha);
+      const std::vector<float> pb = mm.wav_dac_post_snake_beta
+                                        ? read_vec_f32(*mm.wav_dac_post_snake_beta)
+                                        : std::vector<float>{};
+      snake_activation(cur_ct.data(), cur_ch, cur_frames, pa.data(),
+                       pb.empty() ? nullptr : pb.data());
+
+      const int post_k = static_cast<int>(mm.wav_dac_post_conv_weight->shape[2]);
+      const std::vector<float> post_w = read_vec_f32(*mm.wav_dac_post_conv_weight);
+      const std::vector<float> post_b = read_vec_f32(*mm.wav_dac_post_conv_bias);
+      const int out_frames = causal_conv1d_out_frames(cur_frames, 1);
+      out_pcm.resize(std::size_t(cfg.wav_out_channels) * std::size_t(out_frames));
+      causal_conv1d(cur_ct.data(), cur_ch, cfg.wav_out_channels, cur_frames, post_w.data(),
+                    post_b.data(), post_k, 1, 1, 1, out_pcm.data());
+      tanh_inplace_cpu(out_pcm.data(), out_pcm.size());
+    }
+  }
+
  private:
   struct LayerSliceBytes {
     std::size_t gate = 0;
@@ -488,6 +797,7 @@ class Drama3CpuBackend final : public Drama3Backend {
   };
 
   const Drama3MainSchema& main_schema_;
+  Drama3MmprojSchema mmproj_schema_;
   Drama3ThreadPool pool_;
   std::vector<LayerSliceBytes> layer_expert_bytes_;
   std::vector<float> exp_gate_;
@@ -1365,6 +1675,8 @@ struct Drama3Engine::CachedSmallWeights {
   CachedSmallWeightsData data;
 };
 
+Drama3Engine::Drama3Engine() = default;
+
 Drama3Engine::Drama3Engine(const std::filesystem::path& main_gguf,
                            const std::filesystem::path& mmproj_gguf,
                            const Drama3EngineOptions& engine_opts) {
@@ -1465,7 +1777,7 @@ void Drama3Engine::load(const std::filesystem::path& main_gguf,
     cuda_backend_ = create_drama3_cuda_backend(main_schema_, mmproj_schema_, cuda_cfg);
   } else {
     const int threads = Drama3ThreadPool::resolve_thread_count(engine_opts_.threads);
-    cpu_backend_ = std::make_unique<Drama3CpuBackend>(main_schema_, threads);
+    cpu_backend_ = std::make_unique<Drama3CpuBackend>(main_schema_, mmproj_schema_, threads);
     cpu_backend_threads_ = threads;
   }
 
@@ -1511,7 +1823,7 @@ Drama3Backend& Drama3Engine::resolve_backend(Drama3Device requested_device,
   const int req_t = (requested_threads > 0) ? requested_threads : engine_opts_.threads;
   const int resolved_t = Drama3ThreadPool::resolve_thread_count(req_t);
   if (!cpu_backend_ || cpu_backend_threads_ != resolved_t) {
-    cpu_backend_ = std::make_unique<Drama3CpuBackend>(main_schema_, resolved_t);
+    cpu_backend_ = std::make_unique<Drama3CpuBackend>(main_schema_, mmproj_schema_, resolved_t);
     cpu_backend_threads_ = resolved_t;
   }
   return *cpu_backend_;
@@ -1682,9 +1994,7 @@ std::vector<float> Drama3Engine::decode_codes_to_pcm_impl(const std::int32_t* co
     rms_norm_vec(dst, tfm_out_norm.data(), dst, D, cfg.rms_norm_eps);
   }
 
-  int cur_ch = D;
-  int cur_frames = frames;
-  std::vector<float> cur_ct(std::size_t(cur_ch) * std::size_t(cur_frames));
+  std::vector<float> cur_ct(std::size_t(D) * std::size_t(frames));
   for (int t = 0; t < frames; ++t) {
     for (int c = 0; c < D; ++c) {
       cur_ct[std::size_t(c) * std::size_t(frames) + std::size_t(t)] =
@@ -1692,193 +2002,10 @@ std::vector<float> Drama3Engine::decode_codes_to_pcm_impl(const std::int32_t* co
     }
   }
 
-  // ---- Stage 3: Causal ConvNeXt Upsampler (a.gen.wav.up.blk.*) ----
-  for (const auto& ub : mm.wav_up_blocks) {
-    std::vector<float> up_ct;
-    int next_frames = cur_frames;
-    if (ub.conv_is_transpose) {
-      ConvTranspose1dLayer ct;
-      ct.in_channels = ub.in_channels;
-      ct.out_channels = ub.out_channels;
-      ct.kernel_size = ub.conv_kernel;
-      ct.stride = (ub.conv_kernel >= 2) ? 2 : 1;
-      ct.left_pad = 0;
-      ct.right_pad = std::max(0, ub.conv_kernel - ct.stride);
-      ct.out_pad = 0;
-      ct.weight = read_vec_f32(*ub.conv_weight);
-      ct.bias = read_vec_f32(*ub.conv_bias);
-      next_frames = conv_transpose1d_out_frames(cur_frames, ct);
-      up_ct.resize(std::size_t(ub.out_channels) * std::size_t(next_frames));
-      conv_transpose1d_cpu(cur_ct.data(), cur_frames, ct, up_ct.data());
-    } else {
-      Conv1dLayer c1;
-      c1.in_channels = ub.in_channels;
-      c1.out_channels = ub.out_channels;
-      c1.kernel_size = ub.conv_kernel;
-      c1.stride = 1;
-      c1.dilation = 1;
-      c1.left_pad = (ub.conv_kernel - 1) * c1.dilation;
-      c1.right_pad = 0;
-      c1.weight = read_vec_f32(*ub.conv_weight);
-      c1.bias = read_vec_f32(*ub.conv_bias);
-      next_frames = conv1d_out_frames(cur_frames, c1);
-      up_ct.resize(std::size_t(ub.out_channels) * std::size_t(next_frames));
-      conv1d_cpu(cur_ct.data(), cur_frames, c1, up_ct.data());
-    }
-
-    const int C = ub.out_channels;
-    std::vector<float> dw_out(std::size_t(C) * std::size_t(next_frames));
-    const std::vector<float> dw_w = read_vec_f32(*ub.dwconv_weight);
-    const std::vector<float> dw_b = read_vec_f32(*ub.dwconv_bias);
-    causal_depthwise_conv1d_cpu(up_ct.data(), C, next_frames, dw_w.data(), dw_b.data(),
-                                ub.dwconv_kernel, 1, dw_out.data());
-
-    const std::vector<float> norm_w = read_vec_f32(*ub.norm_weight);
-    const std::vector<float> norm_b = read_vec_f32(*ub.norm_bias);
-    layer_norm_channels_ct(dw_out.data(), norm_w.data(), norm_b.data(), C, next_frames,
-                           cfg.rms_norm_eps);
-
-    const std::vector<float> pw1_b = read_vec_f32(*ub.pw1_bias);
-    const std::vector<float> pw2_b = read_vec_f32(*ub.pw2_bias);
-    const std::vector<float> gamma = read_vec_f32(*ub.gamma);
-    std::vector<float> frame_in(static_cast<std::size_t>(C));
-    std::vector<float> pw_mid(static_cast<std::size_t>(ub.pw_dim));
-    std::vector<float> pw_out(static_cast<std::size_t>(C));
-
-    for (int t = 0; t < next_frames; ++t) {
-      for (int c = 0; c < C; ++c) {
-        frame_in[static_cast<std::size_t>(c)] =
-            dw_out[std::size_t(c) * std::size_t(next_frames) + std::size_t(t)];
-      }
-      backend.matvec_desc(*ub.pw1_weight, frame_in.data(), pw_mid.data());
-      for (int i = 0; i < ub.pw_dim; ++i) {
-        pw_mid[static_cast<std::size_t>(i)] =
-            gelu_f32(pw_mid[static_cast<std::size_t>(i)] + pw1_b[static_cast<std::size_t>(i)]);
-      }
-      backend.matvec_desc(*ub.pw2_weight, pw_mid.data(), pw_out.data());
-      for (int c = 0; c < C; ++c) {
-        const float val = pw_out[static_cast<std::size_t>(c)] + pw2_b[static_cast<std::size_t>(c)];
-        up_ct[std::size_t(c) * std::size_t(next_frames) + std::size_t(t)] +=
-            gamma[static_cast<std::size_t>(c)] * val;
-      }
-    }
-
-    cur_ct.swap(up_ct);
-    cur_ch = C;
-    cur_frames = next_frames;
-  }
-
-  // ---- Stage 4: Causal 4-Stage SnakeBeta / ConvT DAC Decoder (a.gen.wav.dac.*) ----
-  {
-    Conv1dLayer entry;
-    entry.in_channels = cur_ch;
-    entry.out_channels = cfg.wav_dac_decoder_dim;
-    entry.kernel_size = static_cast<int>(mm.wav_dac_entry_weight->shape[2]);
-    entry.stride = 1;
-    entry.dilation = 1;
-    entry.left_pad = (entry.kernel_size - 1) * entry.dilation;
-    entry.right_pad = 0;
-    entry.weight = read_vec_f32(*mm.wav_dac_entry_weight);
-    entry.bias = read_vec_f32(*mm.wav_dac_entry_bias);
-    const int entry_frames = conv1d_out_frames(cur_frames, entry);
-    std::vector<float> next_ct(std::size_t(entry.out_channels) * std::size_t(entry_frames));
-    conv1d_cpu(cur_ct.data(), cur_frames, entry, next_ct.data());
-    cur_ct.swap(next_ct);
-    cur_ch = entry.out_channels;
-    cur_frames = entry_frames;
-  }
-
-  for (const auto& db : mm.wav_dac_blocks) {
-    const std::vector<float> alpha = read_vec_f32(*db.snake_alpha);
-    const std::vector<float> beta = db.snake_beta ? read_vec_f32(*db.snake_beta) : std::vector<float>{};
-    snake_beta_inplace_cpu(cur_ct.data(), alpha, beta, cur_ch, cur_frames);
-
-    ConvTranspose1dLayer up;
-    up.in_channels = db.in_channels;
-    up.out_channels = db.out_channels;
-    up.kernel_size = db.up_kernel;
-    up.stride = db.up_stride;
-    up.left_pad = 0;
-    up.right_pad = std::max(0, up.kernel_size - up.stride);
-    up.out_pad = 0;
-    up.weight = read_vec_f32(*db.conv_weight);
-    up.bias = read_vec_f32(*db.conv_bias);
-    const int up_frames = conv_transpose1d_out_frames(cur_frames, up);
-    std::vector<float> next_ct(std::size_t(up.out_channels) * std::size_t(up_frames));
-    conv_transpose1d_cpu(cur_ct.data(), cur_frames, up, next_ct.data());
-    cur_ct.swap(next_ct);
-    cur_ch = up.out_channels;
-    cur_frames = up_frames;
-
-    static constexpr int k_dilations[3] = {1, 3, 9};
-    for (std::size_t r = 0; r < db.res_units.size(); ++r) {
-      const auto& ru = db.res_units[r];
-      const int dil = (r < 3u) ? k_dilations[r] : 1;
-      std::vector<float> res_a = cur_ct;
-
-      const std::vector<float> a1 = read_vec_f32(*ru.act1_alpha);
-      const std::vector<float> b1 = ru.act1_beta ? read_vec_f32(*ru.act1_beta) : std::vector<float>{};
-      snake_beta_inplace_cpu(res_a.data(), a1, b1, cur_ch, cur_frames);
-
-      Conv1dLayer c1;
-      c1.in_channels = cur_ch;
-      c1.out_channels = cur_ch;
-      c1.kernel_size = static_cast<int>(ru.conv1_weight->shape[2]);
-      c1.stride = 1;
-      c1.dilation = dil;
-      c1.left_pad = (c1.kernel_size - 1) * c1.dilation;
-      c1.right_pad = 0;
-      c1.weight = read_vec_f32(*ru.conv1_weight);
-      c1.bias = read_vec_f32(*ru.conv1_bias);
-      const int mid_frames = conv1d_out_frames(cur_frames, c1);
-      std::vector<float> res_b(std::size_t(cur_ch) * std::size_t(mid_frames));
-      conv1d_cpu(res_a.data(), cur_frames, c1, res_b.data());
-
-      const std::vector<float> a2 = read_vec_f32(*ru.act2_alpha);
-      const std::vector<float> b2 = ru.act2_beta ? read_vec_f32(*ru.act2_beta) : std::vector<float>{};
-      snake_beta_inplace_cpu(res_b.data(), a2, b2, cur_ch, mid_frames);
-
-      Conv1dLayer c2;
-      c2.in_channels = cur_ch;
-      c2.out_channels = cur_ch;
-      c2.kernel_size = static_cast<int>(ru.conv2_weight->shape[2]);
-      c2.stride = 1;
-      c2.dilation = 1;
-      c2.left_pad = (c2.kernel_size - 1) * c2.dilation;
-      c2.right_pad = 0;
-      c2.weight = read_vec_f32(*ru.conv2_weight);
-      c2.bias = read_vec_f32(*ru.conv2_bias);
-      const int end_frames = conv1d_out_frames(mid_frames, c2);
-      if (end_frames != cur_frames) {
-        throw std::runtime_error("drama3 e2e: DAC residual unit frame length mismatch");
-      }
-      conv1d_cpu(res_b.data(), mid_frames, c2, res_a.data());
-      add_residual_inplace_cpu(cur_ct.data(), res_a.data(), cur_ct.size());
-    }
-  }
-
-  {
-    const std::vector<float> pa = read_vec_f32(*mm.wav_dac_post_snake_alpha);
-    const std::vector<float> pb =
-        mm.wav_dac_post_snake_beta ? read_vec_f32(*mm.wav_dac_post_snake_beta) : std::vector<float>{};
-    snake_beta_inplace_cpu(cur_ct.data(), pa, pb, cur_ch, cur_frames);
-
-    Conv1dLayer post;
-    post.in_channels = cur_ch;
-    post.out_channels = cfg.wav_out_channels;
-    post.kernel_size = static_cast<int>(mm.wav_dac_post_conv_weight->shape[2]);
-    post.stride = 1;
-    post.dilation = 1;
-    post.left_pad = (post.kernel_size - 1) * post.dilation;
-    post.right_pad = 0;
-    post.weight = read_vec_f32(*mm.wav_dac_post_conv_weight);
-    post.bias = read_vec_f32(*mm.wav_dac_post_conv_bias);
-    const int out_frames = conv1d_out_frames(cur_frames, post);
-    std::vector<float> pcm(std::size_t(post.out_channels) * std::size_t(out_frames));
-    conv1d_cpu(cur_ct.data(), cur_frames, post, pcm.data());
-    tanh_inplace_cpu(pcm.data(), pcm.size());
-    return pcm;
-  }
+  // ---- Stages 3 & 4: ConvNeXt Upsampler + 4-Stage SnakeBeta / ConvT Fish DAC ----
+  std::vector<float> pcm;
+  backend.decode_vocoder_latents(cur_ct.data(), frames, pcm);
+  return pcm;
 }
 
 Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,

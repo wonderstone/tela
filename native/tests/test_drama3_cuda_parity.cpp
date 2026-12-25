@@ -1,6 +1,7 @@
 #include "models/drama3/drama3_cuda_backend.h"
 #include "models/drama3/drama3_e2e.h"
 #include "models/drama3/drama3_gguf_loader.h"
+#include "models/drama3/fish_dac.h"
 #include "models/drama3/gguf_q4km.h"
 
 #include <algorithm>
@@ -495,15 +496,24 @@ std::pair<std::vector<std::byte>, std::vector<std::byte>> build_parity_checkpoin
   mm_ts.push_back(make_synth_tensor("a.gen.wav.tfm.output_norm.weight", {k_latent}, TensorType::f32, rng, 0.05f, 1.0f));
   for (std::uint64_t u = 0; u < 2u; ++u) {
     const std::string p = "a.gen.wav.up.blk." + std::to_string(u) + ".";
+    // Exercise 2D [out, in] in block 0 and 3D [out, in, 1] with pw_dim > H in block 1
+    // to verify both matvec_desc and scratch sizing for rank-3 pointwise weights.
+    const std::uint64_t pw_dim = (u == 0u) ? (k_latent * 2u) : (k_h + 64u);
     mm_ts.push_back(make_synth_tensor(p + "conv.weight", {2u, k_latent, k_latent}, TensorType::bf16, rng, 0.25f));
     mm_ts.push_back(make_synth_tensor(p + "conv.bias", {k_latent}, TensorType::f32, rng, 0.05f));
     mm_ts.push_back(make_synth_tensor(p + "dwconv.weight", {3u, 1u, k_latent}, TensorType::bf16, rng, 0.25f));
     mm_ts.push_back(make_synth_tensor(p + "dwconv.bias", {k_latent}, TensorType::f32, rng, 0.05f));
     mm_ts.push_back(make_synth_tensor(p + "norm.weight", {k_latent}, TensorType::f32, rng, 0.05f, 1.0f));
     mm_ts.push_back(make_synth_tensor(p + "norm.bias", {k_latent}, TensorType::f32, rng, 0.02f));
-    mm_ts.push_back(make_synth_tensor(p + "pw1.weight", {k_latent, k_latent * 2u}, TensorType::bf16, rng, 0.2f));
-    mm_ts.push_back(make_synth_tensor(p + "pw1.bias", {k_latent * 2u}, TensorType::f32, rng, 0.02f));
-    mm_ts.push_back(make_synth_tensor(p + "pw2.weight", {k_latent * 2u, k_latent}, TensorType::bf16, rng, 0.2f));
+    if (u == 0u) {
+      mm_ts.push_back(make_synth_tensor(p + "pw1.weight", {k_latent, pw_dim}, TensorType::bf16, rng, 0.2f));
+      mm_ts.push_back(make_synth_tensor(p + "pw1.bias", {pw_dim}, TensorType::f32, rng, 0.02f));
+      mm_ts.push_back(make_synth_tensor(p + "pw2.weight", {pw_dim, k_latent}, TensorType::bf16, rng, 0.2f));
+    } else {
+      mm_ts.push_back(make_synth_tensor(p + "pw1.weight", {1u, k_latent, pw_dim}, TensorType::bf16, rng, 0.2f));
+      mm_ts.push_back(make_synth_tensor(p + "pw1.bias", {pw_dim}, TensorType::f32, rng, 0.02f));
+      mm_ts.push_back(make_synth_tensor(p + "pw2.weight", {1u, pw_dim, k_latent}, TensorType::bf16, rng, 0.2f));
+    }
     mm_ts.push_back(make_synth_tensor(p + "pw2.bias", {k_latent}, TensorType::f32, rng, 0.02f));
     mm_ts.push_back(make_synth_tensor(p + "gamma", {k_latent}, TensorType::f32, rng, 0.05f, 0.5f));
   }
@@ -689,6 +699,34 @@ void test_cuda_backend_lru_cache_and_ops_parity() {
     require(max_abs_diff(y_cpu, y_gpu) < 1e-3f, "CUDA slice_3d parity failed");
   }
 
+  // Verify [out, in, 1] rank-3 pointwise vocoder weights (pw1/pw2 with pw_dim > H).
+  {
+    const auto& ub1 = mm_sch.wav_up_blocks[1];
+    require(ub1.pw1_weight->shape.size() == 3u && ub1.pw1_weight->shape[2] == 1,
+            "expected 3D [out, in, 1] pw1_weight in up block 1");
+    require(ub1.pw2_weight->shape.size() == 3u && ub1.pw2_weight->shape[2] == 1,
+            "expected 3D [out, in, 1] pw2_weight in up block 1");
+    const int in_ch = static_cast<int>(ub1.pw1_weight->shape[1]);
+    const int pw_dim = static_cast<int>(ub1.pw1_weight->shape[0]);
+    require(pw_dim > H, "expected pw_dim > H to exercise [out, in, 1] scratch sizing");
+
+    std::vector<float> x_pw1(static_cast<std::size_t>(in_ch));
+    for (float& v : x_pw1) v = rand_sym(rng, 0.7f);
+    std::vector<float> y1_cpu(static_cast<std::size_t>(pw_dim));
+    std::vector<float> y1_gpu(static_cast<std::size_t>(pw_dim));
+    matvec_tensor_fp32(ub1.pw1_weight->type, ub1.pw1_weight->data, x_pw1.data(), y1_cpu.data(),
+                       pw_dim, in_ch);
+    gpu->matvec_desc(*ub1.pw1_weight, x_pw1.data(), y1_gpu.data());
+    require(max_abs_diff(y1_cpu, y1_gpu) < 1e-3f, "CUDA [out, in, 1] pw1_weight parity failed");
+
+    std::vector<float> y2_cpu(static_cast<std::size_t>(in_ch));
+    std::vector<float> y2_gpu(static_cast<std::size_t>(in_ch));
+    matvec_tensor_fp32(ub1.pw2_weight->type, ub1.pw2_weight->data, y1_cpu.data(), y2_cpu.data(),
+                       in_ch, pw_dim);
+    gpu->matvec_desc(*ub1.pw2_weight, y1_cpu.data(), y2_gpu.data());
+    require(max_abs_diff(y2_cpu, y2_gpu) < 1e-3f, "CUDA [out, in, 1] pw2_weight parity failed");
+  }
+
   // Helper: exact CPU MoE reference for layer 0.
   auto cpu_moe_ref = [&](int layer_idx, const int* ids, const float* ws, int top_k) {
     const auto& blk = main_sch.blocks[static_cast<std::size_t>(layer_idx)];
@@ -770,6 +808,230 @@ void test_cuda_backend_lru_cache_and_ops_parity() {
   require(st.expert_cache_misses == 8u && st.expert_cache_evictions == 4u &&
               st.expert_cache_hit_rate() > 0.30,
           "expected 8 misses and 4 evictions after reloading e23");
+}
+
+// Suite 5: CUDA vs CPU Fish DAC primitives (causal_conv1d, causal_conv_transpose1d,
+// snake_activation) and full decode_codes_to_pcm parity (< 1e-3).
+void test_cuda_fish_dac_ops_and_vocoder_parity() {
+  const auto [main_bytes, mmproj_bytes] = build_parity_checkpoint_pair();
+  Drama3WeightStore main_store = Drama3WeightStore::from_buffer(main_bytes);
+  Drama3WeightStore mm_store = Drama3WeightStore::from_buffer(mmproj_bytes);
+  Drama3MainSchema main_sch = parse_and_validate_main_gguf(main_store);
+  Drama3MmprojSchema mm_sch = parse_and_validate_mmproj_gguf(mm_store);
+
+  Drama3CudaConfig cfg;
+  cfg.max_expert_slots_override = 4;
+  auto gpu = create_drama3_cuda_backend(main_sch, mm_sch, cfg);
+
+  std::uint64_t rng = 0x531DAC01ULL;
+
+  // 1. causal_conv1d (groups=1: dilations 1, 3, 9, k=1, strided, with & without bias)
+  struct Conv1dCase {
+    int in_ch;
+    int out_ch;
+    int in_frames;
+    int k;
+    int stride;
+    int dilation;
+    bool with_bias;
+  };
+  const std::array<Conv1dCase, 6> conv_cases = {{
+      {37, 53, 71, 7, 1, 1, true},
+      {37, 53, 71, 7, 1, 3, true},
+      {37, 53, 71, 7, 1, 9, false},
+      {48, 96, 65, 1, 1, 1, true},
+      {24, 19, 39, 5, 2, 2, true},
+      {32, 1, 129, 7, 1, 1, true},
+  }};
+  for (const auto& tc : conv_cases) {
+    const int out_frames = causal_conv1d_out_frames(tc.in_frames, tc.stride);
+    std::vector<float> x(static_cast<std::size_t>(tc.in_ch * tc.in_frames));
+    std::vector<float> w(static_cast<std::size_t>(tc.out_ch * tc.in_ch * tc.k));
+    std::vector<float> b(static_cast<std::size_t>(tc.out_ch));
+    for (float& v : x) v = rand_sym(rng, 0.8f);
+    for (float& v : w) v = rand_sym(rng, 0.25f);
+    for (float& v : b) v = rand_sym(rng, 0.1f);
+
+    Conv1dLayer ref_layer;
+    ref_layer.in_channels = tc.in_ch;
+    ref_layer.out_channels = tc.out_ch;
+    ref_layer.kernel_size = tc.k;
+    ref_layer.stride = tc.stride;
+    ref_layer.dilation = tc.dilation;
+    ref_layer.left_pad = (tc.k - 1) * tc.dilation;
+    ref_layer.right_pad = 0;
+    ref_layer.weight = w;
+    if (tc.with_bias) ref_layer.bias = b;
+
+    std::vector<float> y_cpu(static_cast<std::size_t>(tc.out_ch * out_frames));
+    std::vector<float> y_gpu(static_cast<std::size_t>(tc.out_ch * out_frames));
+    conv1d_cpu(x.data(), tc.in_frames, ref_layer, y_cpu.data());
+    gpu->causal_conv1d(x.data(), tc.in_ch, tc.out_ch, tc.in_frames, w.data(),
+                       tc.with_bias ? b.data() : nullptr, tc.k, tc.stride, tc.dilation, 1,
+                       y_gpu.data());
+    const float err = max_abs_diff(y_cpu, y_gpu);
+    require(err < 1e-3f, "CUDA causal_conv1d parity failed (k=" + std::to_string(tc.k) +
+                             ", dil=" + std::to_string(tc.dilation) +
+                             "): max_abs_err=" + std::to_string(err));
+  }
+
+  // 2. causal_conv1d depthwise (groups == channels, with & without bias)
+  for (bool with_bias : {true, false}) {
+    constexpr int C = 43;
+    constexpr int T = 67;
+    constexpr int K = 7;
+    constexpr int dil = 3;
+    std::vector<float> x(static_cast<std::size_t>(C * T));
+    std::vector<float> w(static_cast<std::size_t>(C * K));
+    std::vector<float> b(static_cast<std::size_t>(C));
+    for (float& v : x) v = rand_sym(rng, 0.9f);
+    for (float& v : w) v = rand_sym(rng, 0.4f);
+    for (float& v : b) v = rand_sym(rng, 0.1f);
+
+    std::vector<float> y_cpu(static_cast<std::size_t>(C * T));
+    std::vector<float> y_gpu(static_cast<std::size_t>(C * T));
+    causal_depthwise_conv1d_cpu(x.data(), C, T, w.data(), with_bias ? b.data() : nullptr, K, dil,
+                                y_cpu.data());
+    gpu->causal_conv1d(x.data(), C, C, T, w.data(), with_bias ? b.data() : nullptr, K, 1, dil, C,
+                       y_gpu.data());
+    const float err = max_abs_diff(y_cpu, y_gpu);
+    require(err < 1e-3f, "CUDA causal depthwise conv1d parity failed: max_abs_err=" +
+                             std::to_string(err));
+  }
+
+  // 3. causal_conv_transpose1d (exact right-only crop max(0, k - stride))
+  struct ConvTCase {
+    int in_ch;
+    int out_ch;
+    int in_frames;
+    int k;
+    int stride;
+    bool with_bias;
+  };
+  const std::array<ConvTCase, 6> convt_cases = {{
+      {48, 35, 9, 16, 8, true},
+      {35, 19, 17, 8, 4, true},
+      {19, 13, 33, 4, 2, true},
+      {27, 27, 15, 2, 2, true},
+      {21, 17, 11, 11, 4, false},
+      {12, 9, 5, 3, 5, true},
+  }};
+  for (const auto& tc : convt_cases) {
+    const int out_frames = causal_conv_transpose1d_out_frames(tc.in_frames, tc.k, tc.stride);
+    std::vector<float> x(static_cast<std::size_t>(tc.in_ch * tc.in_frames));
+    std::vector<float> w(static_cast<std::size_t>(tc.in_ch * tc.out_ch * tc.k));
+    std::vector<float> b(static_cast<std::size_t>(tc.out_ch));
+    for (float& v : x) v = rand_sym(rng, 0.8f);
+    for (float& v : w) v = rand_sym(rng, 0.25f);
+    for (float& v : b) v = rand_sym(rng, 0.1f);
+
+    ConvTranspose1dLayer ref_layer;
+    ref_layer.in_channels = tc.in_ch;
+    ref_layer.out_channels = tc.out_ch;
+    ref_layer.kernel_size = tc.k;
+    ref_layer.stride = tc.stride;
+    ref_layer.left_pad = 0;
+    ref_layer.right_pad = std::max(0, tc.k - tc.stride);
+    ref_layer.out_pad = 0;
+    ref_layer.weight = w;
+    if (tc.with_bias) ref_layer.bias = b;
+
+    std::vector<float> y_cpu(static_cast<std::size_t>(tc.out_ch * out_frames));
+    std::vector<float> y_gpu(static_cast<std::size_t>(tc.out_ch * out_frames));
+    conv_transpose1d_cpu(x.data(), tc.in_frames, ref_layer, y_cpu.data());
+    gpu->causal_conv_transpose1d(x.data(), tc.in_ch, tc.out_ch, tc.in_frames, w.data(),
+                                 tc.with_bias ? b.data() : nullptr, tc.k, tc.stride, y_gpu.data());
+    const float err = max_abs_diff(y_cpu, y_gpu);
+    require(err < 1e-3f, "CUDA causal_conv_transpose1d parity failed (k=" + std::to_string(tc.k) +
+                             ", s=" + std::to_string(tc.stride) +
+                             "): max_abs_err=" + std::to_string(err));
+  }
+
+  // 4. snake_activation (linear Snake without beta + log-parameterized Fish DAC SnakeBeta)
+  {
+    constexpr int C = 35;
+    constexpr int T = 73;
+    std::vector<float> x_init(static_cast<std::size_t>(C * T));
+    std::vector<float> alpha(static_cast<std::size_t>(C));
+    std::vector<float> beta(static_cast<std::size_t>(C));
+    for (float& v : x_init) v = rand_sym(rng, 2.0f);
+    for (int c = 0; c < C; ++c) {
+      alpha[static_cast<std::size_t>(c)] = (c == 0) ? 0.0f : rand_sym(rng, 1.5f);
+      beta[static_cast<std::size_t>(c)] = rand_sym(rng, 1.5f);
+    }
+    alpha[1] = 15.0f;   // Verify clamp to +10
+    beta[1] = -15.0f;   // Verify clamp to -10
+
+    // 4a. Linear Snake (beta == nullptr)
+    std::vector<float> x_cpu = x_init;
+    std::vector<float> x_gpu = x_init;
+    Snake1dLayer sl;
+    sl.channels = C;
+    sl.alpha = alpha;
+    snake1d_inplace_cpu(x_cpu.data(), sl, T);
+    gpu->snake_activation(x_gpu.data(), C, T, alpha.data(), nullptr);
+    require(max_abs_diff(x_cpu, x_gpu) < 1e-4f, "CUDA linear snake_activation parity failed");
+
+    // 4b. Log-parameterized Fish DAC SnakeBeta (beta != nullptr)
+    x_cpu = x_init;
+    x_gpu = x_init;
+    for (int c = 0; c < C; ++c) {
+      const float a = std::exp(std::clamp(alpha[static_cast<std::size_t>(c)], -10.0f, 10.0f));
+      const float inv_b = std::exp(-std::clamp(beta[static_cast<std::size_t>(c)], -10.0f, 10.0f));
+      for (int t = 0; t < T; ++t) {
+        const std::size_t idx = static_cast<std::size_t>(c) * static_cast<std::size_t>(T) +
+                                static_cast<std::size_t>(t);
+        const float s = std::sin(a * x_cpu[idx]);
+        x_cpu[idx] = x_cpu[idx] + (s * s) * inv_b;
+      }
+    }
+    gpu->snake_activation(x_gpu.data(), C, T, alpha.data(), beta.data());
+    require(max_abs_diff(x_cpu, x_gpu) < 1e-3f, "CUDA SnakeBeta snake_activation parity failed");
+  }
+
+  // 5. Full Fish DAC vocoder (decode_codes_to_pcm) CUDA vs CPU parity (< 1e-3).
+  {
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto main_p = tmp_dir / "tela_test_drama3_dac_parity_main.gguf";
+    const auto mm_p = tmp_dir / "tela_test_drama3_dac_parity_mmproj.gguf";
+    write_bytes_file(main_p, main_bytes);
+    write_bytes_file(mm_p, mmproj_bytes);
+
+    {
+      Drama3EngineOptions cpu_opts;
+      cpu_opts.device = Drama3Device::cpu;
+      cpu_opts.threads = 2;
+      Drama3Engine cpu_engine(main_p, mm_p, cpu_opts);
+
+      Drama3EngineOptions gpu_opts;
+      gpu_opts.device = Drama3Device::cuda;
+      gpu_opts.max_expert_slots_override = 4;
+      Drama3Engine gpu_engine(main_p, mm_p, gpu_opts);
+
+      const int num_cb = mm_sch.config.num_codebooks;
+      const int frames = 4;
+      std::vector<std::int32_t> codes_qt(static_cast<std::size_t>(num_cb * frames));
+      for (int q = 0; q < num_cb; ++q) {
+        const int cb_sz = (q == 0) ? mm_sch.config.wav_first_codebook_size
+                                   : mm_sch.config.wav_rest_codebook_size;
+        for (int t = 0; t < frames; ++t) {
+          codes_qt[static_cast<std::size_t>(q * frames + t)] =
+              static_cast<std::int32_t>(splitmix64(rng) % static_cast<std::uint64_t>(cb_sz));
+        }
+      }
+
+      const std::vector<float> pcm_cpu = cpu_engine.decode_codes_to_pcm(codes_qt.data(), frames);
+      const std::vector<float> pcm_gpu = gpu_engine.decode_codes_to_pcm(codes_qt.data(), frames);
+      require(!pcm_cpu.empty() && pcm_cpu.size() == pcm_gpu.size(),
+              "Fish DAC PCM sample count mismatch between CPU and CUDA");
+      const float err = max_abs_diff(pcm_cpu, pcm_gpu);
+      require(err < 1e-3f, "CUDA vs CPU Fish DAC decode_codes_to_pcm parity failed: max_abs_err=" +
+                               std::to_string(err));
+    }
+
+    std::filesystem::remove(mm_p);
+    std::filesystem::remove(main_p);
+  }
 }
 
 // Suite 4: Full Drama3Engine CUDA vs CPU E2E synthesis + fail-closed --device cuda check.
@@ -862,7 +1124,10 @@ int main() {
 
     test_cuda_matvec_kernels_parity();
     test_cuda_backend_lru_cache_and_ops_parity();
-    std::printf("test_drama3_cuda_parity: ALL 4 SUITES (CPU MT + CUDA SM86 + LRU CACHE + E2E) PASSED\n");
+    test_cuda_fish_dac_ops_and_vocoder_parity();
+    std::printf(
+        "test_drama3_cuda_parity: ALL 5 SUITES (CPU MT + CUDA SM86 + LRU CACHE + FISH DAC + E2E) "
+        "PASSED\n");
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "test_drama3_cuda_parity FAILED: %s\n", ex.what());

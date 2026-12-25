@@ -111,7 +111,7 @@ void reject_output_overwriting_inputs(const std::filesystem::path& out_path,
 
 class Drama3Engine {
  public:
-  Drama3Engine() = default;
+  Drama3Engine();
   Drama3Engine(const std::filesystem::path& main_gguf,
                const std::filesystem::path& mmproj_gguf,
                const Drama3EngineOptions& engine_opts = {});
