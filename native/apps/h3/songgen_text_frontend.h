@@ -70,7 +70,7 @@ class TextFrontend {
     conditioner_.release();
     std::lock_guard<std::mutex> lock(mu_);
     loaded_ = false;
-    if (ready_ && !h3::songgen::has_tokenizer_files(tokenizer_dir_)) probe_locked();
+    if (ready_ && !h3::songgen::validate_tokenizer_dir(tokenizer_dir_).empty()) probe_locked();
   }
 
   bool loaded() const {
@@ -80,7 +80,7 @@ class TextFrontend {
 
   Status status() {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!loaded_ && ready_ && !h3::songgen::has_tokenizer_files(tokenizer_dir_)) probe_locked();
+    if (!loaded_ && ready_ && !h3::songgen::validate_tokenizer_dir(tokenizer_dir_).empty()) probe_locked();
     return Status{ready_, tokenizer_dir_, error_};
   }
 
