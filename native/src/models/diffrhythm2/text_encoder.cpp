@@ -981,6 +981,7 @@ struct LyricTable {
     if (vmap->empty()) fail("lyric_vocab.json is empty");
     int max_shifted = 0;
     std::int32_t vocab_sep = 0;
+    std::int32_t vocab_comma = 0;
     for (auto it = vmap->begin(); it != vmap->end(); ++it) {
       if (!it.value().is_number_integer()) fail("lyric_vocab.json has non-integer id for '" + it.key() + "'");
       const std::int64_t raw = it.value().get<std::int64_t>();
@@ -990,6 +991,7 @@ struct LyricTable {
       const int shifted = int(raw) + 1;
       max_shifted = std::max(max_shifted, shifted);
       if (it.key() == "_") vocab_sep = std::int32_t(shifted);
+      if (it.key() == ",") vocab_comma = std::int32_t(shifted);
       ++vocab_count;
     }
 
@@ -1026,6 +1028,10 @@ struct LyricTable {
     load_map("words", words, false);
     load_map("chars", chars, false);
     load_map("graphemes", graphemes, false);
+    if (vocab_comma > 0) {
+      chars.try_emplace(",", std::vector<std::int32_t>{vocab_comma});
+      chars.try_emplace("\xEF\xBC\x8C", std::vector<std::int32_t>{vocab_comma});
+    }
     if (words.empty() && chars.empty())
       fail("lyric_lexicon.json must populate at least one of 'words' or 'chars'");
     loaded = true;
