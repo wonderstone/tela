@@ -153,6 +153,16 @@ std::size_t match_contraction(std::string_view s, std::size_t pos) noexcept {
   return 0u;
 }
 
+bool is_unicode_combining_mark(std::uint32_t cp) noexcept {
+  return (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+         (cp >= 0x1DC0u && cp <= 0x1DFFu) || (cp >= 0x20D0u && cp <= 0x20FFu) ||
+         (cp >= 0xFE20u && cp <= 0xFE2Fu);
+}
+
+bool is_unicode_letter_or_mark(std::uint32_t cp) noexcept {
+  return is_unicode_letter(cp) || is_unicode_combining_mark(cp);
+}
+
 // Pre-tokenizes UTF-8 text following the Qwen2 / Qwen3.5 byte-level BPE pattern.
 std::size_t next_qwen_pretoken_len(std::string_view s, std::size_t pos) noexcept {
   if (const std::size_t clen = match_contraction(s, pos); clen > 0u) return clen;
@@ -162,7 +172,7 @@ std::size_t next_qwen_pretoken_len(std::string_view s, std::size_t pos) noexcept
     std::size_t end = pos + cur.bytes;
     while (end < s.size()) {
       const Utf8Step st = decode_utf8_at(s, end);
-      if (!is_unicode_letter(st.cp)) break;
+      if (!is_unicode_letter_or_mark(st.cp)) break;
       end += st.bytes;
     }
     return end - pos;
@@ -839,6 +849,7 @@ void prefill_code_tower_position(const Drama3MmprojSchema& mm, const float* h_sl
 
 void predict_residual_codebooks(const Drama3MmprojSchema& mm, const float* h_slow,
                                 std::uint32_t semantic_code, int seq_pos, int frame_idx,
+                                const std::vector<std::int32_t>* prev_codes,
                                 const SamplingParams& res_params, SamplerWorkspace& ws,
                                 CodeTowerState& tower, std::vector<std::int32_t>& out_codes_row) {
   const auto& cfg = mm.config;
@@ -855,9 +866,18 @@ void predict_residual_codebooks(const Drama3MmprojSchema& mm, const float* h_slo
   std::vector<float> logits(static_cast<std::size_t>(cfg.code_vocab_size));
 
   // Run shared prefix blocks (4 blocks in Drama 3) once per sequence position.
+  std::vector<float> prev_cb_tmp(static_cast<std::size_t>(H));
   for (int b = 0; b < num_shared; ++b) {
     const auto& blk = mm.code_blocks[static_cast<std::size_t>(b)];
     read_2d_row(*blk.embd, static_cast<int>(semantic_code), emb_vec.data(), H);
+    if (b == 0 && prev_codes != nullptr && prev_codes->size() >= static_cast<std::size_t>(cfg.num_codebooks)) {
+      for (int cb = 2; cb < cfg.num_codebooks; ++cb) {
+        read_slice_2d_row(*mm.code_embd, cb, (*prev_codes)[static_cast<std::size_t>(cb)], prev_cb_tmp.data(), H);
+        for (int i = 0; i < H; ++i) {
+          emb_vec[static_cast<std::size_t>(i)] += prev_cb_tmp[static_cast<std::size_t>(i)];
+        }
+      }
+    }
     run_code_tower_block(cfg, blk, b, h_cur.data(), emb_vec.data(), seq_pos, tower, h_cur);
   }
 
@@ -1073,6 +1093,9 @@ std::string Drama3BpeTokenizer::format_text_only_speech_prompt(std::string_view 
   out += "<|im_start|>user\n";
   if (prompt_text.find("<|speaker:") == std::string_view::npos && has_token("<|speaker:0|>")) {
     out += "<|speaker:0|>";
+    if (!prompt_text.empty() && prompt_text[0] != ' ') {
+      out += ' ';
+    }
   }
   out.append(prompt_text.data(), prompt_text.size());
   out += "<|im_end|>\n<|im_start|>assistant\n";
@@ -1642,26 +1665,23 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
   tower_state.init(mmproj_schema_, max_seq_len);
 
   std::vector<float> cur_input(static_cast<std::size_t>(H), 0.0f);
-  std::vector<float> next_emb(static_cast<std::size_t>(H), 0.0f);
+  std::vector<float> zero_emb(static_cast<std::size_t>(H), 0.0f);
   std::vector<float> h_slow(static_cast<std::size_t>(H), 0.0f);
 
-  // 1. Prefill prompt through qwen35moe backbone and maintain code-tower KV cache across prompt positions.
+  // 1. Prefill prompt through qwen35moe backbone and maintain code-tower KV cache across prompt positions
+  //    (zero code-embedding input on text rows per Fish Omni / Drama 3 tower reference).
   for (int i = 0; i < prompt_len; ++i) {
     main_store_.read_tensor_row_fp32("token_embd.weight",
                                      static_cast<std::int64_t>(prompt_ids[static_cast<std::size_t>(i)]),
                                      cur_input.data(), static_cast<std::size_t>(H));
     run_main_backbone_step(main_store_, main_schema_, cur_input.data(), i, state, h_slow);
     if (i + 1 < prompt_len) {
-      main_store_.read_tensor_row_fp32(
-          "token_embd.weight",
-          static_cast<std::int64_t>(prompt_ids[static_cast<std::size_t>(i + 1)]),
-          next_emb.data(), static_cast<std::size_t>(H));
-      prefill_code_tower_position(mmproj_schema_, h_slow.data(), next_emb.data(), i, tower_state);
+      prefill_code_tower_position(mmproj_schema_, h_slow.data(), zero_emb.data(), i, tower_state);
     }
   }
 
   // 2. Autoregressively generate acoustic frames: sample semantic+EOS from output.weight,
-  //    predict residuals via persistent 4+9 code tower, and feed back token_embd[sem] + out_embd[c1].
+  //    predict residuals via persistent 4+9 code tower, and feed back (token_embd[sem] + out_embd[c1]) / sqrt(2).
   SamplingParams sp;
   sp.seed = options.seed;
   sp.temperature = options.temperature;
@@ -1680,6 +1700,7 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
   frames_codes.reserve(static_cast<std::size_t>(options.max_frames));
   std::vector<float> res_emb_tmp(static_cast<std::size_t>(H));
   const std::uint32_t eos_local_idx = static_cast<std::uint32_t>(sem_band);
+  constexpr float k_inv_sqrt2 = 0.7071067811865475244f;
   bool stopped_by_eos = false;
 
   for (int t = 0; t < options.max_frames; ++t) {
@@ -1704,8 +1725,9 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
     sem_history.push_back(c0);
 
     std::vector<std::int32_t> row_codes;
-    predict_residual_codebooks(mmproj_schema_, h_slow.data(), c0, seq_pos, t, sp, ws, tower_state,
-                               row_codes);
+    const std::vector<std::int32_t>* prev_codes = frames_codes.empty() ? nullptr : &frames_codes.back();
+    predict_residual_codebooks(mmproj_schema_, h_slow.data(), c0, seq_pos, t, prev_codes, sp, ws,
+                               tower_state, row_codes);
     frames_codes.push_back(std::move(row_codes));
 
     if (t + 1 < options.max_frames) {
@@ -1716,7 +1738,9 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
                                        static_cast<std::size_t>(H));
       read_2d_row(*mmproj_schema_.code_out_embd, last_codes[1], res_emb_tmp.data(), H);
       for (int i = 0; i < H; ++i) {
-        cur_input[static_cast<std::size_t>(i)] += res_emb_tmp[static_cast<std::size_t>(i)];
+        cur_input[static_cast<std::size_t>(i)] =
+            (cur_input[static_cast<std::size_t>(i)] + res_emb_tmp[static_cast<std::size_t>(i)]) *
+            k_inv_sqrt2;
       }
       run_main_backbone_step(main_store_, main_schema_, cur_input.data(), seq_pos + 1, state,
                              h_slow);
