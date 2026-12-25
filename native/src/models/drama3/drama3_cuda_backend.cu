@@ -1173,6 +1173,10 @@ class Drama3CudaBackend final : public Drama3Backend {
     if (!expert_ids || !expert_weights || !x_normed || !y_moe_acc || top_k <= 0) {
       throw std::invalid_argument("drama3 cuda: invalid arguments to moe_experts_forward");
     }
+    if (num_cache_slots_ == 0) {
+      vocoder_scratch_arena_.release();
+      init_expert_cache();
+    }
     if (top_k > num_cache_slots_) {
       throw std::runtime_error("drama3 cuda: top_k (" + std::to_string(top_k) +
                                ") exceeds expert cache slot capacity (" +
@@ -1700,12 +1704,31 @@ class Drama3CudaBackend final : public Drama3Backend {
     resident_arena_.release();
   }
 
+  void release_expert_cache() {
+    if (stream_) {
+      (void)cudaStreamSynchronize(stream_);
+    }
+    expert_cache_arena_.release();
+    slots_.clear();
+    key_to_slot_.clear();
+    active_slots_.clear();
+    num_cache_slots_ = 0;
+    free_head_ = -1;
+    lru_head_ = -1;
+    lru_tail_ = -1;
+  }
+
   void ensure_vocoder_scratch(std::size_t need_bytes) {
     if (need_bytes <= vocoder_scratch_arena_.capacity()) return;
-    if (!vocoder_scratch_arena_.try_resize(need_bytes)) {
-      throw std::runtime_error("drama3 cuda: insufficient VRAM for vocoder scratch (" +
-                               std::to_string((need_bytes + (1u << 20) - 1u) >> 20) + " MiB)");
+    if (vocoder_scratch_arena_.try_resize(need_bytes)) return;
+    // Token generation is complete when entering Fish DAC; reclaim the MoE expert cache
+    // so long utterances (>48s / >1024 frames) never OOM after decoding.
+    if (expert_cache_arena_.capacity() > 0u) {
+      release_expert_cache();
+      if (vocoder_scratch_arena_.try_resize(need_bytes)) return;
     }
+    throw std::runtime_error("drama3 cuda: insufficient VRAM for vocoder scratch (" +
+                             std::to_string((need_bytes + (1u << 20) - 1u) >> 20) + " MiB)");
   }
 
   const std::byte* require_resident(const TensorDesc* desc) const {

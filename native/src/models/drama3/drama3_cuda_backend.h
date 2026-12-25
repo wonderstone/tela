@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -121,7 +122,8 @@ inline int causal_conv_transpose1d_out_frames(int in_frames, int kernel_size, in
   const std::int64_t out = static_cast<std::int64_t>(in_frames - 1) * static_cast<std::int64_t>(stride) -
                            static_cast<std::int64_t>(right_pad) +
                            static_cast<std::int64_t>(kernel_size);
-  return (out > 0) ? static_cast<int>(out) : 0;
+  if (out <= 0 || out > static_cast<std::int64_t>(std::numeric_limits<int>::max())) return 0;
+  return static_cast<int>(out);
 }
 
 #if defined(H3_HAS_CUDA) || defined(TELA_HAS_CUDA) || defined(__CUDACC__)
