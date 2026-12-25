@@ -1175,7 +1175,7 @@ class Drama3CudaBackend final : public Drama3Backend {
     }
     if (num_cache_slots_ == 0) {
       vocoder_scratch_arena_.release();
-      init_expert_cache();
+      allocate_expert_cache_slots();
     }
     if (top_k > num_cache_slots_) {
       throw std::runtime_error("drama3 cuda: top_k (" + std::to_string(top_k) +
@@ -2076,7 +2076,10 @@ class Drama3CudaBackend final : public Drama3Backend {
     if (slot_stride_bytes_ == 0) {
       throw std::runtime_error("drama3 cuda: expert slot size computed as zero");
     }
+    allocate_expert_cache_slots();
+  }
 
+  void allocate_expert_cache_slots() {
     std::size_t free_vram = 0;
     std::size_t total_vram = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
