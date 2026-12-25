@@ -1,5 +1,6 @@
 #include "models/drama3/gguf_q4km.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -936,6 +937,181 @@ void matvec_tensor_fp32(TensorType type, const std::byte* weights, const float* 
     }
   }
   throw std::runtime_error("drama3 gguf: unsupported tensor type in matvec_tensor_fp32");
+}
+
+int Drama3ThreadPool::resolve_thread_count(int requested) {
+  if (requested < 0) {
+    throw std::invalid_argument("drama3: threads must be >= 0");
+  }
+  if (requested == 0) {
+    const unsigned int hw = std::thread::hardware_concurrency();
+    const unsigned int clamped = std::clamp<unsigned int>(hw > 0u ? hw : 1u, 1u, 64u);
+    return static_cast<int>(clamped);
+  }
+  return std::min(requested, 64);
+}
+
+Drama3ThreadPool::Drama3ThreadPool(int num_threads)
+    : num_threads_(resolve_thread_count(num_threads)) {
+  if (num_threads_ <= 1) return;
+  workers_.reserve(static_cast<std::size_t>(num_threads_ - 1));
+  try {
+    for (int i = 1; i < num_threads_; ++i) {
+      workers_.emplace_back(&Drama3ThreadPool::worker_loop, this, i);
+    }
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_work_.notify_all();
+    for (auto& w : workers_) {
+      if (w.joinable()) w.join();
+    }
+    workers_.clear();
+    throw;
+  }
+}
+
+Drama3ThreadPool::~Drama3ThreadPool() noexcept {
+  if (workers_.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    stop_ = true;
+  }
+  cv_work_.notify_all();
+  for (auto& w : workers_) {
+    if (w.joinable()) w.join();
+  }
+}
+
+void Drama3ThreadPool::worker_loop(int worker_idx) {
+  std::uint64_t seen_gen = 0;
+  for (;;) {
+    int rows = 0;
+    int chunks = 0;
+    const void* ctx = nullptr;
+    void (*fn)(const void*, int, int) = nullptr;
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_work_.wait(lk, [&] { return stop_ || generation_ != seen_gen; });
+      if (stop_) return;
+      seen_gen = generation_;
+      rows = total_rows_;
+      chunks = total_chunks_;
+      ctx = task_ctx_;
+      fn = task_fn_;
+    }
+
+    if (worker_idx < chunks) {
+      const int base = rows / chunks;
+      const int rem = rows % chunks;
+      const int r0 = worker_idx * base + std::min(worker_idx, rem);
+      const int r1 = r0 + base + (worker_idx < rem ? 1 : 0);
+      try {
+        fn(ctx, r0, r1);
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!first_error_) first_error_ = std::current_exception();
+      }
+      bool all_done = false;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        --remaining_;
+        all_done = (remaining_ == 0);
+      }
+      if (all_done) {
+        cv_done_.notify_one();
+      }
+    }
+  }
+}
+
+void Drama3ThreadPool::parallel_for_rows(int rows, const void* ctx,
+                                         void (*fn)(const void*, int, int)) {
+  if (rows <= 0) return;
+  if (!fn) throw std::invalid_argument("drama3: null callback in parallel_for_rows");
+  if (num_threads_ <= 1 || rows < 256) {
+    fn(ctx, 0, rows);
+    return;
+  }
+
+  std::lock_guard<std::mutex> dispatch_lock(dispatch_mu_);
+  const int chunks = std::min(num_threads_, rows);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    total_rows_ = rows;
+    total_chunks_ = chunks;
+    task_ctx_ = ctx;
+    task_fn_ = fn;
+    first_error_ = nullptr;
+    remaining_ = chunks - 1;
+    ++generation_;
+  }
+  cv_work_.notify_all();
+
+  std::exception_ptr local_err;
+  const int base = rows / chunks;
+  const int rem = rows % chunks;
+  const int r1 = base + (0 < rem ? 1 : 0);
+  try {
+    fn(ctx, 0, r1);
+  } catch (...) {
+    local_err = std::current_exception();
+  }
+
+  std::exception_ptr worker_err;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&] { return remaining_ == 0; });
+    worker_err = first_error_;
+    first_error_ = nullptr;
+  }
+  if (local_err) std::rethrow_exception(local_err);
+  if (worker_err) std::rethrow_exception(worker_err);
+}
+
+void matvec_tensor_fp32_mt(TensorType type, const std::byte* weights, const float* x, float* y,
+                           int rows, int cols, Drama3ThreadPool* pool) {
+  if (rows <= 0 || cols <= 0) {
+    throw std::invalid_argument("drama3 gguf: matvec_tensor_fp32_mt requires positive rows and cols");
+  }
+  if (!weights || !x || !y) {
+    throw std::invalid_argument("drama3 gguf: null pointer in matvec_tensor_fp32_mt");
+  }
+  if (!pool || pool->num_threads() <= 1 || rows < 256) {
+    matvec_tensor_fp32(type, weights, x, y, rows, cols);
+    return;
+  }
+
+  const std::size_t row_bytes = compute_tensor_bytes(type, {cols});
+  struct MatvecTask {
+    TensorType type;
+    const std::byte* weights;
+    const float* x;
+    float* y;
+    int cols;
+    std::size_t row_bytes;
+  } task{type, weights, x, y, cols, row_bytes};
+
+  pool->parallel_for_rows(rows, &task, [](const void* raw_ctx, int r0, int r1) {
+    const auto* t = static_cast<const MatvecTask*>(raw_ctx);
+    const int count = r1 - r0;
+    if (count <= 0) return;
+    matvec_tensor_fp32(t->type, t->weights + static_cast<std::size_t>(r0) * t->row_bytes, t->x,
+                       t->y + r0, count, t->cols);
+  });
+}
+
+void matvec_tensor_fp32_mt(TensorType type, const std::byte* weights, const float* x, float* y,
+                           int rows, int cols, int threads) {
+  const int resolved = Drama3ThreadPool::resolve_thread_count(threads);
+  if (resolved <= 1 || rows < 256) {
+    matvec_tensor_fp32(type, weights, x, y, rows, cols);
+    return;
+  }
+  Drama3ThreadPool pool(resolved);
+  matvec_tensor_fp32_mt(type, weights, x, y, rows, cols, &pool);
 }
 
 Drama3WeightStore::Drama3WeightStore(const std::filesystem::path& path) : mapped_file_(path) {

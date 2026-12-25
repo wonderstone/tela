@@ -137,6 +137,7 @@ endforeach()
 if(EXISTS ${PROJECT_SOURCE_DIR}/src/models/drama3)
   add_library(h3_drama3 STATIC
     src/models/drama3/codebook_mtp.cpp
+    src/models/drama3/drama3_cuda_backend.cu
     src/models/drama3/drama3_e2e.cpp
     src/models/drama3/drama3_gguf_loader.cpp
     src/models/drama3/fish_dac.cpp
@@ -149,7 +150,7 @@ if(EXISTS ${PROJECT_SOURCE_DIR}/src/models/drama3)
   target_link_libraries(h3_drama3 PUBLIC h3_core CUDA::cudart)
   target_include_directories(h3_drama3 PUBLIC src include)
   target_include_directories(h3_drama3 SYSTEM PRIVATE third_party)
-  target_compile_definitions(h3_drama3 PUBLIC TELA_HAS_CUDA=1 H3_ENABLE_CUDA=1)
+  target_compile_definitions(h3_drama3 PUBLIC TELA_HAS_CUDA=1 H3_ENABLE_CUDA=1 H3_HAS_CUDA=1)
   target_link_libraries(h3_engine PUBLIC h3_drama3)
 
   add_executable(tela_drama3_cli src/models/drama3/tela_drama3_cli.cpp)

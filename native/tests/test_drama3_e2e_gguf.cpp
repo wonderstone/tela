@@ -1172,6 +1172,8 @@ void test_e2e_synthesize_wav_and_windows_safe_cleanup() {
     opts.temperature = 0.75f;
     opts.top_p = 0.9f;
     opts.top_k = 16;
+    opts.device = Drama3Device::cpu;
+    opts.threads = 1;
 
     require_throws([&] { (void)engine.synthesize_wav("", wav1_p, opts); }, "empty prompt");
 
@@ -1183,9 +1185,16 @@ void test_e2e_synthesize_wav_and_windows_safe_cleanup() {
             "expected exact 3 * 2048 = 6144 PCM samples, got " + std::to_string(r1.pcm_samples));
     require(std::isfinite(r1.rms_level) && r1.rms_level > 1e-4,
             "synthesized WAV must be non-silent");
+    require(r1.backend == "cpu" && r1.threads_used == 1, "expected cpu threads=1 telemetry");
+    require(r1.total_ms > 0.0 && r1.tok_per_s > 0.0, "expected positive timing telemetry");
 
-    const Drama3SynthResult r2 = engine.synthesize_wav("hello drama world", wav2_p, opts);
+    Drama3SynthOptions opts_mt = opts;
+    opts_mt.threads = 4;
+    const Drama3SynthResult r2 = engine.synthesize_wav("hello drama world", wav2_p, opts_mt);
     require(r2.pcm_samples == r1.pcm_samples, "replay sample count mismatch");
+    require(r2.backend == "cpu" && r2.threads_used == 4, "expected cpu threads=4 telemetry");
+    require(std::fabs(r2.rms_level - r1.rms_level) < 1e-6,
+            "multi-threaded CPU rms parity drift >= 1e-6");
 
     wav1_bytes = read_all_and_close(wav1_p);
     wav2_bytes = read_all_and_close(wav2_p);

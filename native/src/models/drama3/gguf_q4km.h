@@ -1,11 +1,15 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -198,6 +202,45 @@ void matvec_q8_0_fp32(const BlockQ8_0* weights, const float* x, float* y, int ro
 void matvec_q4_k_fp32(const BlockQ4K* weights, const float* x, float* y, int rows, int cols);
 void matvec_tensor_fp32(TensorType type, const std::byte* weights, const float* x, float* y,
                         int rows, int cols);
+
+// Lightweight persistent thread pool for deterministic row-parallel CPU matvec.
+class Drama3ThreadPool {
+ public:
+  explicit Drama3ThreadPool(int num_threads = 0);
+  ~Drama3ThreadPool() noexcept;
+  Drama3ThreadPool(const Drama3ThreadPool&) = delete;
+  Drama3ThreadPool& operator=(const Drama3ThreadPool&) = delete;
+
+  int num_threads() const noexcept { return num_threads_; }
+  static int resolve_thread_count(int requested);
+
+  void parallel_for_rows(int rows, const void* ctx, void (*fn)(const void*, int, int));
+
+ private:
+  void worker_loop(int worker_idx);
+
+  int num_threads_ = 1;
+  std::vector<std::thread> workers_;
+  std::mutex dispatch_mu_;
+  std::mutex mu_;
+  std::condition_variable cv_work_;
+  std::condition_variable cv_done_;
+  std::uint64_t generation_ = 0;
+  bool stop_ = false;
+  int remaining_ = 0;
+  int total_rows_ = 0;
+  int total_chunks_ = 0;
+  const void* task_ctx_ = nullptr;
+  void (*task_fn_)(const void*, int, int) = nullptr;
+  std::exception_ptr first_error_;
+};
+
+// Row-parallel CPU matvec (parallelizes across rows when rows >= 256 and threads > 1).
+// Bit-for-bit identical to single-threaded matvec_tensor_fp32.
+void matvec_tensor_fp32_mt(TensorType type, const std::byte* weights, const float* x, float* y,
+                           int rows, int cols, Drama3ThreadPool* pool);
+void matvec_tensor_fp32_mt(TensorType type, const std::byte* weights, const float* x, float* y,
+                           int rows, int cols, int threads);
 
 // Strict bounds-checked GGUF v3 weight store for Fish Audio Drama 3 (consumed by M1 MoE & M3 MTP).
 class Drama3WeightStore {

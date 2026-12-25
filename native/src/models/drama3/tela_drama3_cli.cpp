@@ -18,7 +18,8 @@ void print_usage(const char* prog) {
       << "Usage:\n"
       << "  " << prog << " --model <drama-3.gguf> --mmproj <mmproj-drama-3.gguf> --inspect\n"
       << "  " << prog << " --model <drama-3.gguf> --mmproj <mmproj-drama-3.gguf>"
-      << " --prompt <text|@file> -o <out.wav> [--seed N] [--max-frames N]"
+      << " --prompt <text|@file> -o <out.wav> [--device auto|cuda|cpu] [--threads N]"
+      << " [--expert-cache-mb N] [--seed N] [--max-frames N] [--min-frames N]"
       << " [--temperature F] [--top-p F] [--top-k N]\n"
       << "\nPolicy: strict text-only TTS per fish-audio-community-license (no voice cloning).\n";
 }
@@ -59,6 +60,7 @@ int main(int argc, char** argv) {
     std::filesystem::path out_wav_path;
     std::string prompt_raw;
     bool inspect_only = false;
+    h3::drama3::Drama3EngineOptions engine_opts{};
     h3::drama3::Drama3SynthOptions opts{};
 
     for (int i = 1; i < argc; ++i) {
@@ -83,10 +85,29 @@ int main(int argc, char** argv) {
         prompt_raw = need_val("--prompt");
       } else if (arg == "-o" || arg == "--output") {
         out_wav_path = need_val("-o");
+      } else if (arg == "--device") {
+        const auto dev = h3::drama3::parse_drama3_device(need_val("--device"));
+        engine_opts.device = dev;
+        opts.device = dev;
+      } else if (arg == "--threads") {
+        const int th = std::stoi(need_val("--threads"));
+        if (th < 0) {
+          throw std::invalid_argument("--threads must be >= 0");
+        }
+        engine_opts.threads = th;
+        opts.threads = th;
+      } else if (arg == "--expert-cache-mb") {
+        const long long mb = std::stoll(need_val("--expert-cache-mb"));
+        if (mb < 0) {
+          throw std::invalid_argument("--expert-cache-mb must be >= 0");
+        }
+        engine_opts.expert_cache_budget_bytes = static_cast<std::size_t>(mb) << 20;
       } else if (arg == "--seed") {
         opts.seed = std::stoull(need_val("--seed"));
       } else if (arg == "--max-frames") {
         opts.max_frames = std::stoi(need_val("--max-frames"));
+      } else if (arg == "--min-frames") {
+        opts.min_frames = std::stoi(need_val("--min-frames"));
       } else if (arg == "--temperature") {
         opts.temperature = std::stof(need_val("--temperature"));
       } else if (arg == "--top-p") {
@@ -125,13 +146,17 @@ int main(int argc, char** argv) {
     }
     h3::drama3::reject_output_overwriting_inputs(out_wav_path, protected_inputs);
 
-    h3::drama3::Drama3Engine engine(model_path, mmproj_path);
+    h3::drama3::Drama3Engine engine(model_path, mmproj_path, engine_opts);
     const auto res = engine.synthesize_wav(prompt, out_wav_path, opts);
     std::printf(
-        "tela_drama3_cli: wrote %s (sample_rate=%d Hz, channels=%d, frames=%d, eos=%s, "
-        "samples=%zu, prompt_tokens=%d, rms=%.6f)\n",
-        res.out_wav_path.c_str(), res.sample_rate_hz, res.channels, res.frames_generated,
-        res.stopped_by_eos ? "true" : "false", res.pcm_samples, res.prompt_tokens, res.rms_level);
+        "tela_drama3_cli: wrote %s (backend=%s, threads=%d, sample_rate=%d Hz, channels=%d, "
+        "frames=%d, eos=%s, samples=%zu, prompt_tokens=%d, rms=%.6f, "
+        "prefill_ms=%.2f, decode_ms=%.2f, dac_ms=%.2f, total_ms=%.2f, tok_per_s=%.2f, "
+        "vram_used_mb=%.1f, expert_cache_hit_rate=%.4f)\n",
+        res.out_wav_path.c_str(), res.backend.c_str(), res.threads_used, res.sample_rate_hz,
+        res.channels, res.frames_generated, res.stopped_by_eos ? "true" : "false", res.pcm_samples,
+        res.prompt_tokens, res.rms_level, res.prefill_ms, res.decode_ms, res.dac_ms, res.total_ms,
+        res.tok_per_s, res.vram_used_mb, res.expert_cache_hit_rate);
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "tela_drama3_cli ERROR: %s\n", ex.what());
