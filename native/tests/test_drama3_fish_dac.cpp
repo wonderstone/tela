@@ -489,6 +489,7 @@ void test_wav_pcm16_44100() {
   require(static_cast<bool>(in.read(reinterpret_cast<char*>(disk_bytes.data()), fsize)),
           "failed reading written WAV bytes");
   require(disk_bytes == wav, "written WAV file bytes differ from encode_wav_pcm16");
+  in.close();
   std::filesystem::remove(tmp_wav);
 }
 
