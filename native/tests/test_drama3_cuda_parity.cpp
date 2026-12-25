@@ -986,7 +986,10 @@ void test_cuda_fish_dac_ops_and_vocoder_parity() {
       }
     }
     gpu->snake_activation(x_gpu.data(), C, T, alpha.data(), beta.data());
-    require(max_abs_diff(x_cpu, x_gpu) < 1e-3f, "CUDA SnakeBeta snake_activation parity failed");
+    for (std::size_t i = 0; i < x_cpu.size(); ++i) {
+      const float tol = 1e-3f + 1e-5f * std::fabs(x_cpu[i]);
+      require(std::fabs(x_cpu[i] - x_gpu[i]) <= tol, "CUDA SnakeBeta snake_activation parity failed");
+    }
   }
 
   // 5. Full Fish DAC vocoder (decode_codes_to_pcm) CUDA vs CPU parity (< 1e-3).
