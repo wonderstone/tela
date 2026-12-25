@@ -371,6 +371,7 @@ struct MainBuildOpts {
   bool omit_merges = false;
   bool omit_tokens = false;
   bool scripted_two_frames_then_eos = false;
+  bool nonfinite_eos_and_nan_sem_logits = false;
 };
 
 std::vector<std::byte> build_mini_main_gguf(const MainBuildOpts& opt = {},
@@ -463,13 +464,42 @@ std::vector<std::byte> build_mini_main_gguf(const MainBuildOpts& opt = {},
     out_w[static_cast<std::size_t>(vl.eos_id) * H + 2u] = 10.0f;
     add(make_tensor_from_vals("output.weight", {opt.hidden_len, vocab_sz}, TensorType::q8_0,
                               out_w));
+  } else if (opt.nonfinite_eos_and_nan_sem_logits) {
+    const std::size_t H = static_cast<std::size_t>(opt.hidden_len);
+    std::vector<float> tok_emb(static_cast<std::size_t>(vocab_sz) * H, 0.0f);
+    tok_emb[static_cast<std::size_t>(vl.voice_id) * H + 0u] = 1.0f;
+    add(make_tensor_from_vals("token_embd.weight", {opt.hidden_len, vocab_sz}, TensorType::f16,
+                              tok_emb));
+    add(make_tensor_from_vals("output_norm.weight", {opt.hidden_len}, TensorType::f32,
+                              std::vector<float>(H, 1.0f)));
+
+    // Only 6 finite logits on axis 0 (including a tie at 9.0f), plus +Inf EOS, -Inf, and NaN
+    // entries so first_step_top10 exercises finite-descending + non-finite-last + token_id ties.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float pinf = std::numeric_limits<float>::infinity();
+    std::vector<float> out_w(static_cast<std::size_t>(vocab_sz) * H, 0.0f);
+    out_w[static_cast<std::size_t>(vl.eos_id) * H + 0u] = pinf;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 0u) * H + 0u] = 5.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 1u) * H + 0u] = qnan;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 2u) * H + 0u] = -pinf;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 3u) * H + 0u] = 10.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 4u) * H + 0u] = 9.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 5u) * H + 0u] = 9.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 6u) * H + 0u] = 8.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 0u] = 7.0f;
+    for (std::uint32_t s = 8u; s < 64u; ++s) {
+      out_w[static_cast<std::size_t>(vl.semantic_begin_id + s) * H + 0u] = qnan;
+    }
+    add(make_tensor_from_vals("output.weight", {opt.hidden_len, vocab_sz}, TensorType::f32,
+                              out_w));
   } else {
     add(make_tensor("token_embd.weight", {opt.hidden_len, vocab_sz}, TensorType::f16, rng, 0.35f));
     add(make_tensor("output_norm.weight", {opt.hidden_len}, TensorType::f32, rng, 0.05f, 1.0f));
     add(make_tensor("output.weight", {opt.hidden_len, vocab_sz}, TensorType::q8_0, rng, 0.15f));
   }
 
-  const float block_out_scale = opt.scripted_two_frames_then_eos ? 0.0f : 0.12f;
+  const float block_out_scale =
+      (opt.scripted_two_frames_then_eos || opt.nonfinite_eos_and_nan_sem_logits) ? 0.0f : 0.12f;
   const std::uint64_t qkv_ch = k_ssm_inner + 2u * k_ssm_groups * k_ssm_state;
   for (std::uint32_t i = 0; i < k_blocks; ++i) {
     const std::string p = "blk." + std::to_string(i) + ".";
@@ -861,6 +891,189 @@ void test_ssm_a_decay_coefficient_oracle() {
           "SSM V->K head mapping must be tiled (r % 16), not grouped (r / 2)");
 }
 
+// Strict RFC 8259 JSON + RFC 3629 UTF-8 validator (zero external dependencies).
+bool is_valid_utf8_bytes(std::string_view s) noexcept {
+  auto is_cont = [](unsigned char b) noexcept { return (b & 0xC0u) == 0x80u; };
+  std::size_t i = 0u;
+  while (i < s.size()) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80u) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+      if (i + 1u >= s.size() || !is_cont(static_cast<unsigned char>(s[i + 1u]))) return false;
+      i += 2u;
+      continue;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+      if (i + 2u >= s.size()) return false;
+      const auto b1 = static_cast<unsigned char>(s[i + 1u]);
+      const auto b2 = static_cast<unsigned char>(s[i + 2u]);
+      const bool b1_ok =
+          is_cont(b1) && ((b0 == 0xE0u) ? (b1 >= 0xA0u) : (b0 == 0xEDu) ? (b1 <= 0x9Fu) : true);
+      if (!b1_ok || !is_cont(b2)) return false;
+      i += 3u;
+      continue;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+      if (i + 3u >= s.size()) return false;
+      const auto b1 = static_cast<unsigned char>(s[i + 1u]);
+      const auto b2 = static_cast<unsigned char>(s[i + 2u]);
+      const auto b3 = static_cast<unsigned char>(s[i + 3u]);
+      const bool b1_ok =
+          is_cont(b1) && ((b0 == 0xF0u) ? (b1 >= 0x90u) : (b0 == 0xF4u) ? (b1 <= 0x8Fu) : true);
+      if (!b1_ok || !is_cont(b2) || !is_cont(b3)) return false;
+      i += 4u;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+struct StrictJsonValidator {
+  std::string_view s;
+  std::size_t p = 0u;
+
+  void skip_ws() noexcept {
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
+  }
+
+  bool is_hex(char c) const noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  }
+
+  bool parse_string() {
+    if (p >= s.size() || s[p] != '"') return false;
+    ++p;
+    while (p < s.size()) {
+      const auto c = static_cast<unsigned char>(s[p++]);
+      if (c == '"') return true;
+      if (c < 0x20u) return false;
+      if (c == '\\') {
+        if (p >= s.size()) return false;
+        const char esc = s[p++];
+        if (esc == '"' || esc == '\\' || esc == '/' || esc == 'b' || esc == 'f' || esc == 'n' ||
+            esc == 'r' || esc == 't') {
+          continue;
+        }
+        if (esc == 'u') {
+          if (p + 4u > s.size()) return false;
+          for (int k = 0; k < 4; ++k) {
+            if (!is_hex(s[p++])) return false;
+          }
+          continue;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  bool parse_number() {
+    if (p < s.size() && s[p] == '-') ++p;
+    if (p >= s.size()) return false;
+    if (s[p] == '0') {
+      ++p;
+    } else if (s[p] >= '1' && s[p] <= '9') {
+      while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+    } else {
+      return false;
+    }
+    if (p < s.size() && s[p] == '.') {
+      ++p;
+      if (p >= s.size() || s[p] < '0' || s[p] > '9') return false;
+      while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+    }
+    if (p < s.size() && (s[p] == 'e' || s[p] == 'E')) {
+      ++p;
+      if (p < s.size() && (s[p] == '+' || s[p] == '-')) ++p;
+      if (p >= s.size() || s[p] < '0' || s[p] > '9') return false;
+      while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+    }
+    return true;
+  }
+
+  bool parse_array(int depth) {
+    if (depth > 64 || p >= s.size() || s[p] != '[') return false;
+    ++p;
+    skip_ws();
+    if (p < s.size() && s[p] == ']') {
+      ++p;
+      return true;
+    }
+    while (true) {
+      if (!parse_value(depth + 1)) return false;
+      skip_ws();
+      if (p >= s.size()) return false;
+      if (s[p] == ']') {
+        ++p;
+        return true;
+      }
+      if (s[p] != ',') return false;
+      ++p;
+    }
+  }
+
+  bool parse_object(int depth) {
+    if (depth > 64 || p >= s.size() || s[p] != '{') return false;
+    ++p;
+    skip_ws();
+    if (p < s.size() && s[p] == '}') {
+      ++p;
+      return true;
+    }
+    while (true) {
+      skip_ws();
+      if (!parse_string()) return false;
+      skip_ws();
+      if (p >= s.size() || s[p] != ':') return false;
+      ++p;
+      if (!parse_value(depth + 1)) return false;
+      skip_ws();
+      if (p >= s.size()) return false;
+      if (s[p] == '}') {
+        ++p;
+        return true;
+      }
+      if (s[p] != ',') return false;
+      ++p;
+    }
+  }
+
+  bool parse_value(int depth) {
+    skip_ws();
+    if (p >= s.size()) return false;
+    const char c = s[p];
+    if (c == '"') return parse_string();
+    if (c == '{') return parse_object(depth);
+    if (c == '[') return parse_array(depth);
+    if (c == '-' || (c >= '0' && c <= '9')) return parse_number();
+    if (s.compare(p, 4u, "true") == 0) {
+      p += 4u;
+      return true;
+    }
+    if (s.compare(p, 5u, "false") == 0) {
+      p += 5u;
+      return true;
+    }
+    if (s.compare(p, 4u, "null") == 0) {
+      p += 4u;
+      return true;
+    }
+    return false;
+  }
+};
+
+bool validate_strict_json_utf8(std::string_view doc) {
+  if (!is_valid_utf8_bytes(doc)) return false;
+  StrictJsonValidator v{doc, 0u};
+  if (!v.parse_value(0)) return false;
+  v.skip_ws();
+  return v.p == doc.size();
+}
+
 // Step 5 (#534): verify Code Tower interleaved partial RoPE, speaker tag detection, and diagnostics JSON.
 void test_code_tower_interleaved_rope_and_diagnostics() {
   // 1. Interleaved partial RoPE: first rope_dim=4 dims rotated as (0,1),(2,3); trailing dims [4..7] untouched.
@@ -918,6 +1131,8 @@ void test_code_tower_interleaved_rope_and_diagnostics() {
 
     const std::vector<char> diag_bytes = read_all_and_close(diag_p);
     const std::string diag_json(diag_bytes.begin(), diag_bytes.end());
+    require(validate_strict_json_utf8(diag_json),
+            "diagnostics JSON failed strict RFC 8259 + UTF-8 validation");
     require(diag_json.find("\"prompt_token_ids\"") != std::string::npos,
             "diagnostics JSON missing prompt_token_ids");
     require(diag_json.find("\"first_step_top10\"") != std::string::npos,
@@ -1326,6 +1541,201 @@ void test_e2e_synthesize_wav_and_windows_safe_cleanup() {
   require(std::filesystem::remove(main_p), "failed to remove temp main");
 }
 
+// Card #534 R2 Blocker #1: Main-token RAS computes full-vocab top-p before top-k=30 cap,
+// keeping rank-30 EOS eligible while residual sample_logits preserves top-k-first ordering.
+void test_ras_full_vocab_top_p_before_top_k_cap() {
+  // 101 entries: local 0 suppressed (<|semantic:0|>), 100 allowed candidates spaced by 0.001.
+  // Ranks 0..28 -> semantic 1..29, rank 29 (30th highest) -> EOS (100), ranks 30..99 -> semantic 30..99.
+  constexpr int k_vocab = 101;
+  constexpr std::uint32_t k_eos = 100u;
+  std::vector<float> logits(static_cast<std::size_t>(k_vocab), 0.0f);
+  logits[0] = 50.0f;  // suppressed <|semantic:0|>
+  for (int r = 0; r < 29; ++r) {
+    logits[static_cast<std::size_t>(r + 1)] = 1.0f - 0.001f * static_cast<float>(r);
+  }
+  logits[k_eos] = 1.0f - 0.001f * 29.0f;  // rank 30 (0-indexed 29)
+  for (int r = 30; r < 100; ++r) {
+    logits[static_cast<std::size_t>(r)] = 1.0f - 0.001f * static_cast<float>(r);
+  }
+
+  const std::uint32_t suppress[1] = {0u};
+  // Put top-16 semantic tokens in recent history so primary draws trigger RAS repeats.
+  std::vector<std::uint32_t> history;
+  for (std::uint32_t id = 1u; id <= 16u; ++id) history.push_back(id);
+
+  SamplingParams primary;
+  primary.temperature = 1.0f;
+  primary.top_p = 0.9f;
+  primary.top_k = 0;
+  primary.repetition_penalty = 1.0f;
+  primary.repetition_window = 16;
+
+  SamplingParams ras = primary;
+  ras.top_p = 0.95f;
+  ras.top_k = 30;
+
+  SamplerWorkspace ws;
+  int ras_triggers = 0;
+  int ras_eos_hits = 0;
+  for (std::uint64_t seed = 1; seed <= 3000; ++seed) {
+    primary.seed = seed;
+    ras.seed = seed;
+    const MainSampleResult r = sample_main_token(
+        logits.data(), k_vocab, k_eos, primary, ras, /*ras_enabled=*/true, history.data(),
+        history.size(), /*step=*/5ULL, &ws, suppress, 1u);
+    require(r.token != 0u, "suppressed <|semantic:0|> was sampled");
+    if (r.ras_triggered) {
+      ++ras_triggers;
+      require(r.token <= 29u || r.token == k_eos,
+              "RAS exceeded top-30 cap by sampling rank>=31 token " + std::to_string(r.token));
+      if (r.token == k_eos) ++ras_eos_hits;
+    }
+  }
+  require(ras_triggers > 100, "expected RAS repeat triggers > 100, got " + std::to_string(ras_triggers));
+  require(ras_eos_hits > 0,
+          "rank-30 EOS must remain eligible under full-vocab top-p=0.95 then top-k=30 RAS");
+
+  // Residual sampler (sample_logits) MUST retain top-k-first behavior: truncating to 30 first
+  // yields 29/30 > 0.95 cumulative mass, excluding rank-30 EOS (100).
+  for (std::uint64_t seed = 1; seed <= 3000; ++seed) {
+    ras.seed = seed;
+    const std::uint32_t res_tok = sample_logits(logits.data(), k_vocab, ras, nullptr, 0u, 5ULL,
+                                                1000ULL, &ws, suppress, 1u);
+    require(res_tok != k_eos && res_tok >= 1u && res_tok <= 29u,
+            "residual top-k-first sampler unexpectedly retained rank-30 candidate " +
+                std::to_string(res_tok));
+  }
+
+  // When full-vocab top-p narrows below top_k=30, sample_logits_top_p_then_k must still honor top_p.
+  std::vector<float> peaked(100u, 0.0f);
+  peaked[1] = 12.0f;
+  peaked[2] = 12.0f;
+  for (std::uint64_t seed = 1; seed <= 500; ++seed) {
+    ras.seed = seed;
+    const std::uint32_t tok =
+        sample_logits_top_p_then_k(peaked.data(), 100, ras, nullptr, 0u, 0ULL, 0ULL, &ws);
+    require(tok == 1u || tok == 2u, "peaked distribution leaked outside full-vocab top-p nucleus");
+  }
+}
+
+// Card #534 R2 Blocker #2: Strict valid JSON in --dump-diagnostics for non-finite logits + invalid UTF-8.
+void test_diagnostics_json_strict_nonfinite_and_invalid_utf8() {
+  // 1. Self-check strict JSON validator rejects raw nan/inf and invalid UTF-8 bytes.
+  require(!validate_strict_json_utf8("{\"x\": nan}"), "validator must reject raw nan");
+  require(!validate_strict_json_utf8("{\"x\": inf}"), "validator must reject raw inf");
+  require(!validate_strict_json_utf8("{\"x\": \"\xFF\"}"), "validator must reject 0xFF");
+  require(!validate_strict_json_utf8("{\"x\": \"\xED\xA0\x80\"}"), "validator must reject surrogate");
+
+  // 2. Verify logit_rank_before strict weak ordering across finite, +/-Inf, NaN, and ties.
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float pinf = std::numeric_limits<float>::infinity();
+  struct RankItem {
+    float logit;
+    std::uint32_t id;
+  };
+  const std::vector<RankItem> items = {
+      {pinf, 1u}, {pinf, 5u}, {-pinf, 2u}, {qnan, 3u}, {qnan, 4u},
+      {10.0f, 9u}, {9.0f, 6u}, {9.0f, 7u}, {0.0f, 8u}, {-0.0f, 10u}, {-5.0f, 11u},
+  };
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    require(!logit_rank_before(items[i].logit, items[i].id, items[i].logit, items[i].id),
+            "logit_rank_before must be irreflexive");
+    for (std::size_t j = 0; j < items.size(); ++j) {
+      const bool ij = logit_rank_before(items[i].logit, items[i].id, items[j].logit, items[j].id);
+      const bool ji = logit_rank_before(items[j].logit, items[j].id, items[i].logit, items[i].id);
+      require(!(ij && ji), "logit_rank_before must be asymmetric");
+      for (std::size_t k = 0; k < items.size(); ++k) {
+        const bool jk = logit_rank_before(items[j].logit, items[j].id, items[k].logit, items[k].id);
+        const bool ik = logit_rank_before(items[i].logit, items[i].id, items[k].logit, items[k].id);
+        if (ij && jk) require(ik, "logit_rank_before must be transitive");
+      }
+    }
+  }
+  require(logit_rank_before(-5.0f, 100u, pinf, 1u), "finite must rank before +Inf");
+  require(logit_rank_before(-5.0f, 100u, qnan, 1u), "finite must rank before NaN");
+  require(logit_rank_before(pinf, 1u, qnan, 3u), "non-finite tie-break must use token_id ascending");
+
+  // 3. Verify json_escape_utf8 preserves valid UTF-8 and escapes control chars + invalid UTF-8.
+  std::string raw_sample = "你好\xC4\xA0\xF0\x9F\x8E\xB5\"\\\x01";
+  raw_sample.push_back('\0');
+  raw_sample.append("\x80\xC0\xAF\xC3" "a\xED\xA0\x80\xF4\x90\x80\x80\xFF");
+  const std::string escaped = json_escape_utf8(raw_sample);
+  const std::string wrapped = std::string("{\"s\":\"") + escaped + "\"}";
+  require(validate_strict_json_utf8(wrapped), "json_escape_utf8 output failed strict JSON check");
+  require(escaped.find("你好") != std::string::npos, "valid 3-byte Chinese UTF-8 must be preserved");
+  require(escaped.find("\xF0\x9F\x8E\xB5") != std::string::npos,
+          "valid 4-byte UTF-8 must be preserved");
+  require(escaped.find("\\u0000") != std::string::npos &&
+              escaped.find("\\u0001") != std::string::npos,
+          "control bytes must be \\u00xx escaped");
+  require(escaped.find("\\uFFFDa") != std::string::npos,
+          "truncated UTF-8 lead byte must become \\uFFFD without swallowing following ASCII");
+
+  // 4. End-to-end --dump-diagnostics with +Inf EOS logit, NaN/-Inf semantic logits, and invalid UTF-8 prompt.
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto main_p = tmp_dir / "tela_test_drama3_diag_badutf8_main.gguf";
+  const auto mmproj_p = tmp_dir / "tela_test_drama3_diag_badutf8_mmproj.gguf";
+  const auto wav_p = tmp_dir / "tela_test_drama3_diag_badutf8_out.wav";
+  const auto diag_p = tmp_dir / "tela_test_drama3_diag_badutf8.json";
+
+  MainBuildOpts mopt;
+  mopt.nonfinite_eos_and_nan_sem_logits = true;
+  SynthVocabLayout vl;
+  write_bytes_file(main_p, build_mini_main_gguf(mopt, &vl));
+  write_bytes_file(mmproj_p, build_mini_mmproj_gguf());
+
+  {
+    Drama3Engine engine(main_p, mmproj_p);
+    Drama3SynthOptions opts;
+    opts.seed = 534;
+    opts.max_frames = 1;
+    opts.min_frames = 1;
+    opts.temperature = 0.0f;
+    opts.dump_diagnostics_path = diag_p;
+
+    const std::string bad_prompt =
+        std::string("你好 \"bad\" \\ \x01\x80\xC0\xAF\xC3") + "a\xED\xA0\x80\xFF";
+    const Drama3SynthResult res = engine.synthesize_wav(bad_prompt, wav_p, opts);
+    require(!res.stopped_by_eos && res.frames_generated == 1,
+            "non-finite EOS synthesis expected 1 finite frame");
+
+    const std::vector<char> diag_bytes = read_all_and_close(diag_p);
+    const std::string diag_json(diag_bytes.begin(), diag_bytes.end());
+    require(validate_strict_json_utf8(diag_json),
+            "emitted --dump-diagnostics JSON with non-finite EOS + invalid UTF-8 is invalid JSON");
+    require(diag_json.find("\"first_step_eos_logit\": null") != std::string::npos,
+            "non-finite first_step_eos_logit must serialize as null");
+    require(diag_json.find("\"eos_logit\": null") != std::string::npos,
+            "non-finite per-frame eos_logit must serialize as null");
+    require(diag_json.find("你好") != std::string::npos &&
+                diag_json.find("\\uFFFDa") != std::string::npos,
+            "diagnostics formatted_prompt must preserve valid UTF-8 and escape invalid bytes");
+
+    // Verify top-10 ordering: finite descending (sem 3, 4, 5 [tie], 6, 7, 0), then non-finite
+    // with EOS (smaller token_id) before sem 1, 2, 8, each serialized with "logit": null.
+    const std::string r1 = "\"rank\": 1, \"token_id\": " + std::to_string(vl.semantic_begin_id + 3u);
+    const std::string r2 = "\"rank\": 2, \"token_id\": " + std::to_string(vl.semantic_begin_id + 4u);
+    const std::string r3 = "\"rank\": 3, \"token_id\": " + std::to_string(vl.semantic_begin_id + 5u);
+    const std::string r6 = "\"rank\": 6, \"token_id\": " + std::to_string(vl.semantic_begin_id + 0u);
+    const std::string r7 = "\"rank\": 7, \"token_id\": " + std::to_string(vl.eos_id) +
+                           ", \"semantic_code\": -1, \"token\": \"<|im_end|>\", \"logit\": null";
+    const std::string r8 = "\"rank\": 8, \"token_id\": " + std::to_string(vl.semantic_begin_id + 1u) +
+                           ", \"semantic_code\": 1, \"token\": \"<|semantic:1|>\", \"logit\": null";
+    const std::string r9 = "\"rank\": 9, \"token_id\": " + std::to_string(vl.semantic_begin_id + 2u) +
+                           ", \"semantic_code\": 2, \"token\": \"<|semantic:2|>\", \"logit\": null";
+    require(diag_json.find(r1) != std::string::npos && diag_json.find(r2) != std::string::npos &&
+                diag_json.find(r3) != std::string::npos && diag_json.find(r6) != std::string::npos &&
+                diag_json.find(r7) != std::string::npos && diag_json.find(r8) != std::string::npos &&
+                diag_json.find(r9) != std::string::npos,
+            "first_step_top10 non-finite/tie ordering or null logit serialization mismatch");
+  }
+
+  std::filesystem::remove(diag_p);
+  std::filesystem::remove(wav_p);
+  std::filesystem::remove(mmproj_p);
+  std::filesystem::remove(main_p);
+}
+
 }  // namespace
 
 int main() {
@@ -1339,7 +1749,9 @@ int main() {
     test_inspect_fail_closed_and_json();
     test_reject_output_overwriting_inputs();
     test_e2e_synthesize_wav_and_windows_safe_cleanup();
-    std::printf("test_drama3_e2e_gguf: ALL 9 SUITES PASSED\n");
+    test_ras_full_vocab_top_p_before_top_k_cap();
+    test_diagnostics_json_strict_nonfinite_and_invalid_utf8();
+    std::printf("test_drama3_e2e_gguf: ALL 11 SUITES PASSED\n");
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "test_drama3_e2e_gguf FAILED: %s\n", ex.what());

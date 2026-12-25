@@ -178,6 +178,14 @@ std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingP
                             const std::uint32_t* suppress_tokens = nullptr,
                             std::size_t suppress_count = 0);
 
+std::uint32_t sample_logits_top_p_then_k(const float* logits, int vocab_size,
+                                         const SamplingParams& params,
+                                         const std::uint32_t* history, std::size_t history_len,
+                                         std::uint64_t stream_id, std::uint64_t step,
+                                         SamplerWorkspace* workspace = nullptr,
+                                         const std::uint32_t* suppress_tokens = nullptr,
+                                         std::size_t suppress_count = 0);
+
 std::vector<std::uint32_t> pack_frames_codebook_major(const std::vector<MtpFrame>& frames);
 
 // Packs non-EOS M3 frames into Fish DAC [num_codebooks, T] int32 RVQ codes after applying

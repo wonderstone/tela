@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/drama3/codebook_mtp.h"
 #include "models/drama3/drama3_cuda_backend.h"
 #include "models/drama3/drama3_gguf_loader.h"
 
@@ -118,6 +119,25 @@ bool paths_refer_to_same_file(const std::filesystem::path& a, const std::filesys
 
 void reject_output_overwriting_inputs(const std::filesystem::path& out_path,
                                       const std::vector<std::filesystem::path>& input_paths);
+
+struct MainSampleResult {
+  std::uint32_t token = 0;
+  bool ras_triggered = false;
+};
+
+MainSampleResult sample_main_token(
+    const float* logits, int vocab_size, std::uint32_t eos_local_idx,
+    const SamplingParams& primary_params, const SamplingParams& ras_params,
+    bool ras_enabled, const std::uint32_t* history, std::size_t history_len,
+    std::uint64_t step, SamplerWorkspace* workspace = nullptr,
+    const std::uint32_t* suppress_tokens = nullptr, std::size_t suppress_count = 0);
+
+// Strict weak ordering for diagnostics top-K ranking: finite descending, non-finite last,
+// tie-break by token_id ascending.
+bool logit_rank_before(float la, std::uint32_t token_a, float lb, std::uint32_t token_b) noexcept;
+
+// RFC 8259 + RFC 3629 JSON string escaper; invalid UTF-8 bytes become \uFFFD.
+std::string json_escape_utf8(std::string_view s);
 
 class Drama3Engine {
  public:

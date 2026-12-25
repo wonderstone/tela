@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -44,31 +45,12 @@ float gelu_f32(float x) noexcept {
   return 0.5f * x * (1.0f + std::erff(x * k_inv_sqrt2));
 }
 
-std::string json_escape_diag(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8u);
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20u) {
-          static constexpr char k_hex[] = "0123456789abcdef";
-          out += "\\u00";
-          out.push_back(k_hex[(c >> 4) & 0xFu]);
-          out.push_back(k_hex[c & 0xFu]);
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
-    }
+void write_json_number(std::ostringstream& os, double v) {
+  if (!std::isfinite(v)) {
+    os << "null";
+  } else {
+    os << (v == 0.0 ? 0.0 : v);
   }
-  return out;
 }
 
 std::size_t leading_speaker_tag_pos(std::string_view text) noexcept {
@@ -1570,6 +1552,106 @@ void reject_output_overwriting_inputs(const std::filesystem::path& out_path,
   }
 }
 
+MainSampleResult sample_main_token(
+    const float* logits, int vocab_size, std::uint32_t eos_local_idx,
+    const SamplingParams& primary_params, const SamplingParams& ras_params,
+    bool ras_enabled, const std::uint32_t* history, std::size_t history_len,
+    std::uint64_t step, SamplerWorkspace* workspace,
+    const std::uint32_t* suppress_tokens, std::size_t suppress_count) {
+  MainSampleResult out;
+  out.token = sample_logits(logits, vocab_size, primary_params, history, history_len, step, 0ULL,
+                            workspace, suppress_tokens, suppress_count);
+  if (ras_enabled && primary_params.temperature > 0.0f && primary_params.top_k != 1 &&
+      out.token != eos_local_idx && history != nullptr && history_len > 0u &&
+      primary_params.repetition_window > 0) {
+    const std::size_t win = std::min(history_len,
+                                     static_cast<std::size_t>(primary_params.repetition_window));
+    const std::uint32_t* win_begin = history + (history_len - win);
+    const std::uint32_t* win_end = history + history_len;
+    if (std::find(win_begin, win_end, out.token) != win_end) {
+      out.ras_triggered = true;
+      out.token = sample_logits_top_p_then_k(logits, vocab_size, ras_params, nullptr, 0, step,
+                                             1000ULL, workspace, suppress_tokens, suppress_count);
+    }
+  }
+  return out;
+}
+
+bool logit_rank_before(float la, std::uint32_t token_a, float lb, std::uint32_t token_b) noexcept {
+  const bool fa = std::isfinite(la);
+  const bool fb = std::isfinite(lb);
+  if (fa != fb) return fa;
+  if (fa && la != lb) return la > lb;
+  return token_a < token_b;
+}
+
+std::string json_escape_utf8(std::string_view s) {
+  auto is_cont = [](unsigned char b) noexcept { return (b & 0xC0u) == 0x80u; };
+  std::string out;
+  out.reserve(s.size() + 8u);
+  std::size_t i = 0u;
+  while (i < s.size()) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80u) {
+      switch (b0) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+          if (b0 < 0x20u) {
+            static constexpr char k_hex[] = "0123456789abcdef";
+            out += "\\u00";
+            out.push_back(k_hex[(b0 >> 4) & 0xFu]);
+            out.push_back(k_hex[b0 & 0xFu]);
+          } else {
+            out.push_back(static_cast<char>(b0));
+          }
+          break;
+      }
+      ++i;
+      continue;
+    }
+
+    if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1u < s.size()) {
+      const auto b1 = static_cast<unsigned char>(s[i + 1u]);
+      if (is_cont(b1)) {
+        out.append(s.data() + i, 2u);
+        i += 2u;
+        continue;
+      }
+    } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2u < s.size()) {
+      const auto b1 = static_cast<unsigned char>(s[i + 1u]);
+      const auto b2 = static_cast<unsigned char>(s[i + 2u]);
+      const bool b1_ok =
+          is_cont(b1) && ((b0 == 0xE0u) ? (b1 >= 0xA0u) : (b0 == 0xEDu) ? (b1 <= 0x9Fu) : true);
+      if (b1_ok && is_cont(b2)) {
+        out.append(s.data() + i, 3u);
+        i += 3u;
+        continue;
+      }
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3u < s.size()) {
+      const auto b1 = static_cast<unsigned char>(s[i + 1u]);
+      const auto b2 = static_cast<unsigned char>(s[i + 2u]);
+      const auto b3 = static_cast<unsigned char>(s[i + 3u]);
+      const bool b1_ok =
+          is_cont(b1) && ((b0 == 0xF0u) ? (b1 >= 0x90u) : (b0 == 0xF4u) ? (b1 <= 0x8Fu) : true);
+      if (b1_ok && is_cont(b2) && is_cont(b3)) {
+        out.append(s.data() + i, 4u);
+        i += 4u;
+        continue;
+      }
+    }
+
+    out += "\\uFFFD";
+    ++i;
+  }
+  return out;
+}
+
 void Drama3BpeTokenizer::init(std::vector<std::string> vocab_tokens,
                               const std::vector<std::string>& merges) {
   if (vocab_tokens.empty()) {
@@ -2257,12 +2339,17 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
       first_step_eos_logit = cur_eos_logit;
       std::vector<int> order(static_cast<std::size_t>(sem_band + 1));
       for (int i = 0; i <= sem_band; ++i) order[static_cast<std::size_t>(i)] = i;
+      auto local_to_token_id = [&](int idx) -> std::uint32_t {
+        return (idx == sem_band)
+                   ? main_schema_.config.eos_token_id
+                   : (semantic_token_offset_ + static_cast<std::uint32_t>(idx));
+      };
       const int k_top = std::min(10, sem_band + 1);
       std::partial_sort(order.begin(), order.begin() + k_top, order.end(),
                         [&](int a, int b) {
-                          const float la = sem_eos_logits[static_cast<std::size_t>(a)];
-                          const float lb = sem_eos_logits[static_cast<std::size_t>(b)];
-                          return (la != lb) ? (la > lb) : (a < b);
+                          return logit_rank_before(
+                              sem_eos_logits[static_cast<std::size_t>(a)], local_to_token_id(a),
+                              sem_eos_logits[static_cast<std::size_t>(b)], local_to_token_id(b));
                         });
       first_step_top10.reserve(static_cast<std::size_t>(k_top));
       for (int i = 0; i < k_top; ++i) {
@@ -2270,13 +2357,8 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
         TopLogitEntry e;
         e.local_idx = idx;
         e.logit = sem_eos_logits[static_cast<std::size_t>(idx)];
-        if (idx == sem_band) {
-          e.token_id = main_schema_.config.eos_token_id;
-          e.semantic_code = -1;
-        } else {
-          e.token_id = semantic_token_offset_ + static_cast<std::uint32_t>(idx);
-          e.semantic_code = idx;
-        }
+        e.token_id = local_to_token_id(idx);
+        e.semantic_code = (idx == sem_band) ? -1 : idx;
         first_step_top10.push_back(e);
       }
     }
@@ -2290,24 +2372,12 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
     if (t < options.min_frames) {
       suppress_buf[suppress_cnt++] = eos_local_idx;
     }
-    std::uint32_t picked = sample_logits(
-        sem_eos_logits.data(), sem_band + 1, sp, sem_history.data(), sem_history.size(),
-        static_cast<std::uint64_t>(t), 0ULL, &ws, suppress_buf.data(), suppress_cnt);
-
-    // Repetition-aware sampling (RAS): match llama.cpp drama3_gen_audio_pipeline::sample_main.
-    bool ras_triggered = false;
-    if (options.ras_enabled && sp.temperature > 0.0f && sp.top_k != 1 && picked != eos_local_idx &&
-        !sem_history.empty() && options.repetition_window > 0) {
-      const std::size_t win = std::min(sem_history.size(),
-                                       static_cast<std::size_t>(options.repetition_window));
-      const auto begin_it = sem_history.end() - static_cast<std::ptrdiff_t>(win);
-      if (std::find(begin_it, sem_history.end(), picked) != sem_history.end()) {
-        ras_triggered = true;
-        picked = sample_logits(sem_eos_logits.data(), sem_band + 1, ras_sp, nullptr, 0,
-                               static_cast<std::uint64_t>(t), 1000ULL, &ws, suppress_buf.data(),
-                               suppress_cnt);
-      }
-    }
+    const MainSampleResult main_pick = sample_main_token(
+        sem_eos_logits.data(), sem_band + 1, eos_local_idx, sp, ras_sp, options.ras_enabled,
+        sem_history.data(), sem_history.size(), static_cast<std::uint64_t>(t), &ws,
+        suppress_buf.data(), suppress_cnt);
+    const std::uint32_t picked = main_pick.token;
+    const bool ras_triggered = main_pick.ras_triggered;
 
     if (picked == eos_local_idx) {
       stopped_by_eos = true;
@@ -2391,10 +2461,11 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
       return (id < vocab_toks.size()) ? std::string_view(vocab_toks[id]) : std::string_view{};
     };
     std::ostringstream os;
+    os.imbue(std::locale::classic());
     os << std::setprecision(7);
     os << "{\n";
     os << "  \"formatted_prompt\": \""
-       << json_escape_diag(tokenizer_.format_text_only_speech_prompt(prompt_text)) << "\",\n";
+       << json_escape_utf8(tokenizer_.format_text_only_speech_prompt(prompt_text)) << "\",\n";
     os << "  \"prompt_token_count\": " << prompt_len << ",\n";
     os << "  \"prompt_token_ids\": [";
     for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
@@ -2405,35 +2476,45 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
     os << "  \"prompt_tokens\": [";
     for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
       if (i > 0u) os << ", ";
-      os << "\"" << json_escape_diag(tok_text(prompt_ids[i])) << "\"";
+      os << "\"" << json_escape_utf8(tok_text(prompt_ids[i])) << "\"";
     }
     os << "],\n";
     os << "  \"semantic_token_offset\": " << semantic_token_offset_ << ",\n";
     os << "  \"eos_token_id\": " << main_schema_.config.eos_token_id << ",\n";
-    os << "  \"first_step_eos_logit\": " << first_step_eos_logit << ",\n";
+    os << "  \"first_step_eos_logit\": ";
+    write_json_number(os, static_cast<double>(first_step_eos_logit));
+    os << ",\n";
     os << "  \"first_step_top10\": [\n";
     for (std::size_t i = 0; i < first_step_top10.size(); ++i) {
       const auto& e = first_step_top10[i];
       os << "    {\"rank\": " << (i + 1u) << ", \"token_id\": " << e.token_id
          << ", \"semantic_code\": " << e.semantic_code << ", \"token\": \""
-         << json_escape_diag(tok_text(e.token_id)) << "\", \"logit\": " << e.logit << "}"
-         << (i + 1u < first_step_top10.size() ? "," : "") << "\n";
+         << json_escape_utf8(tok_text(e.token_id)) << "\", \"logit\": ";
+      write_json_number(os, static_cast<double>(e.logit));
+      os << "}" << (i + 1u < first_step_top10.size() ? "," : "") << "\n";
     }
     os << "  ],\n";
     os << "  \"frames_generated\": " << T << ",\n";
     os << "  \"stopped_by_eos\": " << (stopped_by_eos ? "true" : "false") << ",\n";
     if (stopped_by_eos) {
-      os << "  \"eos_stop_logit\": " << eos_stop_logit << ",\n";
+      os << "  \"eos_stop_logit\": ";
+      write_json_number(os, static_cast<double>(eos_stop_logit));
+      os << ",\n";
     }
     os << "  \"pcm_samples\": " << pcm.size() << ",\n";
-    os << "  \"rms_level\": " << rms << ",\n";
+    os << "  \"rms_level\": ";
+    write_json_number(os, rms);
+    os << ",\n";
     os << "  \"frames\": [\n";
     for (std::size_t i = 0; i < frame_diags.size(); ++i) {
       const auto& f = frame_diags[i];
       os << "    {\"frame\": " << f.frame << ", \"seq_pos\": " << f.seq_pos
          << ", \"semantic_code\": " << f.semantic_code << ", \"token_id\": " << f.token_id
-         << ", \"eos_logit\": " << f.eos_logit << ", \"picked_logit\": " << f.picked_logit
-         << ", \"ras_triggered\": " << (f.ras_triggered ? "true" : "false") << ", \"codes\": [";
+         << ", \"eos_logit\": ";
+      write_json_number(os, static_cast<double>(f.eos_logit));
+      os << ", \"picked_logit\": ";
+      write_json_number(os, static_cast<double>(f.picked_logit));
+      os << ", \"ras_triggered\": " << (f.ras_triggered ? "true" : "false") << ", \"codes\": [";
       for (std::size_t c = 0; c < f.codes.size(); ++c) {
         if (c > 0u) os << ", ";
         os << f.codes[c];

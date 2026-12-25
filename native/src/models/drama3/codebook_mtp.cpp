@@ -240,12 +240,15 @@ void apply_repetition_penalty(float* logits, int vocab_size, const std::uint32_t
   ws.touched_ids.clear();
 }
 
-std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingParams& params,
-                            const std::uint32_t* history, std::size_t history_len,
-                            std::uint64_t stream_id, std::uint64_t step,
-                            SamplerWorkspace* workspace,
-                            const std::uint32_t* suppress_tokens,
-                            std::size_t suppress_count) {
+namespace {
+
+std::uint32_t sample_logits_impl(const float* logits, int vocab_size, const SamplingParams& params,
+                                 const std::uint32_t* history, std::size_t history_len,
+                                 std::uint64_t stream_id, std::uint64_t step,
+                                 SamplerWorkspace* workspace,
+                                 const std::uint32_t* suppress_tokens,
+                                 std::size_t suppress_count,
+                                 bool top_k_before_top_p) {
   if (logits == nullptr || vocab_size <= 0) {
     throw std::invalid_argument("drama3::sample_logits: invalid logits buffer");
   }
@@ -314,7 +317,7 @@ std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingP
   };
 
   int keep = cand_count;
-  if (params.top_k > 0 && params.top_k < keep) {
+  if (top_k_before_top_p && params.top_k > 0 && params.top_k < keep) {
     keep = params.top_k;
     std::partial_sort(ws.candidates.begin(), ws.candidates.begin() + keep,
                       ws.candidates.begin() + cand_count, cmp_desc);
@@ -335,9 +338,10 @@ std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingP
     return static_cast<std::uint32_t>(ws.candidates[0]);
   }
 
-  const float inv_sum = static_cast<float>(1.0 / sum_exp);
+  const double inv_sum = 1.0 / sum_exp;
   for (int i = 0; i < keep; ++i) {
-    ws.probs[static_cast<std::size_t>(i)] *= inv_sum;
+    ws.probs[static_cast<std::size_t>(i)] =
+        static_cast<float>(static_cast<double>(ws.probs[static_cast<std::size_t>(i)]) * inv_sum);
   }
 
   int nucleus = keep;
@@ -350,6 +354,10 @@ std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingP
         break;
       }
     }
+  }
+
+  if (!top_k_before_top_p && params.top_k > 0 && params.top_k < nucleus) {
+    nucleus = params.top_k;
   }
 
   double sub_sum = 0.0;
@@ -365,6 +373,31 @@ std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingP
     }
   }
   return static_cast<std::uint32_t>(ws.candidates[static_cast<std::size_t>(nucleus - 1)]);
+}
+
+}  // namespace
+
+std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingParams& params,
+                            const std::uint32_t* history, std::size_t history_len,
+                            std::uint64_t stream_id, std::uint64_t step,
+                            SamplerWorkspace* workspace,
+                            const std::uint32_t* suppress_tokens,
+                            std::size_t suppress_count) {
+  return sample_logits_impl(logits, vocab_size, params, history, history_len, stream_id, step,
+                            workspace, suppress_tokens, suppress_count,
+                            /*top_k_before_top_p=*/true);
+}
+
+std::uint32_t sample_logits_top_p_then_k(const float* logits, int vocab_size,
+                                         const SamplingParams& params,
+                                         const std::uint32_t* history, std::size_t history_len,
+                                         std::uint64_t stream_id, std::uint64_t step,
+                                         SamplerWorkspace* workspace,
+                                         const std::uint32_t* suppress_tokens,
+                                         std::size_t suppress_count) {
+  return sample_logits_impl(logits, vocab_size, params, history, history_len, stream_id, step,
+                            workspace, suppress_tokens, suppress_count,
+                            /*top_k_before_top_p=*/false);
 }
 
 std::vector<std::uint32_t> pack_frames_codebook_major(const std::vector<MtpFrame>& frames) {
