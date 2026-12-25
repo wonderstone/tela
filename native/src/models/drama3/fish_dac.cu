@@ -112,12 +112,13 @@ __global__ void conv_transpose1d_f32_kernel(const float* __restrict__ x_ct,
   const int to = static_cast<int>(idx % std::size_t(out_frames));
   const std::int64_t t_raw = static_cast<std::int64_t>(to) + static_cast<std::int64_t>(left_pad);
   const std::int64_t stride64 = static_cast<std::int64_t>(stride);
-  const int k0 = static_cast<int>((t_raw >= 0) ? (t_raw % stride64)
-                                               : ((t_raw % stride64) + stride64) % stride64);
+  const std::int64_t k0 = (t_raw >= 0) ? (t_raw % stride64)
+                                       : ((t_raw % stride64) + stride64) % stride64;
+  const std::int64_t kernel64 = static_cast<std::int64_t>(kernel_size);
 
   float acc = bias_o ? bias_o[oc] : 0.0f;
-  for (int k = k0; k < kernel_size; k += stride) {
-    const std::int64_t diff = t_raw - static_cast<std::int64_t>(k);
+  for (std::int64_t k = k0; k < kernel64; k += stride64) {
+    const std::int64_t diff = t_raw - k;
     if (diff < 0) continue;
     const std::int64_t ti = diff / stride64;
     if (ti >= static_cast<std::int64_t>(in_frames)) continue;

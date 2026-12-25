@@ -452,10 +452,11 @@ void conv_transpose1d_cpu(const float* x_ct, int in_frames, const ConvTranspose1
           static_cast<std::int64_t>(to) + static_cast<std::int64_t>(layer.left_pad);
       double acc = static_cast<double>(b);
       const std::int64_t stride64 = static_cast<std::int64_t>(layer.stride);
-      const int k0 = static_cast<int>((t_raw >= 0) ? (t_raw % stride64)
-                                                   : ((t_raw % stride64) + stride64) % stride64);
-      for (int k = k0; k < layer.kernel_size; k += layer.stride) {
-        const std::int64_t diff = t_raw - static_cast<std::int64_t>(k);
+      const std::int64_t k0 = (t_raw >= 0) ? (t_raw % stride64)
+                                           : ((t_raw % stride64) + stride64) % stride64;
+      const std::int64_t kernel64 = static_cast<std::int64_t>(layer.kernel_size);
+      for (std::int64_t k = k0; k < kernel64; k += stride64) {
+        const std::int64_t diff = t_raw - k;
         if (diff < 0) continue;
         const std::int64_t ti = diff / stride64;
         if (ti >= static_cast<std::int64_t>(in_frames)) continue;
@@ -677,8 +678,8 @@ std::vector<float> FishDacDecoder::decode_chunked_cpu(const std::int32_t* codes_
 
   int prev_end = 0;
   for (int start = 0; start < frames; start += step) {
-    const int end = std::min(frames, start + chunk_cfg.chunk_frames);
-    const int win_frames = end - start;
+    const int win_frames = std::min(chunk_cfg.chunk_frames, frames - start);
+    const int end = start + win_frames;
     for (int q = 0; q < q_count; ++q) {
       std::copy_n(codes_qt + std::size_t(q) * std::size_t(frames) + start, win_frames,
                   chunk_codes.data() + std::size_t(q) * std::size_t(win_frames));

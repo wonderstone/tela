@@ -632,7 +632,8 @@ MtpFrame CodebookMtpDecoder::step_frame(const float* backbone_hidden, const floa
 
   std::uint32_t suppress[2]{};
   std::size_t suppress_count = 0;
-  if (frame_count_ < sampling.min_eos_frame) {
+  const bool allow_stop = frame_count_ >= sampling.min_eos_frame;
+  if (!allow_stop) {
     suppress[suppress_count++] = cfg_.eos_token_id;
     if (cfg_.semantic_stop_token_id != k_invalid_token_id &&
         cfg_.semantic_stop_token_id != cfg_.eos_token_id) {
@@ -640,8 +641,28 @@ MtpFrame CodebookMtpDecoder::step_frame(const float* backbone_hidden, const floa
     }
   }
 
+  // Mask out-of-contract token IDs (e.g., IDs below semantic_token_offset or between ranges)
+  // so sampling can only emit in-range semantic tokens or eligible stop tokens.
+  const float* logits_to_sample = semantic_logits;
+  const bool needs_range_mask =
+      cfg_.semantic_token_offset > 0 ||
+      cfg_.semantic_codebook_size < cfg_.semantic_vocab_size;
+  if (needs_range_mask) {
+    if (semantic_logits_buf_.size() < static_cast<std::size_t>(cfg_.semantic_vocab_size)) {
+      semantic_logits_buf_.resize(static_cast<std::size_t>(cfg_.semantic_vocab_size));
+    }
+    for (int i = 0; i < cfg_.semantic_vocab_size; ++i) {
+      const std::uint32_t uid = static_cast<std::uint32_t>(i);
+      const bool allowed =
+          cfg_.is_valid_semantic_token(uid) || (allow_stop && cfg_.is_stop_token(uid));
+      semantic_logits_buf_[static_cast<std::size_t>(i)] =
+          allowed ? semantic_logits[i] : k_neg_inf;
+    }
+    logits_to_sample = semantic_logits_buf_.data();
+  }
+
   const std::uint32_t c0 = sample_logits(
-      semantic_logits, cfg_.semantic_vocab_size, sampling.semantic,
+      logits_to_sample, cfg_.semantic_vocab_size, sampling.semantic,
       semantic_history_.data(), semantic_history_.size(),
       static_cast<std::uint64_t>(frame_count_), 0ULL,
       &sampler_ws_, suppress, suppress_count);

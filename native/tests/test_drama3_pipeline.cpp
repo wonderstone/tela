@@ -286,10 +286,11 @@ void test_asymmetric_semantic_contract_and_bounds() {
 
   std::vector<float> h(static_cast<std::size_t>(mtp_fx.cfg.slow_hidden_size), 0.3f);
   std::vector<float> lg(static_cast<std::size_t>(mtp_fx.cfg.semantic_vocab_size), -5.0f);
-  lg[64u + 2047u] = 10.0f;  // highest valid offset semantic token -> maps to RVQ code 2047
+  lg[0] = 100.0f;            // out-of-contract ID below offset=64 must be masked out during sampling
+  lg[64u + 2047u] = 10.0f;   // highest valid offset semantic token -> maps to RVQ code 2047
 
   const MtpFrame f = mtp.step_frame(h.data(), lg.data(), sc);
-  require(!f.is_eos && f.codes[0] == 64u + 2047u, "expected offset semantic token");
+  require(!f.is_eos && f.codes[0] == 64u + 2047u, "expected offset semantic token (must mask ID 0)");
 
   const std::vector<std::int32_t> codes_qt = pack_frames_for_fish_dac({f}, contract);
   require(codes_qt[0] == 2047, "semantic_token_offset must map to 0-based RVQ index");

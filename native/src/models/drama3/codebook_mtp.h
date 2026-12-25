@@ -45,6 +45,8 @@ struct MtpConfig {
   int num_codebooks = k_num_codebooks;
   int max_codebooks = k_num_codebooks;
   int semantic_vocab_size = k_drama3_default_semantic_vocab_size;
+  std::uint32_t semantic_token_offset = 0;
+  int semantic_codebook_size = k_drama3_default_semantic_codebook_size;
   int codebook_vocab_size = k_drama3_default_codebook_size;
   int slow_hidden_size = 2048;
   int hidden_size = 1024;
@@ -63,8 +65,18 @@ struct MtpConfig {
     num_codebooks = contract.num_codebooks;
     max_codebooks = contract.num_codebooks;
     semantic_vocab_size = contract.semantic_vocab_size();
+    semantic_token_offset = contract.semantic_token_offset;
+    semantic_codebook_size = contract.semantic_codebook_size;
     codebook_vocab_size = contract.residual_codebook_size;
     eos_token_id = contract.eos_token_id;
+  }
+
+  bool is_valid_semantic_token(std::uint32_t token_id) const noexcept {
+    if (semantic_codebook_size <= 0) return false;
+    const std::uint64_t begin = static_cast<std::uint64_t>(semantic_token_offset);
+    const std::uint64_t end = begin + static_cast<std::uint64_t>(semantic_codebook_size);
+    const std::uint64_t id = static_cast<std::uint64_t>(token_id);
+    return id >= begin && id < end;
   }
 
   bool is_stop_token(std::uint32_t token_id) const noexcept {
