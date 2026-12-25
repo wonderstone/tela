@@ -69,7 +69,7 @@ void check_parse(const fs::path& tmp) {
   dr2::parse_request(random_seed, lim);
 
   json lyrics_only = {{"lyrics", "[verse]\nhello"}, {"style_text", "pop"}, {"output_path", out.string()}};
-  expect_reject(lyrics_only, lim, "no lyrics/style frontend", "lyrics without token_ids");
+  expect_reject(lyrics_only, lim, "OpenMuQ/MuQ-MuLan-large", "lyrics without text_encoder");
   json no_style = base_body(out);
   no_style.erase("style_emb");
   expect_reject(no_style, lim, "'style_emb' is required", "missing style");
@@ -199,17 +199,26 @@ void check_duration(const fs::path& tmp) {
   expect_error([&] { dr2::fit_latent(ragged, mel, 21); }, "whole number of frames", "ragged latent");
 }
 
-// Blocker 3: raw lyrics / style fields are refused even next to valid arrays or a cond_path.
+// Blocker 3: raw lyrics / style fields are refused when mixed with valid arrays or a cond_path (and fail closed alone
+// when no text_encoder is configured).
 void check_raw_fields(const fs::path& tmp) {
   dr2::Limits lim;
   const fs::path out = tmp / "song.wav";
-  for (const char* key : {"lyrics", "lyric", "style_text", "style_prompt", "style_audio", "style_audio_path", "prompt"}) {
+  for (const char* key : {"lyrics", "lyric", "style", "caption", "description", "style_text", "style_prompt", "prompt"}) {
     json with_arrays = base_body(out);
     with_arrays[key] = "x";
-    expect_reject(with_arrays, lim, "no lyrics/style frontend", std::string("arrays + ") + key);
+    expect_reject(with_arrays, lim, "cannot be combined", std::string("arrays + ") + key);
     json with_cond = cond_body(tmp / "cond.safetensors", out);
     with_cond[key] = "x";
-    expect_reject(with_cond, lim, "no lyrics/style frontend", std::string("cond_path + ") + key);
+    expect_reject(with_cond, lim, "cannot be combined", std::string("cond_path + ") + key);
+  }
+  for (const char* key : {"style_audio", "style_audio_path"}) {
+    json with_arrays = base_body(out);
+    with_arrays[key] = "x";
+    expect_reject(with_arrays, lim, "audio style reference", std::string("arrays + ") + key);
+    json with_cond = cond_body(tmp / "cond.safetensors", out);
+    with_cond[key] = "x";
+    expect_reject(with_cond, lim, "audio style reference", std::string("cond_path + ") + key);
   }
 }
 

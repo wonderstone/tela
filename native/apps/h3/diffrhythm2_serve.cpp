@@ -7,6 +7,7 @@
 #include "core/check.h"
 #include "diffrhythm2_service.h"
 #include "h3/diffrhythm2_dit.h"
+#include "h3/diffrhythm2_text_encoder.h"
 #include "h3/diffrhythm2_vocoder.h"
 #include "models/audio_codec/audio_io.h"
 #include "peak_limit.h"
@@ -56,8 +57,12 @@ fs::path utf8_to_path(const std::string& raw) {
 
 class GpuBackend final : public dr2::Backend {
  public:
-  GpuBackend(const Diffrhythm2ServeConfig& cfg, int device, fs::path dit_dir, fs::path vocoder_dir)
-      : device_(device), dit_dir_(std::move(dit_dir)), vocoder_dir_(std::move(vocoder_dir)) {
+  GpuBackend(const Diffrhythm2ServeConfig& cfg, int device, fs::path dit_dir, fs::path vocoder_dir,
+             fs::path text_encoder_dir)
+      : device_(device),
+        dit_dir_(std::move(dit_dir)),
+        vocoder_dir_(std::move(vocoder_dir)),
+        text_encoder_dir_(std::move(text_encoder_dir)) {
     options_.storage = model::parse_storage(cfg.dtype);
     const model::DitConfig dc = model::load_dit_config(dit_dir_ / "config.json");
     const model::VocoderConfig vc = model::load_vocoder_config(vocoder_dir_ / "config.json");
@@ -68,6 +73,7 @@ class GpuBackend final : public dr2::Backend {
     limits_.min_frames = vc.chunk_frames;
     limits_.max_duration_s = cfg.max_duration;
     limits_.allowed_roots = cfg.allowed_roots;
+    frontend_.probe(text_encoder_dir_, dc.cond_dim);
   }
 
   void load() override {
@@ -84,6 +90,18 @@ class GpuBackend final : public dr2::Backend {
       std::fprintf(stderr, "[diffrhythm2] vocoder loaded (%.0f MiB) in %.0f ms\n",
                    double(vocoder_.weights_bytes()) / 1048576.0, ms_since(t));
     }
+    if (!frontend_.loaded()) {
+      const auto t = Clock::now();
+      std::string te_err;
+      if (frontend_.try_load_isolated(limits_.style_dim, &te_err)) {
+        std::fprintf(stderr, "[diffrhythm2] text_encoder loaded (cpu, %.0f MiB, lyric_g2p=%s) in %.0f ms\n",
+                     double(frontend_.weights_bytes()) / 1048576.0,
+                     frontend_.lyric_g2p_loaded() ? "on" : "off", ms_since(t));
+      } else if (!te_err.empty()) {
+        std::fprintf(stderr, "[diffrhythm2] text_encoder load failed (isolated; cond_path/arrays remain available): %s\n",
+                     te_err.c_str());
+      }
+    }
     weights_bytes_.store(dit_.weights_bytes() + vocoder_.weights_bytes());
     std::fflush(stderr);
   }
@@ -92,6 +110,7 @@ class GpuBackend final : public dr2::Backend {
     CUDA_CHECK(cudaSetDevice(device_));
     dit_.release();
     vocoder_.release();
+    frontend_.release();
     weights_bytes_.store(0);
   }
 
@@ -99,10 +118,18 @@ class GpuBackend final : public dr2::Backend {
     CUDA_CHECK(cudaSetDevice(device_));
     double peak_used_mb = 0.0;
     const auto sample_vram = [&] { peak_used_mb = std::max(peak_used_mb, query_vram(device_).used_mb()); };
+    const dr2::Limits lim = limits();
     std::vector<std::int32_t> ids = r.token_ids;
     std::vector<float> style = r.style;
-    if (!r.cond_path.empty())
-      dr2::read_cond(dr2::detail::confine(r.cond_path, "'cond_path'", limits_.allowed_roots), limits_, ids, style);
+    double text_encode_ms = 0.0;
+    if (r.source == dr2::CondSource::cond_path) {
+      dr2::read_cond(dr2::detail::confine(r.cond_path, "'cond_path'", lim.allowed_roots), lim, ids, style);
+    } else if (r.source == dr2::CondSource::text) {
+      const auto te0 = Clock::now();
+      frontend_.encode(r, lim, ids, style);
+      text_encode_ms = ms_since(te0);
+    }
+    dr2::check_conditioning(ids, style, lim, r.source == dr2::CondSource::text);
 
     auto t0 = Clock::now();
     model::Song song;
@@ -138,8 +165,10 @@ class GpuBackend final : public dr2::Backend {
     clip.channels = r.fake_stereo ? 2 : 1;
     clip.interleaved = r.fake_stereo ? model::fake_stereo(mono, clip.sample_rate) : mono;
     const double audio_s = double(mono.size()) / double(clip.sample_rate);
-    const double total_ms = prepare_ms + dit_ms + vocoder_ms;
-    clip.metrics = {{"prepare_ms", prepare_ms},
+    const double total_ms = text_encode_ms + prepare_ms + dit_ms + vocoder_ms;
+    clip.metrics = {{"cond_source", dr2::cond_source_name(r.source)},
+                    {"text_encode_ms", text_encode_ms},
+                    {"prepare_ms", prepare_ms},
                     {"dit_ms", dit_ms},
                     {"vocoder_ms", vocoder_ms},
                     {"total_ms", total_ms},
@@ -148,23 +177,31 @@ class GpuBackend final : public dr2::Backend {
                     {"max_frames", r.max_frames},
                     {"ended_early", frames < r.max_frames},
                     {"text_tokens", ids.size()},
+                    {"instrumental", r.instrumental},
                     {"peak_vram_used_mib", peak_used_mb}};
     return clip;
   }
 
-  const dr2::Limits& limits() const { return limits_; }
+  dr2::Limits limits() const {
+    dr2::Limits snap = limits_;
+    frontend_.apply_to(snap);
+    return snap;
+  }
   const char* storage() const { return model::storage_name(options_.storage); }
   std::size_t weights_bytes() const { return weights_bytes_.load(); }
+  std::size_t text_encoder_bytes() const { return frontend_.weights_bytes(); }
   const fs::path& dit_dir() const { return dit_dir_; }
   const fs::path& vocoder_dir() const { return vocoder_dir_; }
+  const fs::path& text_encoder_dir() const { return text_encoder_dir_; }
 
  private:
   int device_ = 0;
-  fs::path dit_dir_, vocoder_dir_;
+  fs::path dit_dir_, vocoder_dir_, text_encoder_dir_;
   model::LoadOptions options_;
   dr2::Limits limits_;
   model::Dit dit_;
   model::Vocoder vocoder_;
+  dr2::TextFrontend frontend_;
   std::atomic<std::size_t> weights_bytes_{0};
 };
 
@@ -202,6 +239,8 @@ std::unique_ptr<Diffrhythm2Server, Diffrhythm2ServerDeleter> create_diffrhythm2_
   const fs::path root = utf8_to_path(cfg.model_dir);
   const fs::path dit_dir = cfg.dit_dir.empty() ? root / "dit" : utf8_to_path(cfg.dit_dir);
   const fs::path vocoder_dir = cfg.vocoder_dir.empty() ? root / "vocoder" : utf8_to_path(cfg.vocoder_dir);
+  const fs::path text_encoder_dir =
+      cfg.text_encoder_dir.empty() ? (root.empty() ? fs::path{} : root / "text_encoder") : utf8_to_path(cfg.text_encoder_dir);
   if (cfg.model_dir.empty() && (cfg.dit_dir.empty() || cfg.vocoder_dir.empty()))
     throw std::runtime_error("serve --diffrhythm2: --diffrhythm2-model-dir (or both --diffrhythm2-dit and "
                              "--diffrhythm2-vocoder) is required");
@@ -216,8 +255,13 @@ std::unique_ptr<Diffrhythm2Server, Diffrhythm2ServerDeleter> create_diffrhythm2_
   srv->cfg = cfg;
   srv->device = device;
   srv->port = port;
-  srv->backend = std::make_unique<GpuBackend>(cfg, device, dit_dir, vocoder_dir);
+  srv->backend = std::make_unique<GpuBackend>(cfg, device, dit_dir, vocoder_dir, text_encoder_dir);
   srv->service = std::make_unique<dr2::Service>(*srv->backend);
+  if (const dr2::Limits lim = srv->backend->limits(); !lim.text_encoder_ready) {
+    std::fprintf(stderr, "[diffrhythm2] text_encoder not ready (natural-language /generate will fail closed): %s\n",
+                 lim.text_encoder_error.c_str());
+    std::fflush(stderr);
+  }
   if (cfg.preload) {
     const double load_ms = srv->service->load();
     std::fprintf(stderr, "[diffrhythm2] resident: dit=%s cold_load_ms=%.0f vram_used_mib=%.0f port=%d\n",
@@ -229,7 +273,7 @@ std::unique_ptr<Diffrhythm2Server, Diffrhythm2ServerDeleter> create_diffrhythm2_
 
 nlohmann::json diffrhythm2_health(Diffrhythm2Server& srv, const std::string& gpu_name) {
   const Vram v = query_vram(srv.device);
-  const dr2::Limits& lim = srv.backend->limits();
+  const dr2::Limits lim = srv.backend->limits();
   nlohmann::json j = srv.service->health();
   j["ok"] = true;
   j["model"] = dr2::k_model;
@@ -241,8 +285,10 @@ nlohmann::json diffrhythm2_health(Diffrhythm2Server& srv, const std::string& gpu
   j["vram_total_mb"] = v.total_mb;
   j["storage"] = srv.backend->storage();
   j["weights_mib"] = double(srv.backend->weights_bytes()) / 1048576.0;
+  j["text_encoder_mib"] = double(srv.backend->text_encoder_bytes()) / 1048576.0;
   j["dit_dir"] = srv.backend->dit_dir().string();
   j["vocoder_dir"] = srv.backend->vocoder_dir().string();
+  j["text_encoder_dir"] = srv.backend->text_encoder_dir().string();
   j["peak_dbfs"] = dr2::k_default_peak_dbfs;
   j["defaults"] = {{"steps", dr2::k_default_steps},
                    {"cfg_scale", dr2::k_default_cfg},
@@ -251,8 +297,7 @@ nlohmann::json diffrhythm2_health(Diffrhythm2Server& srv, const std::string& gpu
                    {"sample_rate", 48000},
                    {"fake_stereo", true},
                    {"batched_cfg", true}};
-  j["frontend"] = {{"token_ids", true}, {"style_emb", true}, {"cond_path", true}, {"lyrics", false},
-                   {"style_text", false}, {"style_audio", false}};
+  j["frontend"] = dr2::frontend_json(lim);
   return j;
 }
 
