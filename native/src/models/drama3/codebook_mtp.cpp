@@ -338,10 +338,17 @@ std::uint32_t sample_logits_impl(const float* logits, int vocab_size, const Samp
     return static_cast<std::uint32_t>(ws.candidates[0]);
   }
 
-  const double inv_sum = 1.0 / sum_exp;
-  for (int i = 0; i < keep; ++i) {
-    ws.probs[static_cast<std::size_t>(i)] =
-        static_cast<float>(static_cast<double>(ws.probs[static_cast<std::size_t>(i)]) * inv_sum);
+  if (top_k_before_top_p) {
+    const float inv_sum = static_cast<float>(1.0 / sum_exp);
+    for (int i = 0; i < keep; ++i) {
+      ws.probs[static_cast<std::size_t>(i)] *= inv_sum;
+    }
+  } else {
+    const double inv_sum = 1.0 / sum_exp;
+    for (int i = 0; i < keep; ++i) {
+      ws.probs[static_cast<std::size_t>(i)] =
+          static_cast<float>(static_cast<double>(ws.probs[static_cast<std::size_t>(i)]) * inv_sum);
+    }
   }
 
   int nucleus = keep;
