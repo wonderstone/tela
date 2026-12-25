@@ -818,10 +818,8 @@ __global__ void d3_snake_activation_kernel(const float* src_ct, float* dst_ct,
         dst_ct[idx] = fmaf(s * s, 1.0f / a, x);
       }
     } else {
-      const float ac = fminf(fmaxf(alpha_c[c], -10.0f), 10.0f);
-      const float bc = fminf(fmaxf(beta_c[c], -10.0f), 10.0f);
-      const float a = expf(ac);
-      const float inv_b = expf(-bc);
+      const float a = alpha_c[c];
+      const float inv_b = beta_c[c];
       const float s = sinf(a * x);
       dst_ct[idx] = fmaf(s * s, inv_b, x);
     }
@@ -886,8 +884,7 @@ __global__ void d3_gelu_inplace_kernel(float* __restrict__ x, std::size_t count)
       static_cast<std::size_t>(threadIdx.x);
   if (i >= count) return;
   const float v = x[i];
-  const float v3 = v * v * v;
-  x[i] = 0.5f * v * (1.0f + tanhf(0.7978845608028654f * (v + 0.044715f * v3)));
+  x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
 }
 
 __global__ void d3_add_scaled_residual_ct_kernel(float* __restrict__ dst_ct,
@@ -1705,9 +1702,7 @@ class Drama3CudaBackend final : public Drama3Backend {
   }
 
   void release_expert_cache() {
-    if (stream_) {
-      (void)cudaStreamSynchronize(stream_);
-    }
+    h3::gpu::drain_teardown(stream_);
     expert_cache_arena_.release();
     slots_.clear();
     key_to_slot_.clear();

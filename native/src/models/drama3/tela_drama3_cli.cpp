@@ -20,7 +20,7 @@ void print_usage(const char* prog) {
       << "  " << prog << " --model <drama-3.gguf> --mmproj <mmproj-drama-3.gguf>"
       << " --prompt <text|@file> -o <out.wav> [--device auto|cuda|cpu] [--threads N]"
       << " [--expert-cache-mb N] [--seed N] [--max-frames N] [--min-frames N]"
-      << " [--temperature F] [--top-p F] [--top-k N]\n"
+      << " [--temperature F] [--top-p F] [--top-k N] [--dump-diagnostics <json>]\n"
       << "\nPolicy: strict text-only TTS per fish-audio-community-license (no voice cloning).\n";
 }
 
@@ -114,6 +114,8 @@ int main(int argc, char** argv) {
         opts.top_p = std::stof(need_val("--top-p"));
       } else if (arg == "--top-k") {
         opts.top_k = std::stoi(need_val("--top-k"));
+      } else if (arg == "--dump-diagnostics") {
+        opts.dump_diagnostics_path = need_val("--dump-diagnostics");
       } else if (arg == "--ref-audio" || arg == "--voice" || arg == "--speaker-wav" ||
                  arg == "--reference-audio") {
         throw std::invalid_argument(
@@ -145,6 +147,11 @@ int main(int argc, char** argv) {
       protected_inputs.push_back(prompt_file_path);
     }
     h3::drama3::reject_output_overwriting_inputs(out_wav_path, protected_inputs);
+    if (!opts.dump_diagnostics_path.empty()) {
+      std::vector<std::filesystem::path> diag_protected = protected_inputs;
+      diag_protected.push_back(out_wav_path);
+      h3::drama3::reject_output_overwriting_inputs(opts.dump_diagnostics_path, diag_protected);
+    }
 
     h3::drama3::Drama3Engine engine(model_path, mmproj_path, engine_opts);
     const auto res = engine.synthesize_wav(prompt, out_wav_path, opts);

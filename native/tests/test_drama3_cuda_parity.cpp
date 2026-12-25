@@ -947,7 +947,7 @@ void test_cuda_fish_dac_ops_and_vocoder_parity() {
                              "): max_abs_err=" + std::to_string(err));
   }
 
-  // 4. snake_activation (linear Snake without beta + log-parameterized Fish DAC SnakeBeta)
+  // 4. snake_activation (linear Snake without beta + pre-folded Drama 3 GGUF SnakeBeta)
   {
     constexpr int C = 35;
     constexpr int T = 73;
@@ -956,13 +956,14 @@ void test_cuda_fish_dac_ops_and_vocoder_parity() {
     std::vector<float> beta(static_cast<std::size_t>(C));
     for (float& v : x_init) v = rand_sym(rng, 2.0f);
     for (int c = 0; c < C; ++c) {
-      alpha[static_cast<std::size_t>(c)] = (c == 0) ? 0.0f : rand_sym(rng, 1.5f);
-      beta[static_cast<std::size_t>(c)] = rand_sym(rng, 1.5f);
+      const float a = (c == 0) ? 0.0f : (0.1f + std::fabs(rand_sym(rng, 2.5f)));
+      alpha[static_cast<std::size_t>(c)] = a;
+      beta[static_cast<std::size_t>(c)] = 1.0f / (a + 1e-9f);
     }
-    alpha[1] = 15.0f;   // Verify alpha clamp to +10 (finite, bounded)
-    beta[1] = 1.0f;
-    alpha[2] = 0.5f;
-    beta[2] = -15.0f;   // Verify beta clamp to -10 (inv_b = exp(10))
+    alpha[1] = 15.0f;
+    beta[1] = 1.0f / (15.0f + 1e-9f);
+    alpha[2] = 0.25f;
+    beta[2] = 4.0f;
 
     // 4a. Linear Snake (beta == nullptr)
     std::vector<float> x_cpu = x_init;
@@ -974,12 +975,12 @@ void test_cuda_fish_dac_ops_and_vocoder_parity() {
     gpu->snake_activation(x_gpu.data(), C, T, alpha.data(), nullptr);
     require(max_abs_diff(x_cpu, x_gpu) < 1e-4f, "CUDA linear snake_activation parity failed");
 
-    // 4b. Log-parameterized Fish DAC SnakeBeta (beta != nullptr)
+    // 4b. Pre-folded Drama 3 GGUF SnakeBeta (beta != nullptr): x + sin^2(alpha * x) * beta
     x_cpu = x_init;
     x_gpu = x_init;
     for (int c = 0; c < C; ++c) {
-      const float a = std::exp(std::clamp(alpha[static_cast<std::size_t>(c)], -10.0f, 10.0f));
-      const float inv_b = std::exp(-std::clamp(beta[static_cast<std::size_t>(c)], -10.0f, 10.0f));
+      const float a = alpha[static_cast<std::size_t>(c)];
+      const float inv_b = beta[static_cast<std::size_t>(c)];
       for (int t = 0; t < T; ++t) {
         const std::size_t idx = static_cast<std::size_t>(c) * static_cast<std::size_t>(T) +
                                 static_cast<std::size_t>(t);
@@ -989,9 +990,7 @@ void test_cuda_fish_dac_ops_and_vocoder_parity() {
     }
     gpu->snake_activation(x_gpu.data(), C, T, alpha.data(), beta.data());
     for (std::size_t i = 0; i < x_cpu.size(); ++i) {
-      // exp(10) = 22026.5 amplifies a 1-ULP expf/sinf phase difference by ~1e-3.
-      const float base_tol = (alpha[i / T] >= 10.0f) ? 5e-3f : 1e-3f;
-      const float tol = base_tol + 1e-5f * std::fabs(x_cpu[i]);
+      const float tol = 1e-4f + 1e-5f * std::fabs(x_cpu[i]);
       require(std::fabs(x_cpu[i] - x_gpu[i]) <= tol, "CUDA SnakeBeta snake_activation parity failed");
     }
   }

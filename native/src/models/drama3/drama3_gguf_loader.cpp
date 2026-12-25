@@ -444,8 +444,19 @@ Drama3MmprojSchema parse_and_validate_mmproj_gguf(const Drama3WeightStore& store
   }
   cfg.projector_type = *proj_type;
   cfg.sample_rate_hz = optional_positive_int_kv(store, "clip.gen.audio.sample_rate", 44100);
-  cfg.rms_norm_eps =
-      static_cast<float>(optional_positive_f64_kv(store, "clip.gen.audio.rms_norm_eps", 1e-6));
+  if (store.has_metadata("clip.gen.audio.attention.layer_norm_epsilon")) {
+    cfg.rms_norm_eps = static_cast<float>(
+        optional_positive_f64_kv(store, "clip.gen.audio.attention.layer_norm_epsilon", 1e-6));
+  } else {
+    cfg.rms_norm_eps =
+        static_cast<float>(optional_positive_f64_kv(store, "clip.gen.audio.rms_norm_eps", 1e-6));
+  }
+  cfg.wav_tfm_rms_norm_eps = static_cast<float>(
+      optional_positive_f64_kv(store, "clip.gen.audio.wav.tfm.rms_norm_eps", 1e-5));
+  cfg.wav_tfm_swa = optional_positive_int_kv(store, "clip.gen.audio.wav.tfm.swa", 128);
+  cfg.code_rope_dim = optional_positive_int_kv(store, "clip.gen.audio.code.rope_dim", 64);
+  cfg.code_rope_freq_base =
+      optional_positive_f64_kv(store, "clip.gen.audio.code.rope_freq_base", 10000000.0);
   cfg.rope_freq_base = optional_positive_f64_kv(store, "clip.gen.audio.rope_freq_base", 10000.0);
 
   // ---- 1. Codebook-MTP (a.gen.code.*) ----

@@ -437,10 +437,9 @@ std::vector<std::byte> build_mini_main_gguf(const MainBuildOpts& opt = {},
     std::vector<float> tok_emb(static_cast<std::size_t>(vocab_sz) * H, 0.0f);
     // Last prompt token (<|voice|>) -> axis 0
     tok_emb[static_cast<std::size_t>(vl.voice_id) * H + 0u] = 1.0f;
-    // Frame 0 semantic token (c0 = 5) -> axis 1
-    tok_emb[static_cast<std::size_t>(vl.semantic_begin_id + 5u) * H + 1u] = 1.0f;
-    // Frame 1 semantic token (c0 = 7) -> axis 3
-    tok_emb[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 3u] = 1.0f;
+    // Distractor in token_embd[sem+5] / [sem+7] on axis 4 to prove feedback reads a.gen.code.out_embd[c0].
+    tok_emb[static_cast<std::size_t>(vl.semantic_begin_id + 5u) * H + 4u] = 1.0f;
+    tok_emb[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 4u] = 1.0f;
     add(make_tensor_from_vals("token_embd.weight", {opt.hidden_len, vocab_sz}, TensorType::f16,
                               tok_emb));
 
@@ -448,15 +447,18 @@ std::vector<std::byte> build_mini_main_gguf(const MainBuildOpts& opt = {},
                               std::vector<float>(H, 1.0f)));
 
     std::vector<float> out_w(static_cast<std::size_t>(vocab_sz) * H, 0.0f);
-    // Frame 0: axis 0 -> c0 = 5 wins
+    // Frame 0: axis 0 -> c0 = 0 gets a higher distractor logit (+50) to prove <|semantic:0|> is suppressed,
+    // so c0 = 5 (+10) must win!
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 0u) * H + 0u] = 50.0f;
     out_w[static_cast<std::size_t>(vl.semantic_begin_id + 5u) * H + 0u] = 10.0f;
-    // Frame 1: combined feedback = axis 1 (token_embd[sem+5]) + axis 2 (code_out_embd[c1])
-    // c0 = 7 scores +20 only if BOTH axis 1 and axis 2 are present; distractors 8 & 9 score +12.
+    // Frame 1: combined feedback = axis 1 (code_out_embd[5]) + axis 2 (code_embd[1][c1]).
+    // c0 = 7 scores +20 only if BOTH axis 1 and axis 2 are present; distractors 8, 9, 10 catch missing halves or wrong tensor.
     out_w[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 1u] = 10.0f;
     out_w[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 2u] = 10.0f;
     out_w[static_cast<std::size_t>(vl.semantic_begin_id + 8u) * H + 1u] = 12.0f;
     out_w[static_cast<std::size_t>(vl.semantic_begin_id + 9u) * H + 2u] = 12.0f;
-    // Frame 2: combined feedback = axis 3 (token_embd[sem+7]) + axis 2 (code_out_embd[c1]) -> EOS
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 10u) * H + 4u] = 25.0f;
+    // Frame 2: combined feedback = axis 3 (code_out_embd[7]) + axis 2 (code_embd[1][c1]) -> EOS
     out_w[static_cast<std::size_t>(vl.eos_id) * H + 3u] = 10.0f;
     out_w[static_cast<std::size_t>(vl.eos_id) * H + 2u] = 10.0f;
     add(make_tensor_from_vals("output.weight", {opt.hidden_len, vocab_sz}, TensorType::q8_0,
@@ -569,16 +571,25 @@ std::vector<std::byte> build_mini_mmproj_gguf(const MmprojBuildOpts& opt = {}) {
     if (t.name != opt.omit_tensor) ts.push_back(std::move(t));
   };
 
-  add(make_tensor("a.gen.code.embd.weight", {opt.code_hidden, k_code_vocab, k_num_cb},
-                  TensorType::bf16, rng, 0.3f));
   if (opt.scripted_axis2_out_embd) {
-    std::vector<float> out_emb(static_cast<std::size_t>(k_code_vocab * opt.code_hidden), 0.0f);
+    // Feedback formula: (a.gen.code.out_embd[c0] + a.gen.code.embd[1][c1]) / sqrt(2).
+    // Put axis 1 at code_out_embd[5], axis 3 at code_out_embd[7], and axis 2 in code_embd[1][*].
+    const std::size_t H = static_cast<std::size_t>(opt.code_hidden);
+    std::vector<float> cb_emb(static_cast<std::size_t>(k_num_cb * k_code_vocab) * H, 0.0f);
     for (std::size_t r = 0; r < k_code_vocab; ++r) {
-      out_emb[r * static_cast<std::size_t>(opt.code_hidden) + 2u] = 1.0f;
+      cb_emb[(1u * static_cast<std::size_t>(k_code_vocab) + r) * H + 2u] = 1.0f;
     }
+    add(make_tensor_from_vals("a.gen.code.embd.weight", {opt.code_hidden, k_code_vocab, k_num_cb},
+                              TensorType::bf16, cb_emb));
+
+    std::vector<float> out_emb(static_cast<std::size_t>(k_code_vocab) * H, 0.0f);
+    out_emb[5u * H + 1u] = 1.0f;
+    out_emb[7u * H + 3u] = 1.0f;
     add(make_tensor_from_vals("a.gen.code.out_embd.weight", {opt.code_hidden, k_code_vocab},
                               TensorType::bf16, out_emb));
   } else {
+    add(make_tensor("a.gen.code.embd.weight", {opt.code_hidden, k_code_vocab, k_num_cb},
+                    TensorType::bf16, rng, 0.3f));
     add(make_tensor("a.gen.code.out_embd.weight", {opt.code_hidden, k_code_vocab},
                     TensorType::bf16, rng, 0.3f));
   }
@@ -825,18 +836,108 @@ void test_ssm_a_decay_coefficient_oracle() {
   float y1[k_vdim] = {0.0f, 0.0f};
   float y2[k_vdim] = {0.0f, 0.0f};
 
-  // Step 1: write v1 into empty state (beta = 1).
+  // Step 1: write v1 into empty state (beta = 1); output scales by 1/sqrt(state_size).
+  const double inv_sqrt_s = 1.0 / std::sqrt(static_cast<double>(k_state));
   ssm_gated_delta_step_cpu(q, k, v1, 1.0f, -2.0f, 1.0f, k_state, k_vdim, state, y1);
-  require(std::fabs(y1[0] - 1.0f) < 1e-6f && std::fabs(y1[1] - 0.5f) < 1e-6f,
-          "SSM step 1 state write mismatch");
+  require(std::fabs(static_cast<double>(y1[0]) - 1.0 * inv_sqrt_s) < 1e-6 &&
+              std::fabs(static_cast<double>(y1[1]) - 0.5 * inv_sqrt_s) < 1e-6,
+          "SSM step 1 state write / 1/sqrt(d_k) scale mismatch");
 
   // Step 2: pure decay with ssm_a = -2, dt = 1, beta = 0 -> state retains exp(-2) ≈ 0.135335.
   ssm_gated_delta_step_cpu(q, k, v2, 1.0f, -2.0f, 0.0f, k_state, k_vdim, state, y2);
   require(std::fabs(static_cast<double>(state[0]) - expected_decay) < 1e-6,
           "SSM step 2 state retention mismatch: got " + std::to_string(state[0]));
-  require(std::fabs(static_cast<double>(y2[0]) - expected_decay) < 1e-6 &&
-              std::fabs(static_cast<double>(y2[1]) - 0.5 * expected_decay) < 1e-6,
-          "SSM step 2 output retention mismatch");
+  require(std::fabs(static_cast<double>(y2[0]) - expected_decay * inv_sqrt_s) < 1e-6 &&
+              std::fabs(static_cast<double>(y2[1]) - 0.5 * expected_decay * inv_sqrt_s) < 1e-6,
+          "SSM step 2 output retention / 1/sqrt(d_k) scale mismatch");
+
+  // Tiled V-head to K-head mapping (GGUF _LinearAttentionVReorderBase): v_head % num_k_heads.
+  for (int r = 0; r < 32; ++r) {
+    require(ssm_qk_head_for_v_head(r, 16) == (r % 16),
+            "SSM tiled V->K head mapping mismatch at r=" + std::to_string(r));
+  }
+  require(ssm_qk_head_for_v_head(1, 16) == 1 && ssm_qk_head_for_v_head(16, 16) == 0 &&
+              ssm_qk_head_for_v_head(17, 16) == 1,
+          "SSM V->K head mapping must be tiled (r % 16), not grouped (r / 2)");
+}
+
+// Step 5 (#534): verify Code Tower interleaved partial RoPE, speaker tag detection, and diagnostics JSON.
+void test_code_tower_interleaved_rope_and_diagnostics() {
+  // 1. Interleaved partial RoPE: first rope_dim=4 dims rotated as (0,1),(2,3); trailing dims [4..7] untouched.
+  float vec[8] = {1.0f, 0.0f, 0.0f, 1.0f, 3.5f, -2.25f, 7.0f, 9.0f};
+  apply_rope_interleaved_partial(vec, 1, 8, 4, 3, 10000000.0);
+  const double a0 = 3.0;  // 3 / 1e7^(0/4)
+  const double a1 = 3.0 / std::pow(10000000.0, 2.0 / 4.0);
+  require(std::fabs(static_cast<double>(vec[0]) - std::cos(a0)) < 1e-6 &&
+              std::fabs(static_cast<double>(vec[1]) - std::sin(a0)) < 1e-6,
+          "interleaved RoPE pair (0,1) mismatch");
+  require(std::fabs(static_cast<double>(vec[2]) - (-std::sin(a1))) < 1e-6 &&
+              std::fabs(static_cast<double>(vec[3]) - std::cos(a1)) < 1e-6,
+          "interleaved RoPE pair (2,3) mismatch");
+  require(vec[4] == 3.5f && vec[5] == -2.25f && vec[6] == 7.0f && vec[7] == 9.0f,
+          "interleaved partial RoPE must leave dimensions >= rope_dim untouched");
+
+  // 2. Leading speaker tag detection matches llama.cpp speaker_tag_pos.
+  const SynthVocabLayout vl = make_bpe_vocab(5000u, 64);
+  Drama3BpeTokenizer tok;
+  tok.init(vl.tokens, vl.merges);
+  const std::string mid_tag = tok.format_text_only_speech_prompt("hello <|speaker:1|> world");
+  require(mid_tag.find("<|im_start|>user\n<|speaker:0|> hello <|speaker:1|> world") !=
+              std::string::npos,
+          "non-leading <|speaker:1|> must still prepend <|speaker:0|> ");
+  const std::string lead_tag = tok.format_text_only_speech_prompt("<|speaker:0|> hello world");
+  require(lead_tag.find("<|im_start|>user\n<|speaker:0|> hello world") != std::string::npos &&
+              lead_tag.find("<|speaker:0|> <|speaker:0|>") == std::string::npos,
+          "leading <|speaker:0|> must not be duplicated");
+
+  // 3. --dump-diagnostics JSON records prompt IDs, first_step_top10, and per-frame semantic codes.
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto main_p = tmp_dir / "tela_test_drama3_diag_main.gguf";
+  const auto mmproj_p = tmp_dir / "tela_test_drama3_diag_mmproj.gguf";
+  const auto wav_p = tmp_dir / "tela_test_drama3_diag_out.wav";
+  const auto diag_p = tmp_dir / "tela_test_drama3_diag.json";
+
+  MainBuildOpts mopt;
+  mopt.scripted_two_frames_then_eos = true;
+  MmprojBuildOpts mmopt;
+  mmopt.scripted_axis2_out_embd = true;
+  write_bytes_file(main_p, build_mini_main_gguf(mopt));
+  write_bytes_file(mmproj_p, build_mini_mmproj_gguf(mmopt));
+
+  {
+    Drama3Engine engine(main_p, mmproj_p);
+    Drama3SynthOptions opts;
+    opts.seed = 534;
+    opts.max_frames = 6;
+    opts.min_frames = 1;
+    opts.temperature = 0.0f;
+    opts.dump_diagnostics_path = diag_p;
+    const Drama3SynthResult res = engine.synthesize_wav("hello", wav_p, opts);
+    require(res.stopped_by_eos && res.frames_generated == 2,
+            "diagnostics run expected 2 frames then EOS");
+
+    const std::vector<char> diag_bytes = read_all_and_close(diag_p);
+    const std::string diag_json(diag_bytes.begin(), diag_bytes.end());
+    require(diag_json.find("\"prompt_token_ids\"") != std::string::npos,
+            "diagnostics JSON missing prompt_token_ids");
+    require(diag_json.find("\"first_step_top10\"") != std::string::npos,
+            "diagnostics JSON missing first_step_top10");
+    require(diag_json.find("\"semantic_code\": 5") != std::string::npos &&
+                diag_json.find("\"semantic_code\": 7") != std::string::npos,
+            "diagnostics JSON missing expected per-frame semantic codes 5 and 7");
+    require(diag_json.find("\"stopped_by_eos\": true") != std::string::npos,
+            "diagnostics JSON missing stopped_by_eos=true");
+
+    // Reject diagnostics path overwriting inputs or output WAV.
+    opts.dump_diagnostics_path = wav_p;
+    require_throws([&] { (void)engine.synthesize_wav("hello", wav_p, opts); },
+                   "dump_diagnostics_path colliding with out_wav_path");
+  }
+
+  std::filesystem::remove(diag_p);
+  std::filesystem::remove(wav_p);
+  std::filesystem::remove(mmproj_p);
+  std::filesystem::remove(main_p);
 }
 
 // Blocker #3: output.weight semantic+EOS head, combined feedback, EOS early stop, and 4+9 tower.
@@ -1232,12 +1333,13 @@ int main() {
     test_q8_0_bf16_f16_q4k_matvec_oracles();
     test_bpe_tokenizer_large_vocab_and_template();
     test_ssm_a_decay_coefficient_oracle();
+    test_code_tower_interleaved_rope_and_diagnostics();
     test_frame_generation_eos_feedback_and_4plus9_tower();
     test_causal_dac_left_padding_and_right_crop();
     test_inspect_fail_closed_and_json();
     test_reject_output_overwriting_inputs();
     test_e2e_synthesize_wav_and_windows_safe_cleanup();
-    std::printf("test_drama3_e2e_gguf: ALL 8 SUITES PASSED\n");
+    std::printf("test_drama3_e2e_gguf: ALL 9 SUITES PASSED\n");
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "test_drama3_e2e_gguf FAILED: %s\n", ex.what());

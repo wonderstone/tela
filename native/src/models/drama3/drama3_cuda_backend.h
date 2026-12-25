@@ -97,11 +97,10 @@ class Drama3Backend {
                                        int in_frames, const float* weight, const float* bias_o,
                                        int kernel_size, int stride, float* out_ct) = 0;
 
-  // In-place Snake / SnakeBeta activation on x_ct [channels, frames].
+  // In-place Snake / pre-folded SnakeBeta activation on x_ct [channels, frames].
   // When beta_c == nullptr: x + sin^2(alpha * x) / alpha (no-op when |alpha| < 1e-12).
-  // When beta_c != nullptr: Fish DAC log-parameterized SnakeBeta with
-  //   a = exp(clamp(alpha, -10, 10)), inv_b = exp(-clamp(beta, -10, 10)),
-  //   x + sin^2(a * x) * inv_b.
+  // When beta_c != nullptr: Drama 3 GGUF pre-folded (alpha, inv_beta = 1 / (alpha + 1e-9)):
+  //   x + sin^2(alpha * x) * beta.
   virtual void snake_activation(float* x_ct, int channels, int frames, const float* alpha_c,
                                 const float* beta_c) = 0;
 

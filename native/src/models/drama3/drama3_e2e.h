@@ -37,13 +37,15 @@ struct Drama3SynthOptions {
   std::uint64_t seed = 42;
   int max_frames = 64;
   int min_frames = 1;
-  float temperature = 0.7f;
-  float top_p = 0.8f;
-  int top_k = 50;
-  float repetition_penalty = 1.1f;
-  int repetition_window = 64;
+  float temperature = 1.0f;
+  float top_p = 0.9f;
+  int top_k = 0;  // 0 = full candidate vocab before top_p (matches llama.cpp Drama 3)
+  float repetition_penalty = 1.0f;
+  int repetition_window = 16;
+  bool ras_enabled = true;  // repetition-aware resampling over last repetition_window frames
   Drama3Device device = Drama3Device::auto_select;  // auto = engine's loaded backend
   int threads = 0;  // 0 = engine default / auto hardware concurrency
+  std::filesystem::path dump_diagnostics_path;  // optional JSON diagnostics path
 };
 
 struct Drama3SynthResult {
@@ -81,6 +83,7 @@ class Drama3BpeTokenizer {
   const std::vector<std::string>& vocab_tokens() const noexcept { return vocab_tokens_; }
 
   std::string format_text_only_speech_prompt(std::string_view prompt_text) const;
+  std::vector<std::string> build_text_only_prompt_segments(std::string_view prompt_text) const;
   std::vector<std::uint32_t> encode(std::string_view text, bool parse_special = true) const;
 
  private:
@@ -95,6 +98,13 @@ class Drama3BpeTokenizer {
 
 // GGUF stores pre-converted negative ssm_a = -exp(A_log); decay = exp(dt * ssm_a).
 float ssm_decay_from_gguf_a(float dt, float ssm_a) noexcept;
+
+// GGUF reorders V heads from HF grouped order to GGML tiled broadcast order (v_head % num_k_heads).
+int ssm_qk_head_for_v_head(int v_head, int num_k_heads) noexcept;
+
+// Interleaved (GGML_ROPE_TYPE_NORMAL) partial RoPE over the first min(rope_dim, head_dim) dims.
+void apply_rope_interleaved_partial(float* data, int num_heads, int head_dim, int rope_dim,
+                                    int pos, double freq_base);
 
 void ssm_gated_delta_step_cpu(const float* q, const float* k, const float* v, float dt,
                               float ssm_a, float beta, int state_size, int head_v_dim,

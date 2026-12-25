@@ -213,6 +213,10 @@ struct Drama3MmprojConfig {
   int wav_out_channels = 1;
   int sample_rate_hz = 44100;
   float rms_norm_eps = 1e-6f;
+  float wav_tfm_rms_norm_eps = 1e-5f;
+  int wav_tfm_swa = 128;
+  int code_rope_dim = 64;
+  double code_rope_freq_base = 10000000.0;
   double rope_freq_base = 10000.0;
 };
 

@@ -9,7 +9,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -37,9 +40,52 @@ float softplus_f32(float x) noexcept {
 }
 
 float gelu_f32(float x) noexcept {
-  constexpr float k_sqrt_2_over_pi = 0.7978845608028654f;
-  const float x3 = x * x * x;
-  return 0.5f * x * (1.0f + std::tanh(k_sqrt_2_over_pi * (x + 0.044715f * x3)));
+  constexpr float k_inv_sqrt2 = 0.7071067811865475244f;
+  return 0.5f * x * (1.0f + std::erff(x * k_inv_sqrt2));
+}
+
+std::string json_escape_diag(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 8u);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20u) {
+          static constexpr char k_hex[] = "0123456789abcdef";
+          out += "\\u00";
+          out.push_back(k_hex[(c >> 4) & 0xFu]);
+          out.push_back(k_hex[c & 0xFu]);
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+std::size_t leading_speaker_tag_pos(std::string_view text) noexcept {
+  const std::size_t lead = text.find_first_not_of(" \t\n\r\f\v");
+  constexpr std::string_view k_open = "<|speaker:";
+  if (lead == std::string_view::npos || text.size() - lead < k_open.size() + 3u ||
+      text.compare(lead, k_open.size(), k_open) != 0) {
+    return std::string_view::npos;
+  }
+  std::size_t i = lead + k_open.size();
+  const std::size_t digits = i;
+  while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+    ++i;
+  }
+  return (i > digits && i + 2u <= text.size() && text.compare(i, 2u, "|>") == 0)
+             ? lead
+             : std::string_view::npos;
 }
 
 std::string encode_utf8_codepoint(std::uint32_t cp) {
@@ -169,7 +215,7 @@ std::size_t next_qwen_pretoken_len(std::string_view s, std::size_t pos) noexcept
   if (const std::size_t clen = match_contraction(s, pos); clen > 0u) return clen;
 
   const Utf8Step cur = decode_utf8_at(s, pos);
-  if (is_unicode_letter(cur.cp)) {
+  if (is_unicode_letter_or_mark(cur.cp)) {
     std::size_t end = pos + cur.bytes;
     while (end < s.size()) {
       const Utf8Step st = decode_utf8_at(s, end);
@@ -181,11 +227,11 @@ std::size_t next_qwen_pretoken_len(std::string_view s, std::size_t pos) noexcept
 
   if (!is_unicode_newline(cur.cp) && !is_unicode_digit(cur.cp) && pos + cur.bytes < s.size()) {
     const Utf8Step nxt = decode_utf8_at(s, pos + cur.bytes);
-    if (is_unicode_letter(nxt.cp)) {
+    if (is_unicode_letter_or_mark(nxt.cp)) {
       std::size_t end = pos + cur.bytes + nxt.bytes;
       while (end < s.size()) {
         const Utf8Step st = decode_utf8_at(s, end);
-        if (!is_unicode_letter(st.cp)) break;
+        if (!is_unicode_letter_or_mark(st.cp)) break;
         end += st.bytes;
       }
       return end - pos;
@@ -194,21 +240,26 @@ std::size_t next_qwen_pretoken_len(std::string_view s, std::size_t pos) noexcept
 
   if (is_unicode_digit(cur.cp)) return cur.bytes;
 
-  // Optional single ASCII space + non-(space|letter|digit)+ + [\r\n]*
+  // Optional single ASCII space + non-(space|letter|mark|digit)+ + [\r\n]*
   {
     std::size_t start = pos;
     if (cur.cp == ' ' && pos + 1u < s.size()) {
       const Utf8Step nxt = decode_utf8_at(s, pos + 1u);
-      if (!is_unicode_space(nxt.cp) && !is_unicode_letter(nxt.cp) && !is_unicode_digit(nxt.cp)) {
+      if (!is_unicode_space(nxt.cp) && !is_unicode_letter_or_mark(nxt.cp) &&
+          !is_unicode_digit(nxt.cp)) {
         start = pos + 1u;
       }
     }
     const Utf8Step st0 = decode_utf8_at(s, start);
-    if (!is_unicode_space(st0.cp) && !is_unicode_letter(st0.cp) && !is_unicode_digit(st0.cp)) {
+    if (!is_unicode_space(st0.cp) && !is_unicode_letter_or_mark(st0.cp) &&
+        !is_unicode_digit(st0.cp)) {
       std::size_t end = start + st0.bytes;
       while (end < s.size()) {
         const Utf8Step st = decode_utf8_at(s, end);
-        if (is_unicode_space(st.cp) || is_unicode_letter(st.cp) || is_unicode_digit(st.cp)) break;
+        if (is_unicode_space(st.cp) || is_unicode_letter_or_mark(st.cp) ||
+            is_unicode_digit(st.cp)) {
+          break;
+        }
         end += st.bytes;
       }
       while (end < s.size() && (s[end] == '\r' || s[end] == '\n')) ++end;
@@ -325,8 +376,9 @@ void snake_beta_inplace_cpu(float* x_ct, const float* alpha, const float* beta, 
         row[t] = x + (s * s) * inv_a;
       }
     } else {
-      const float a = std::exp(std::clamp(alpha[c], -10.0f, 10.0f));
-      const float inv_b = std::exp(-std::clamp(beta[c], -10.0f, 10.0f));
+      // Drama 3 mmproj stores pre-folded (alpha, inv_beta = 1 / (alpha + 1e-9)).
+      const float a = alpha[c];
+      const float inv_b = beta[c];
       for (int t = 0; t < frames; ++t) {
         const float x = row[t];
         const float s = std::sin(a * x);
@@ -1085,8 +1137,10 @@ void run_main_backbone_step(const Drama3MainSchema& schema,
       float* k_ssm = conv_out.data() + qk_total;
       const float* v_ssm = conv_out.data() + 2 * qk_total;
       for (int g = 0; g < ssm_groups; ++g) {
-        l2_normalize_inplace(q_ssm + std::size_t(g) * std::size_t(ssm_state_sz), ssm_state_sz);
-        l2_normalize_inplace(k_ssm + std::size_t(g) * std::size_t(ssm_state_sz), ssm_state_sz);
+        l2_normalize_inplace(q_ssm + std::size_t(g) * std::size_t(ssm_state_sz), ssm_state_sz,
+                             cfg.rms_norm_eps);
+        l2_normalize_inplace(k_ssm + std::size_t(g) * std::size_t(ssm_state_sz), ssm_state_sz,
+                             cfg.rms_norm_eps);
       }
 
       backend.matvec_desc(*blk.ssm_alpha, normed.data(), alpha_raw.data());
@@ -1099,7 +1153,7 @@ void run_main_backbone_step(const Drama3MainSchema& schema,
         const float dt = softplus_f32(alpha_raw[static_cast<std::size_t>(r)] +
                                       sb.ssm_dt[static_cast<std::size_t>(r)]);
         const float beta = sigmoid_f32(beta_raw[static_cast<std::size_t>(r)]);
-        const int g = (ssm_rank >= ssm_groups) ? ((r * ssm_groups) / ssm_rank) : (r % ssm_groups);
+        const int g = ssm_qk_head_for_v_head(r, ssm_groups);
         const float* qg = q_ssm + std::size_t(g) * std::size_t(ssm_state_sz);
         const float* kg = k_ssm + std::size_t(g) * std::size_t(ssm_state_sz);
         const float* vr = v_ssm + std::size_t(r) * std::size_t(head_v_dim);
@@ -1199,8 +1253,10 @@ void run_code_tower_block(const Drama3MmprojConfig& cfg, const Drama3CodeBlockTe
     float* ptr = k.data() + std::size_t(kvh) * std::size_t(blk.head_dim);
     rms_norm_vec(ptr, sb.attn_k_norm.data(), ptr, blk.head_dim, cfg.rms_norm_eps);
   }
-  apply_rope_partial(q.data(), q_heads, blk.head_dim, blk.head_dim, pos, cfg.rope_freq_base);
-  apply_rope_partial(k.data(), kv_heads, blk.head_dim, blk.head_dim, pos, cfg.rope_freq_base);
+  apply_rope_interleaved_partial(q.data(), q_heads, blk.head_dim, cfg.code_rope_dim, pos,
+                                 cfg.code_rope_freq_base);
+  apply_rope_interleaved_partial(k.data(), kv_heads, blk.head_dim, cfg.code_rope_dim, pos,
+                                 cfg.code_rope_freq_base);
 
   auto& kc = tower.k_cache[static_cast<std::size_t>(block_idx)];
   auto& vc = tower.v_cache[static_cast<std::size_t>(block_idx)];
@@ -1398,6 +1454,29 @@ float ssm_decay_from_gguf_a(float dt, float ssm_a) noexcept {
   return std::exp(dt * ssm_a);
 }
 
+int ssm_qk_head_for_v_head(int v_head, int num_k_heads) noexcept {
+  return (num_k_heads > 0) ? (v_head % num_k_heads) : 0;
+}
+
+void apply_rope_interleaved_partial(float* data, int num_heads, int head_dim, int rope_dim,
+                                    int pos, double freq_base) {
+  const int rot = std::min(rope_dim, head_dim);
+  const int half = rot / 2;
+  for (int h = 0; h < num_heads; ++h) {
+    float* head = data + std::size_t(h) * std::size_t(head_dim);
+    for (int i = 0; i < half; ++i) {
+      const double exp_arg = static_cast<double>(2 * i) / static_cast<double>(rot);
+      const double angle = static_cast<double>(pos) / std::pow(freq_base, exp_arg);
+      const float c = static_cast<float>(std::cos(angle));
+      const float s = static_cast<float>(std::sin(angle));
+      const float x0 = head[2 * i];
+      const float x1 = head[2 * i + 1];
+      head[2 * i] = x0 * c - x1 * s;
+      head[2 * i + 1] = x0 * s + x1 * c;
+    }
+  }
+}
+
 void ssm_gated_delta_step_cpu(const float* q, const float* k, const float* v, float dt,
                               float ssm_a, float beta, int state_size, int head_v_dim,
                               float* state, float* out_y) {
@@ -1405,6 +1484,7 @@ void ssm_gated_delta_step_cpu(const float* q, const float* k, const float* v, fl
     throw std::invalid_argument("drama3 e2e: invalid arguments to ssm_gated_delta_step_cpu");
   }
   const float decay = ssm_decay_from_gguf_a(dt, ssm_a);
+  const float q_scale = 1.0f / std::sqrt(static_cast<float>(state_size));
   std::vector<float> pred(static_cast<std::size_t>(head_v_dim), 0.0f);
   for (int i = 0; i < state_size; ++i) {
     float* row = state + std::size_t(i) * std::size_t(head_v_dim);
@@ -1423,6 +1503,9 @@ void ssm_gated_delta_step_cpu(const float* q, const float* k, const float* v, fl
       row[j] += beta * ki * (v[j] - pred[static_cast<std::size_t>(j)]);
       out_y[j] += row[j] * qi;
     }
+  }
+  for (int j = 0; j < head_v_dim; ++j) {
+    out_y[j] *= q_scale;
   }
 }
 
@@ -1523,7 +1606,8 @@ std::optional<std::uint32_t> Drama3BpeTokenizer::token_id(std::string_view token
   return it->second;
 }
 
-std::string Drama3BpeTokenizer::format_text_only_speech_prompt(std::string_view prompt_text) const {
+std::vector<std::string> Drama3BpeTokenizer::build_text_only_prompt_segments(
+    std::string_view prompt_text) const {
   if (!is_loaded()) {
     throw std::runtime_error("drama3 tokenizer: not initialized");
   }
@@ -1531,28 +1615,41 @@ std::string Drama3BpeTokenizer::format_text_only_speech_prompt(std::string_view 
     throw std::invalid_argument("drama3 tokenizer: prompt_text must not be empty");
   }
   if (prompt_text.find("<|im_start|>") != std::string_view::npos) {
-    return std::string(prompt_text);
+    return {std::string(prompt_text)};
   }
   if (!has_token("<|im_start|>") || !has_token("<|im_end|>")) {
     throw std::runtime_error(
         "drama3 tokenizer: missing required <|im_start|> or <|im_end|> special tokens");
   }
 
-  std::string out;
-  out.reserve(prompt_text.size() + 128u);
-  out += "<|im_start|>system\nconvert the provided text to speech<|im_end|>\n";
-  out += "<|im_start|>user\n";
-  if (prompt_text.find("<|speaker:") == std::string_view::npos && has_token("<|speaker:0|>")) {
-    out += "<|speaker:0|>";
-    if (!prompt_text.empty() && prompt_text[0] != ' ') {
-      out += ' ';
-    }
+  std::string user_text;
+  user_text.reserve(prompt_text.size() + 16u);
+  if (leading_speaker_tag_pos(prompt_text) == std::string_view::npos &&
+      has_token("<|speaker:0|>")) {
+    user_text += "<|speaker:0|> ";
   }
-  out.append(prompt_text.data(), prompt_text.size());
-  out += "<|im_end|>\n<|im_start|>assistant\n";
+  user_text.append(prompt_text.data(), prompt_text.size());
+
+  std::string assistant_tail = "<|im_start|>assistant\n";
   if (has_token("<|voice|>")) {
-    out += "<|voice|>";
+    assistant_tail += "<|voice|>";
   }
+
+  return {
+      "<|im_start|>system\n",
+      "convert the provided text to speech",
+      "<|im_end|>\n",
+      "<|im_start|>user\n",
+      std::move(user_text),
+      "<|im_end|>\n",
+      std::move(assistant_tail),
+  };
+}
+
+std::string Drama3BpeTokenizer::format_text_only_speech_prompt(std::string_view prompt_text) const {
+  const std::vector<std::string> segs = build_text_only_prompt_segments(prompt_text);
+  std::string out;
+  for (const auto& s : segs) out += s;
   return out;
 }
 
@@ -1847,8 +1944,12 @@ std::vector<std::uint32_t> Drama3Engine::tokenize_prompt(std::string_view prompt
   if (!loaded_) {
     throw std::runtime_error("drama3 e2e: engine not loaded");
   }
-  const std::string formatted = tokenizer_.format_text_only_speech_prompt(prompt_text);
-  std::vector<std::uint32_t> ids = tokenizer_.encode(formatted, true);
+  const std::vector<std::string> segments = tokenizer_.build_text_only_prompt_segments(prompt_text);
+  std::vector<std::uint32_t> ids;
+  for (const std::string& seg : segments) {
+    const std::vector<std::uint32_t> seg_ids = tokenizer_.encode(seg, true);
+    ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+  }
   if (ids.empty()) {
     throw std::runtime_error("drama3 e2e: prompt encoded to zero tokens");
   }
@@ -1907,7 +2008,8 @@ std::vector<float> Drama3Engine::decode_codes_to_pcm_impl(const std::int32_t* co
     const std::vector<float> ls1_w = read_vec_f32(*tb.ls1);
     for (int t = 0; t < frames; ++t) {
       rms_norm_vec(x_tc.data() + std::size_t(t) * std::size_t(D), ln1_w.data(),
-                   normed_tc.data() + std::size_t(t) * std::size_t(D), D, cfg.rms_norm_eps);
+                   normed_tc.data() + std::size_t(t) * std::size_t(D), D,
+                   cfg.wav_tfm_rms_norm_eps);
     }
 
     const int q_heads = tb.q_dim / head_dim;
@@ -1931,13 +2033,14 @@ std::vector<float> Drama3Engine::decode_codes_to_pcm_impl(const std::int32_t* co
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
     std::vector<float> ctx_t(static_cast<std::size_t>(tb.q_dim));
     for (int t = 0; t < frames; ++t) {
+      const int s_begin = (cfg.wav_tfm_swa > 0) ? std::max(0, t - cfg.wav_tfm_swa + 1) : 0;
       std::fill(ctx_t.begin(), ctx_t.end(), 0.0f);
       for (int qh = 0; qh < q_heads; ++qh) {
         const int kvh = qh / group;
         const float* qh_ptr =
             q_all.data() + std::size_t(t) * std::size_t(tb.q_dim) + std::size_t(qh) * std::size_t(head_dim);
         float max_s = -std::numeric_limits<float>::infinity();
-        for (int s = 0; s <= t; ++s) {
+        for (int s = s_begin; s <= t; ++s) {
           const float* kh_ptr =
               k_all.data() + std::size_t(s) * std::size_t(tb.kv_dim) + std::size_t(kvh) * std::size_t(head_dim);
           float dot = 0.0f;
@@ -1946,14 +2049,14 @@ std::vector<float> Drama3Engine::decode_codes_to_pcm_impl(const std::int32_t* co
           if (scores[static_cast<std::size_t>(s)] > max_s) max_s = scores[static_cast<std::size_t>(s)];
         }
         float denom = 0.0f;
-        for (int s = 0; s <= t; ++s) {
+        for (int s = s_begin; s <= t; ++s) {
           const float e = std::exp(scores[static_cast<std::size_t>(s)] - max_s);
           scores[static_cast<std::size_t>(s)] = e;
           denom += e;
         }
         const float inv_d = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
         float* out_h = ctx_t.data() + std::size_t(qh) * std::size_t(head_dim);
-        for (int s = 0; s <= t; ++s) {
+        for (int s = s_begin; s <= t; ++s) {
           const float p = scores[static_cast<std::size_t>(s)] * inv_d;
           const float* vh_ptr =
               v_all.data() + std::size_t(s) * std::size_t(tb.kv_dim) + std::size_t(kvh) * std::size_t(head_dim);
@@ -1974,7 +2077,7 @@ std::vector<float> Drama3Engine::decode_codes_to_pcm_impl(const std::int32_t* co
     std::vector<float> fa(static_cast<std::size_t>(tb.ffn_dim));
     for (int t = 0; t < frames; ++t) {
       float* dst = x_tc.data() + std::size_t(t) * std::size_t(D);
-      rms_norm_vec(dst, ln2_w.data(), normed_tc.data(), D, cfg.rms_norm_eps);
+      rms_norm_vec(dst, ln2_w.data(), normed_tc.data(), D, cfg.wav_tfm_rms_norm_eps);
       backend.matvec_desc(*tb.ffn_gate, normed_tc.data(), fg.data());
       backend.matvec_desc(*tb.ffn_up, normed_tc.data(), fu.data());
       for (int i = 0; i < tb.ffn_dim; ++i) {
@@ -1991,7 +2094,7 @@ std::vector<float> Drama3Engine::decode_codes_to_pcm_impl(const std::int32_t* co
   const std::vector<float> tfm_out_norm = read_vec_f32(*mm.wav_tfm_output_norm);
   for (int t = 0; t < frames; ++t) {
     float* dst = x_tc.data() + std::size_t(t) * std::size_t(D);
-    rms_norm_vec(dst, tfm_out_norm.data(), dst, D, cfg.rms_norm_eps);
+    rms_norm_vec(dst, tfm_out_norm.data(), dst, D, cfg.wav_tfm_rms_norm_eps);
   }
 
   std::vector<float> cur_ct(std::size_t(D) * std::size_t(frames));
@@ -2021,6 +2124,10 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
     throw std::invalid_argument("drama3 e2e: out_wav_path must not be empty");
   }
   reject_output_overwriting_inputs(out_wav_path, {main_path_, mmproj_path_});
+  if (!options.dump_diagnostics_path.empty()) {
+    reject_output_overwriting_inputs(options.dump_diagnostics_path,
+                                     {main_path_, mmproj_path_, out_wav_path});
+  }
 
   if (options.max_frames <= 0 || options.min_frames < 0 || options.min_frames > options.max_frames) {
     throw std::invalid_argument("drama3 e2e: invalid max_frames / min_frames bounds");
@@ -2077,7 +2184,8 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
   const auto t_prefill_end = Clock::now();
 
   // 2. Autoregressively generate acoustic frames: sample semantic+EOS from output.weight,
-  //    predict residuals via persistent 4+9 code tower, and feed back (token_embd[sem] + out_embd[c1]) / sqrt(2).
+  //    predict residuals via persistent 4+9 code tower, and feed back
+  //    (a.gen.code.out_embd[c0] + a.gen.code.embd[1][c1]) / sqrt(2).
   SamplingParams sp;
   sp.seed = options.seed;
   sp.temperature = options.temperature;
@@ -2085,6 +2193,17 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
   sp.top_k = options.top_k;
   sp.repetition_penalty = options.repetition_penalty;
   sp.repetition_window = options.repetition_window;
+
+  SamplingParams ras_sp = sp;
+  ras_sp.top_k = 30;
+  ras_sp.top_p = 0.95f;
+  ras_sp.repetition_penalty = 1.0f;
+
+  SamplingParams res_sp = sp;
+  res_sp.repetition_penalty = 1.0f;
+  if (res_sp.temperature > 0.0f && res_sp.top_k <= 0) {
+    res_sp.top_k = 30;
+  }
 
   SamplerWorkspace ws;
   ws.reserve(std::max(mmproj_schema_.config.code_vocab_size, sem_band + 1));
@@ -2099,6 +2218,31 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
   constexpr float k_inv_sqrt2 = 0.7071067811865475244f;
   bool stopped_by_eos = false;
 
+  const bool record_diag = !options.dump_diagnostics_path.empty();
+  struct TopLogitEntry {
+    int local_idx = 0;
+    std::uint32_t token_id = 0;
+    int semantic_code = -1;
+    float logit = 0.0f;
+  };
+  struct FrameDiag {
+    int frame = 0;
+    int seq_pos = 0;
+    std::uint32_t semantic_code = 0;
+    std::uint32_t token_id = 0;
+    float eos_logit = 0.0f;
+    float picked_logit = 0.0f;
+    bool ras_triggered = false;
+    std::vector<std::int32_t> codes;
+  };
+  std::vector<TopLogitEntry> first_step_top10;
+  float first_step_eos_logit = 0.0f;
+  float eos_stop_logit = 0.0f;
+  std::vector<FrameDiag> frame_diags;
+  if (record_diag) {
+    frame_diags.reserve(static_cast<std::size_t>(options.max_frames));
+  }
+
   const auto t_decode_start = Clock::now();
   for (int t = 0; t < options.max_frames; ++t) {
     const int seq_pos = prompt_len - 1 + t;
@@ -2108,14 +2252,66 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
                                   static_cast<int>(main_schema_.config.eos_token_id), 1,
                                   h_slow.data(), &sem_eos_logits[static_cast<std::size_t>(sem_band)]);
 
-    const std::uint32_t* suppress_ptr = (t < options.min_frames) ? &eos_local_idx : nullptr;
-    const std::size_t suppress_cnt = (t < options.min_frames) ? 1u : 0u;
-    const std::uint32_t picked = sample_logits(
+    const float cur_eos_logit = sem_eos_logits[static_cast<std::size_t>(sem_band)];
+    if (record_diag && t == 0) {
+      first_step_eos_logit = cur_eos_logit;
+      std::vector<int> order(static_cast<std::size_t>(sem_band + 1));
+      for (int i = 0; i <= sem_band; ++i) order[static_cast<std::size_t>(i)] = i;
+      const int k_top = std::min(10, sem_band + 1);
+      std::partial_sort(order.begin(), order.begin() + k_top, order.end(),
+                        [&](int a, int b) {
+                          const float la = sem_eos_logits[static_cast<std::size_t>(a)];
+                          const float lb = sem_eos_logits[static_cast<std::size_t>(b)];
+                          return (la != lb) ? (la > lb) : (a < b);
+                        });
+      first_step_top10.reserve(static_cast<std::size_t>(k_top));
+      for (int i = 0; i < k_top; ++i) {
+        const int idx = order[static_cast<std::size_t>(i)];
+        TopLogitEntry e;
+        e.local_idx = idx;
+        e.logit = sem_eos_logits[static_cast<std::size_t>(idx)];
+        if (idx == sem_band) {
+          e.token_id = main_schema_.config.eos_token_id;
+          e.semantic_code = -1;
+        } else {
+          e.token_id = semantic_token_offset_ + static_cast<std::uint32_t>(idx);
+          e.semantic_code = idx;
+        }
+        first_step_top10.push_back(e);
+      }
+    }
+
+    // Reference Drama 3 never samples semantic code 0 (<|semantic:0|>); also suppress EOS below min_frames.
+    std::array<std::uint32_t, 2> suppress_buf{};
+    std::size_t suppress_cnt = 0;
+    if (sem_band > 1) {
+      suppress_buf[suppress_cnt++] = 0u;
+    }
+    if (t < options.min_frames) {
+      suppress_buf[suppress_cnt++] = eos_local_idx;
+    }
+    std::uint32_t picked = sample_logits(
         sem_eos_logits.data(), sem_band + 1, sp, sem_history.data(), sem_history.size(),
-        static_cast<std::uint64_t>(t), 0ULL, &ws, suppress_ptr, suppress_cnt);
+        static_cast<std::uint64_t>(t), 0ULL, &ws, suppress_buf.data(), suppress_cnt);
+
+    // Repetition-aware sampling (RAS): match llama.cpp drama3_gen_audio_pipeline::sample_main.
+    bool ras_triggered = false;
+    if (options.ras_enabled && sp.temperature > 0.0f && sp.top_k != 1 && picked != eos_local_idx &&
+        !sem_history.empty() && options.repetition_window > 0) {
+      const std::size_t win = std::min(sem_history.size(),
+                                       static_cast<std::size_t>(options.repetition_window));
+      const auto begin_it = sem_history.end() - static_cast<std::ptrdiff_t>(win);
+      if (std::find(begin_it, sem_history.end(), picked) != sem_history.end()) {
+        ras_triggered = true;
+        picked = sample_logits(sem_eos_logits.data(), sem_band + 1, ras_sp, nullptr, 0,
+                               static_cast<std::uint64_t>(t), 1000ULL, &ws, suppress_buf.data(),
+                               suppress_cnt);
+      }
+    }
 
     if (picked == eos_local_idx) {
       stopped_by_eos = true;
+      eos_stop_logit = cur_eos_logit;
       break;
     }
 
@@ -2125,16 +2321,27 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
     std::vector<std::int32_t> row_codes;
     const std::vector<std::int32_t>* prev_codes = frames_codes.empty() ? nullptr : &frames_codes.back();
     predict_residual_codebooks(mmproj_schema_, small_weights_->data, backend, h_slow.data(), c0,
-                               seq_pos, t, prev_codes, sp, ws, tower_state, row_codes);
+                               seq_pos, t, prev_codes, res_sp, ws, tower_state, row_codes);
+    if (record_diag) {
+      FrameDiag fd;
+      fd.frame = t;
+      fd.seq_pos = seq_pos;
+      fd.semantic_code = c0;
+      fd.token_id = semantic_token_offset_ + c0;
+      fd.eos_logit = cur_eos_logit;
+      fd.picked_logit = sem_eos_logits[static_cast<std::size_t>(c0)];
+      fd.ras_triggered = ras_triggered;
+      fd.codes = row_codes;
+      frame_diags.push_back(std::move(fd));
+    }
     frames_codes.push_back(std::move(row_codes));
 
     if (t + 1 < options.max_frames) {
       const auto& last_codes = frames_codes.back();
-      const std::int64_t sem_tok_id =
-          static_cast<std::int64_t>(semantic_token_offset_) + static_cast<std::int64_t>(c0);
-      main_store_.read_tensor_row_fp32("token_embd.weight", sem_tok_id, cur_input.data(),
-                                       static_cast<std::size_t>(H));
-      read_2d_row(*mmproj_schema_.code_out_embd, last_codes[1], res_emb_tmp.data(), H);
+      // Next backbone input: (a.gen.code.out_embd[c0] + a.gen.code.embd[1][c1]) / sqrt(2)
+      // matching llama.cpp tools/mtmd/models/drama3-gen.cpp:200-206.
+      read_2d_row(*mmproj_schema_.code_out_embd, static_cast<int>(c0), cur_input.data(), H);
+      read_slice_2d_row(*mmproj_schema_.code_embd, 1, last_codes[1], res_emb_tmp.data(), H);
       for (int i = 0; i < H; ++i) {
         cur_input[static_cast<std::size_t>(i)] =
             (cur_input[static_cast<std::size_t>(i)] + res_emb_tmp[static_cast<std::size_t>(i)]) *
@@ -2175,6 +2382,80 @@ Drama3SynthResult Drama3Engine::synthesize_wav(std::string_view prompt_text,
   const int ch = mmproj_schema_.config.wav_out_channels;
   write_wav_pcm16(out_wav_path, pcm.data(), pcm.size(), sr, ch);
   const auto t_total_end = Clock::now();
+
+  if (record_diag) {
+    reject_output_overwriting_inputs(options.dump_diagnostics_path,
+                                     {main_path_, mmproj_path_, out_wav_path});
+    const auto& vocab_toks = tokenizer_.vocab_tokens();
+    auto tok_text = [&](std::uint32_t id) -> std::string_view {
+      return (id < vocab_toks.size()) ? std::string_view(vocab_toks[id]) : std::string_view{};
+    };
+    std::ostringstream os;
+    os << std::setprecision(7);
+    os << "{\n";
+    os << "  \"formatted_prompt\": \""
+       << json_escape_diag(tokenizer_.format_text_only_speech_prompt(prompt_text)) << "\",\n";
+    os << "  \"prompt_token_count\": " << prompt_len << ",\n";
+    os << "  \"prompt_token_ids\": [";
+    for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+      if (i > 0u) os << ", ";
+      os << prompt_ids[i];
+    }
+    os << "],\n";
+    os << "  \"prompt_tokens\": [";
+    for (std::size_t i = 0; i < prompt_ids.size(); ++i) {
+      if (i > 0u) os << ", ";
+      os << "\"" << json_escape_diag(tok_text(prompt_ids[i])) << "\"";
+    }
+    os << "],\n";
+    os << "  \"semantic_token_offset\": " << semantic_token_offset_ << ",\n";
+    os << "  \"eos_token_id\": " << main_schema_.config.eos_token_id << ",\n";
+    os << "  \"first_step_eos_logit\": " << first_step_eos_logit << ",\n";
+    os << "  \"first_step_top10\": [\n";
+    for (std::size_t i = 0; i < first_step_top10.size(); ++i) {
+      const auto& e = first_step_top10[i];
+      os << "    {\"rank\": " << (i + 1u) << ", \"token_id\": " << e.token_id
+         << ", \"semantic_code\": " << e.semantic_code << ", \"token\": \""
+         << json_escape_diag(tok_text(e.token_id)) << "\", \"logit\": " << e.logit << "}"
+         << (i + 1u < first_step_top10.size() ? "," : "") << "\n";
+    }
+    os << "  ],\n";
+    os << "  \"frames_generated\": " << T << ",\n";
+    os << "  \"stopped_by_eos\": " << (stopped_by_eos ? "true" : "false") << ",\n";
+    if (stopped_by_eos) {
+      os << "  \"eos_stop_logit\": " << eos_stop_logit << ",\n";
+    }
+    os << "  \"pcm_samples\": " << pcm.size() << ",\n";
+    os << "  \"rms_level\": " << rms << ",\n";
+    os << "  \"frames\": [\n";
+    for (std::size_t i = 0; i < frame_diags.size(); ++i) {
+      const auto& f = frame_diags[i];
+      os << "    {\"frame\": " << f.frame << ", \"seq_pos\": " << f.seq_pos
+         << ", \"semantic_code\": " << f.semantic_code << ", \"token_id\": " << f.token_id
+         << ", \"eos_logit\": " << f.eos_logit << ", \"picked_logit\": " << f.picked_logit
+         << ", \"ras_triggered\": " << (f.ras_triggered ? "true" : "false") << ", \"codes\": [";
+      for (std::size_t c = 0; c < f.codes.size(); ++c) {
+        if (c > 0u) os << ", ";
+        os << f.codes[c];
+      }
+      os << "]}" << (i + 1u < frame_diags.size() ? "," : "") << "\n";
+    }
+    os << "  ]\n";
+    os << "}\n";
+
+    std::ofstream diag_out(options.dump_diagnostics_path, std::ios::binary | std::ios::trunc);
+    if (!diag_out) {
+      throw std::runtime_error("drama3 e2e: cannot open diagnostics output path '" +
+                               options.dump_diagnostics_path.string() + "'");
+    }
+    const std::string payload = os.str();
+    diag_out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    diag_out.close();
+    if (!diag_out) {
+      throw std::runtime_error("drama3 e2e: failed writing diagnostics JSON to '" +
+                               options.dump_diagnostics_path.string() + "'");
+    }
+  }
 
   const Drama3BackendStats bstats = backend.stats();
   const double prefill_ms = elapsed_ms(t_prefill_start, t_prefill_end);
