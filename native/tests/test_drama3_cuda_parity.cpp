@@ -989,7 +989,9 @@ void test_cuda_fish_dac_ops_and_vocoder_parity() {
     }
     gpu->snake_activation(x_gpu.data(), C, T, alpha.data(), beta.data());
     for (std::size_t i = 0; i < x_cpu.size(); ++i) {
-      const float tol = 1e-3f + 1e-5f * std::fabs(x_cpu[i]);
+      // exp(10) = 22026.5 amplifies a 1-ULP expf/sinf phase difference by ~1e-3.
+      const float base_tol = (alpha[i / T] >= 10.0f) ? 5e-3f : 1e-3f;
+      const float tol = base_tol + 1e-5f * std::fabs(x_cpu[i]);
       require(std::fabs(x_cpu[i] - x_gpu[i]) <= tol, "CUDA SnakeBeta snake_activation parity failed");
     }
   }
