@@ -959,8 +959,10 @@ void test_cuda_fish_dac_ops_and_vocoder_parity() {
       alpha[static_cast<std::size_t>(c)] = (c == 0) ? 0.0f : rand_sym(rng, 1.5f);
       beta[static_cast<std::size_t>(c)] = rand_sym(rng, 1.5f);
     }
-    alpha[1] = 15.0f;   // Verify clamp to +10
-    beta[1] = -15.0f;   // Verify clamp to -10
+    alpha[1] = 15.0f;   // Verify alpha clamp to +10 (finite, bounded)
+    beta[1] = 1.0f;
+    alpha[2] = 0.5f;
+    beta[2] = -15.0f;   // Verify beta clamp to -10 (inv_b = exp(10))
 
     // 4a. Linear Snake (beta == nullptr)
     std::vector<float> x_cpu = x_init;
