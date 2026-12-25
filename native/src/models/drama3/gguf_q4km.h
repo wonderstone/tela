@@ -219,10 +219,12 @@ class Drama3WeightStore {
   const TensorDesc& require_tensor(std::string_view name) const;
 
   std::vector<float> read_tensor_fp32(std::string_view name) const;
-  void read_tensor_fp32(const TensorDesc& desc, float* dst, std::size_t dst_elems) const;
+  void read_tensor_fp32(std::string_view name, float* dst, std::size_t dst_elems) const;
+  void read_tensor_fp32(const TensorDesc&, float*, std::size_t) const = delete;
 
   std::vector<std::uint16_t> read_tensor_fp16(std::string_view name) const;
-  void read_tensor_fp16(const TensorDesc& desc, std::uint16_t* dst, std::size_t dst_elems) const;
+  void read_tensor_fp16(std::string_view name, std::uint16_t* dst, std::size_t dst_elems) const;
+  void read_tensor_fp16(const TensorDesc&, std::uint16_t*, std::size_t) const = delete;
 
   // Zero-copy raw byte view for a single expert slice of a packed 3D [E, R, C] or 2D [E, C] tensor.
   ExpertRawSlice find_expert_raw_slice(std::string_view tensor_name, int expert_index) const;
@@ -234,6 +236,7 @@ class Drama3WeightStore {
 
  private:
   void parse_gguf_v3(const std::byte* data, std::size_t size_bytes);
+  void verify_owned_tensor(const TensorDesc& desc) const;
 
   MappedFileView mapped_file_;
   std::vector<std::byte> owned_buffer_;

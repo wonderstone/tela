@@ -17,6 +17,21 @@ namespace {
 constexpr double k_pi = 3.14159265358979323846;
 constexpr float k_snake_alpha_zero_eps = 1e-12f;
 
+std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+    throw std::overflow_error(std::string("fish_dac: size overflow in ") + what);
+  }
+  return a * b;
+}
+
+int checked_add_int(int a, int b, const char* what) {
+  if ((b > 0 && a > std::numeric_limits<int>::max() - b) ||
+      (b < 0 && a < std::numeric_limits<int>::min() - b)) {
+    throw std::overflow_error(std::string("fish_dac: int overflow in ") + what);
+  }
+  return a + b;
+}
+
 std::uint64_t splitmix64(std::uint64_t& state) {
   state += 0x9E3779B97F4A7C15ull;
   std::uint64_t z = state;
@@ -130,10 +145,11 @@ void append_tag(std::vector<std::uint8_t>& out, const char tag[4]) {
   out.insert(out.end(), tag, tag + 4);
 }
 
-void hann_crossfade_into(const float* prev_tail, const float* next_head, int overlap_samples, float* dst) {
-  if (overlap_samples <= 0) return;
+void hann_crossfade_into(const float* prev_tail, const float* next_head, std::size_t overlap_samples,
+                         float* dst) {
+  if (overlap_samples == 0) return;
   const double inv_n = 1.0 / static_cast<double>(overlap_samples);
-  for (int i = 0; i < overlap_samples; ++i) {
+  for (std::size_t i = 0; i < overlap_samples; ++i) {
     const double t = (static_cast<double>(i) + 0.5) * inv_n;
     const double w_in = 0.5 * (1.0 - std::cos(k_pi * t));
     const double w_out = 1.0 - w_in;
@@ -143,6 +159,16 @@ void hann_crossfade_into(const float* prev_tail, const float* next_head, int ove
 }
 
 }  // namespace
+
+void FishDacConfig::apply_contract(const Drama3CodecContract& contract) {
+  contract.validate();
+  sample_rate_hz = contract.sample_rate_hz;
+  num_codebooks = contract.num_codebooks;
+  codebook_size = contract.residual_codebook_size;
+  semantic_codebook_size =
+      (contract.semantic_codebook_size == contract.residual_codebook_size) ? 0
+                                                                           : contract.semantic_codebook_size;
+}
 
 int FishDacConfig::hop_length() const {
   if (upsample_rates.empty()) {
@@ -163,6 +189,9 @@ void FishDacConfig::validate() const {
   if (sample_rate_hz <= 0) throw std::invalid_argument("fish_dac: sample_rate_hz must be positive");
   if (num_codebooks <= 0) throw std::invalid_argument("fish_dac: num_codebooks must be positive");
   if (codebook_size <= 0) throw std::invalid_argument("fish_dac: codebook_size must be positive");
+  if (semantic_codebook_size < 0) {
+    throw std::invalid_argument("fish_dac: semantic_codebook_size must be non-negative");
+  }
   if (codebook_dim <= 0) throw std::invalid_argument("fish_dac: codebook_dim must be positive");
   if (latent_dim <= 0) throw std::invalid_argument("fish_dac: latent_dim must be positive");
   if (decoder_dim <= 0) throw std::invalid_argument("fish_dac: decoder_dim must be positive");
@@ -188,7 +217,8 @@ void FishDacWeights::validate() const {
   }
   for (int q = 0; q < config.num_codebooks; ++q) {
     const auto& cb = codebooks[static_cast<std::size_t>(q)];
-    if (cb.codebook_size != config.codebook_size || cb.codebook_dim != config.codebook_dim ||
+    const int expected_cb_size = config.codebook_size_for(q);
+    if (cb.codebook_size != expected_cb_size || cb.codebook_dim != config.codebook_dim ||
         cb.latent_dim != config.latent_dim) {
       throw std::invalid_argument("fish_dac: codebook dimensions mismatch at index " + std::to_string(q));
     }
@@ -240,7 +270,7 @@ void FishDacWeights::validate() const {
 void ChunkDecodeConfig::validate() const {
   if (chunk_frames <= 0) throw std::invalid_argument("fish_dac: chunk_frames must be positive");
   if (overlap_frames < 0) throw std::invalid_argument("fish_dac: overlap_frames must be non-negative");
-  if (2 * overlap_frames > chunk_frames) {
+  if (overlap_frames > chunk_frames / 2) {
     throw std::invalid_argument("fish_dac: chunk_frames must be >= 2 * overlap_frames");
   }
 }
@@ -279,17 +309,40 @@ void set_weight_norm(ConvTranspose1dLayer& layer, const float* weight_g, const f
 }
 
 int conv1d_out_frames(int in_frames, const Conv1dLayer& layer) {
-  if (in_frames <= 0 || layer.stride <= 0 || layer.kernel_size <= 0 || layer.dilation <= 0) return 0;
-  const int num = in_frames + layer.left_pad + layer.right_pad - layer.dilation * (layer.kernel_size - 1) - 1;
+  if (in_frames <= 0 || layer.stride <= 0 || layer.kernel_size <= 0 || layer.dilation <= 0 ||
+      layer.left_pad < 0 || layer.right_pad < 0) {
+    return 0;
+  }
+  const std::int64_t padded = static_cast<std::int64_t>(in_frames) +
+                              static_cast<std::int64_t>(layer.left_pad) +
+                              static_cast<std::int64_t>(layer.right_pad);
+  const std::int64_t eff_k = static_cast<std::int64_t>(layer.dilation) *
+                             static_cast<std::int64_t>(layer.kernel_size - 1);
+  const std::int64_t num = padded - eff_k - 1;
   if (num < 0) return 0;
-  return num / layer.stride + 1;
+  const std::int64_t out = num / static_cast<std::int64_t>(layer.stride) + 1;
+  if (out > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+    throw std::overflow_error("fish_dac: conv1d output frames overflow");
+  }
+  return static_cast<int>(out);
 }
 
 int conv_transpose1d_out_frames(int in_frames, const ConvTranspose1dLayer& layer) {
-  if (in_frames <= 0 || layer.stride <= 0 || layer.kernel_size <= 0) return 0;
-  const int out = (in_frames - 1) * layer.stride - layer.left_pad - layer.right_pad +
-                  layer.kernel_size + layer.out_pad;
-  return std::max(0, out);
+  if (in_frames <= 0 || layer.stride <= 0 || layer.kernel_size <= 0 ||
+      layer.left_pad < 0 || layer.right_pad < 0 || layer.out_pad < 0) {
+    return 0;
+  }
+  const std::int64_t out =
+      static_cast<std::int64_t>(in_frames - 1) * static_cast<std::int64_t>(layer.stride) -
+      static_cast<std::int64_t>(layer.left_pad) -
+      static_cast<std::int64_t>(layer.right_pad) +
+      static_cast<std::int64_t>(layer.kernel_size) +
+      static_cast<std::int64_t>(layer.out_pad);
+  if (out <= 0) return 0;
+  if (out > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+    throw std::overflow_error("fish_dac: conv_transpose1d output frames overflow");
+  }
+  return static_cast<int>(out);
 }
 
 void rvq_lookup_sum_cpu(const std::vector<RvqCodebook>& codebooks, const std::int32_t* codes_qt,
@@ -366,14 +419,17 @@ void conv1d_cpu(const float* x_ct, int in_frames, const Conv1dLayer& layer, floa
                         std::size_t(oc) * std::size_t(layer.in_channels) * std::size_t(layer.kernel_size);
     for (int to = 0; to < out_frames; ++to) {
       double acc = static_cast<double>(b);
-      const int base_t = to * layer.stride - layer.left_pad;
+      const std::int64_t base_t =
+          static_cast<std::int64_t>(to) * static_cast<std::int64_t>(layer.stride) -
+          static_cast<std::int64_t>(layer.left_pad);
       for (int ic = 0; ic < layer.in_channels; ++ic) {
         const float* x_row = x_ct + std::size_t(ic) * std::size_t(in_frames);
         const float* w_row = w_oc + std::size_t(ic) * std::size_t(layer.kernel_size);
         for (int k = 0; k < layer.kernel_size; ++k) {
-          const int ti = base_t + k * layer.dilation;
-          if (ti >= 0 && ti < in_frames) {
-            acc += static_cast<double>(x_row[ti]) * static_cast<double>(w_row[k]);
+          const std::int64_t ti =
+              base_t + static_cast<std::int64_t>(k) * static_cast<std::int64_t>(layer.dilation);
+          if (ti >= 0 && ti < static_cast<std::int64_t>(in_frames)) {
+            acc += static_cast<double>(x_row[static_cast<std::size_t>(ti)]) * static_cast<double>(w_row[k]);
           }
         }
       }
@@ -392,21 +448,24 @@ void conv_transpose1d_cpu(const float* x_ct, int in_frames, const ConvTranspose1
     const float b = has_bias ? layer.bias[static_cast<std::size_t>(oc)] : 0.0f;
     float* dst = out_ct + std::size_t(oc) * std::size_t(out_frames);
     for (int to = 0; to < out_frames; ++to) {
-      const int t_raw = to + layer.left_pad;
+      const std::int64_t t_raw =
+          static_cast<std::int64_t>(to) + static_cast<std::int64_t>(layer.left_pad);
       double acc = static_cast<double>(b);
-      const int k0 = (t_raw >= 0) ? (t_raw % layer.stride)
-                                  : ((t_raw % layer.stride) + layer.stride) % layer.stride;
+      const std::int64_t stride64 = static_cast<std::int64_t>(layer.stride);
+      const int k0 = static_cast<int>((t_raw >= 0) ? (t_raw % stride64)
+                                                   : ((t_raw % stride64) + stride64) % stride64);
       for (int k = k0; k < layer.kernel_size; k += layer.stride) {
-        const int diff = t_raw - k;
+        const std::int64_t diff = t_raw - static_cast<std::int64_t>(k);
         if (diff < 0) continue;
-        const int ti = diff / layer.stride;
-        if (ti >= in_frames) continue;
+        const std::int64_t ti = diff / stride64;
+        if (ti >= static_cast<std::int64_t>(in_frames)) continue;
         for (int ic = 0; ic < layer.in_channels; ++ic) {
           const std::size_t w_idx =
               (std::size_t(ic) * std::size_t(layer.out_channels) + std::size_t(oc)) *
                   std::size_t(layer.kernel_size) +
               std::size_t(k);
-          acc += static_cast<double>(x_ct[std::size_t(ic) * std::size_t(in_frames) + ti]) *
+          acc += static_cast<double>(
+                     x_ct[std::size_t(ic) * std::size_t(in_frames) + static_cast<std::size_t>(ti)]) *
                  static_cast<double>(layer.weight[w_idx]);
         }
       }
@@ -437,10 +496,13 @@ FishDacWeights make_initialized_weights(const FishDacConfig& config, std::uint64
   w.codebooks.resize(static_cast<std::size_t>(config.num_codebooks));
   for (int q = 0; q < config.num_codebooks; ++q) {
     auto& cb = w.codebooks[static_cast<std::size_t>(q)];
-    cb.codebook_size = config.codebook_size;
+    const int cb_size = config.codebook_size_for(q);
+    cb.codebook_size = cb_size;
     cb.codebook_dim = config.codebook_dim;
     cb.latent_dim = config.latent_dim;
-    cb.embeddings.resize(std::size_t(config.codebook_size) * std::size_t(config.codebook_dim));
+    cb.embeddings.resize(checked_mul_size(static_cast<std::size_t>(cb_size),
+                                          static_cast<std::size_t>(config.codebook_dim),
+                                          "codebook embeddings"));
     for (float& e : cb.embeddings) e = uniform_sym(rng, 0.5f);
     if (config.codebook_dim != config.latent_dim) {
       cb.out_proj_weight.resize(std::size_t(config.latent_dim) * std::size_t(config.codebook_dim));
@@ -526,7 +588,9 @@ std::vector<float> FishDacDecoder::decode_latents_cpu(const float* latents_ct, i
   }
 
   int cur_frames = conv1d_out_frames(frames, weights_.in_conv);
-  std::vector<float> cur(std::size_t(weights_.in_conv.out_channels) * std::size_t(cur_frames));
+  if (cur_frames <= 0) throw std::runtime_error("fish_dac: in_conv produced empty output");
+  std::vector<float> cur(checked_mul_size(static_cast<std::size_t>(weights_.in_conv.out_channels),
+                                          static_cast<std::size_t>(cur_frames), "in_conv output"));
   conv1d_cpu(latents_ct, frames, weights_.in_conv, cur.data());
 
   std::vector<float> next;
@@ -536,18 +600,23 @@ std::vector<float> FishDacDecoder::decode_latents_cpu(const float* latents_ct, i
   for (const auto& blk : weights_.blocks) {
     snake1d_inplace_cpu(cur.data(), blk.snake, cur_frames);
     const int up_frames = conv_transpose1d_out_frames(cur_frames, blk.up_conv);
-    next.resize(std::size_t(blk.up_conv.out_channels) * std::size_t(up_frames));
+    if (up_frames <= 0) throw std::runtime_error("fish_dac: up_conv produced empty output");
+    next.resize(checked_mul_size(static_cast<std::size_t>(blk.up_conv.out_channels),
+                                 static_cast<std::size_t>(up_frames), "up_conv output"));
     conv_transpose1d_cpu(cur.data(), cur_frames, blk.up_conv, next.data());
     cur.swap(next);
     cur_frames = up_frames;
 
     for (const auto& ru : blk.res_units) {
-      const std::size_t elems = std::size_t(ru.conv1.in_channels) * std::size_t(cur_frames);
+      const std::size_t elems = checked_mul_size(static_cast<std::size_t>(ru.conv1.in_channels),
+                                                 static_cast<std::size_t>(cur_frames), "res_unit elems");
       res_a.assign(cur.begin(), cur.begin() + static_cast<std::ptrdiff_t>(elems));
       snake1d_inplace_cpu(res_a.data(), ru.snake1, cur_frames);
 
       const int mid_frames = conv1d_out_frames(cur_frames, ru.conv1);
-      res_b.resize(std::size_t(ru.conv1.out_channels) * std::size_t(mid_frames));
+      if (mid_frames <= 0) throw std::runtime_error("fish_dac: residual conv1 produced empty output");
+      res_b.resize(checked_mul_size(static_cast<std::size_t>(ru.conv1.out_channels),
+                                    static_cast<std::size_t>(mid_frames), "res_unit conv1 output"));
       conv1d_cpu(res_a.data(), cur_frames, ru.conv1, res_b.data());
       snake1d_inplace_cpu(res_b.data(), ru.snake2, mid_frames);
 
@@ -555,7 +624,8 @@ std::vector<float> FishDacDecoder::decode_latents_cpu(const float* latents_ct, i
       if (end_frames != cur_frames) {
         throw std::runtime_error("fish_dac: residual unit length mismatch");
       }
-      res_a.resize(std::size_t(ru.conv2.out_channels) * std::size_t(end_frames));
+      res_a.resize(checked_mul_size(static_cast<std::size_t>(ru.conv2.out_channels),
+                                    static_cast<std::size_t>(end_frames), "res_unit conv2 output"));
       conv1d_cpu(res_b.data(), mid_frames, ru.conv2, res_a.data());
       add_residual_inplace_cpu(cur.data(), res_a.data(), elems);
     }
@@ -563,7 +633,9 @@ std::vector<float> FishDacDecoder::decode_latents_cpu(const float* latents_ct, i
 
   snake1d_inplace_cpu(cur.data(), weights_.final_snake, cur_frames);
   const int final_frames = conv1d_out_frames(cur_frames, weights_.final_conv);
-  std::vector<float> audio(std::size_t(weights_.final_conv.out_channels) * std::size_t(final_frames));
+  if (final_frames <= 0) throw std::runtime_error("fish_dac: final_conv produced empty output");
+  std::vector<float> audio(checked_mul_size(static_cast<std::size_t>(weights_.final_conv.out_channels),
+                                            static_cast<std::size_t>(final_frames), "final_conv output"));
   conv1d_cpu(cur.data(), cur_frames, weights_.final_conv, audio.data());
   tanh_inplace_cpu(audio.data(), audio.size());
   return audio;
@@ -573,7 +645,8 @@ std::vector<float> FishDacDecoder::decode_cpu(const std::int32_t* codes_qt, int 
   if (!codes_qt || frames <= 0) {
     throw std::invalid_argument("fish_dac: invalid codes input");
   }
-  std::vector<float> latents(std::size_t(weights_.config.latent_dim) * std::size_t(frames));
+  std::vector<float> latents(checked_mul_size(static_cast<std::size_t>(weights_.config.latent_dim),
+                                              static_cast<std::size_t>(frames), "decode_cpu latents"));
   rvq_lookup_sum_cpu(weights_.codebooks, codes_qt, weights_.config.num_codebooks, frames, latents.data());
   return decode_latents_cpu(latents.data(), frames);
 }
@@ -591,9 +664,16 @@ std::vector<float> FishDacDecoder::decode_chunked_cpu(const std::int32_t* codes_
   const int q_count = weights_.config.num_codebooks;
   const int out_c = weights_.config.out_channels;
   const int step = chunk_cfg.chunk_frames - chunk_cfg.overlap_frames;
-  const std::size_t total_samples = std::size_t(frames) * std::size_t(hop_length_);
-  std::vector<float> out(std::size_t(out_c) * total_samples, 0.0f);
-  std::vector<std::int32_t> chunk_codes(std::size_t(q_count) * std::size_t(chunk_cfg.chunk_frames));
+  const std::size_t total_samples = checked_mul_size(static_cast<std::size_t>(frames),
+                                                     static_cast<std::size_t>(hop_length_),
+                                                     "decode_chunked_cpu total_samples");
+  const std::size_t total_out_elems = checked_mul_size(static_cast<std::size_t>(out_c),
+                                                       total_samples,
+                                                       "decode_chunked_cpu total_out_elems");
+  std::vector<float> out(total_out_elems, 0.0f);
+  std::vector<std::int32_t> chunk_codes(checked_mul_size(static_cast<std::size_t>(q_count),
+                                                         static_cast<std::size_t>(chunk_cfg.chunk_frames),
+                                                         "decode_chunked_cpu chunk_codes"));
 
   int prev_end = 0;
   for (int start = 0; start < frames; start += step) {
@@ -605,14 +685,31 @@ std::vector<float> FishDacDecoder::decode_chunked_cpu(const std::int32_t* codes_
     }
 
     const std::vector<float> chunk_audio = decode_cpu(chunk_codes.data(), win_frames);
-    const int win_samples = win_frames * hop_length_;
+    const std::size_t win_samples = checked_mul_size(static_cast<std::size_t>(win_frames),
+                                                     static_cast<std::size_t>(hop_length_),
+                                                     "decode_chunked_cpu win_samples");
+    const std::size_t expected_chunk_elems = checked_mul_size(static_cast<std::size_t>(out_c),
+                                                              win_samples,
+                                                              "decode_chunked_cpu chunk_elems");
+    if (chunk_audio.size() != expected_chunk_elems) {
+      throw std::runtime_error(
+          "fish_dac: decoded chunk PCM length mismatch with win_frames * hop_length");
+    }
     const int ov_frames = (prev_end > start) ? std::min(prev_end, end) - start : 0;
-    const int ov_samples = ov_frames * hop_length_;
-    const std::size_t dst_off = std::size_t(start) * std::size_t(hop_length_);
+    const std::size_t ov_samples = checked_mul_size(static_cast<std::size_t>(ov_frames),
+                                                    static_cast<std::size_t>(hop_length_),
+                                                    "decode_chunked_cpu ov_samples");
+    const std::size_t dst_off = checked_mul_size(static_cast<std::size_t>(start),
+                                                 static_cast<std::size_t>(hop_length_),
+                                                 "decode_chunked_cpu dst_off");
+    if (ov_samples > win_samples || dst_off > total_samples ||
+        win_samples > total_samples - dst_off) {
+      throw std::runtime_error("fish_dac: chunk overlap-add range out of output bounds");
+    }
 
     for (int c = 0; c < out_c; ++c) {
       float* dst_ch = out.data() + std::size_t(c) * total_samples + dst_off;
-      const float* src_ch = chunk_audio.data() + std::size_t(c) * std::size_t(win_samples);
+      const float* src_ch = chunk_audio.data() + std::size_t(c) * win_samples;
       if (ov_samples > 0) {
         hann_crossfade_into(dst_ch, src_ch, ov_samples, dst_ch);
       }
@@ -636,12 +733,20 @@ OverlapAddStream::OverlapAddStream(const FishDacDecoder& decoder, const ChunkDec
   if (decoder.config().out_channels != 1) {
     throw std::invalid_argument("fish_dac: OverlapAddStream requires mono decoder (out_channels == 1)");
   }
+  (void)checked_mul_size(static_cast<std::size_t>(chunk_cfg_.chunk_frames),
+                         static_cast<std::size_t>(hop_length_),
+                         "OverlapAddStream chunk_samples");
+  (void)checked_mul_size(static_cast<std::size_t>(chunk_cfg_.overlap_frames),
+                         static_cast<std::size_t>(hop_length_),
+                         "OverlapAddStream ov_samples");
 }
 
 void OverlapAddStream::append_codes(const std::int32_t* codes_qt, int frames) {
   if (frames == 0) return;
-  const int new_total = buffered_frames_ + frames;
-  std::vector<std::int32_t> merged(std::size_t(num_codebooks_) * std::size_t(new_total));
+  const int new_total = checked_add_int(buffered_frames_, frames, "OverlapAddStream buffered_frames");
+  std::vector<std::int32_t> merged(checked_mul_size(static_cast<std::size_t>(num_codebooks_),
+                                                    static_cast<std::size_t>(new_total),
+                                                    "OverlapAddStream pending_codes"));
   for (int q = 0; q < num_codebooks_; ++q) {
     std::int32_t* dst = merged.data() + std::size_t(q) * std::size_t(new_total);
     if (buffered_frames_ > 0) {
@@ -661,7 +766,9 @@ void OverlapAddStream::drop_front_frames(int count) {
     buffered_frames_ = 0;
     return;
   }
-  std::vector<std::int32_t> next(std::size_t(num_codebooks_) * std::size_t(remain));
+  std::vector<std::int32_t> next(checked_mul_size(static_cast<std::size_t>(num_codebooks_),
+                                                  static_cast<std::size_t>(remain),
+                                                  "OverlapAddStream drop_front_frames"));
   for (int q = 0; q < num_codebooks_; ++q) {
     std::copy_n(pending_codes_qt_.data() + std::size_t(q) * std::size_t(buffered_frames_) + count,
                 remain, next.data() + std::size_t(q) * std::size_t(remain));
@@ -679,11 +786,17 @@ std::vector<float> OverlapAddStream::push_codes(const std::int32_t* codes_qt, in
   const int chunk_f = chunk_cfg_.chunk_frames;
   const int ov_f = chunk_cfg_.overlap_frames;
   const int step_f = chunk_f - ov_f;
-  const int ov_samples = ov_f * hop_length_;
-  const int chunk_samples = chunk_f * hop_length_;
+  const std::size_t ov_samples = checked_mul_size(static_cast<std::size_t>(ov_f),
+                                                  static_cast<std::size_t>(hop_length_),
+                                                  "OverlapAddStream push ov_samples");
+  const std::size_t chunk_samples = checked_mul_size(static_cast<std::size_t>(chunk_f),
+                                                     static_cast<std::size_t>(hop_length_),
+                                                     "OverlapAddStream push chunk_samples");
 
   std::vector<float> emitted;
-  std::vector<std::int32_t> win_codes(std::size_t(num_codebooks_) * std::size_t(chunk_f));
+  std::vector<std::int32_t> win_codes(checked_mul_size(static_cast<std::size_t>(num_codebooks_),
+                                                       static_cast<std::size_t>(chunk_f),
+                                                       "OverlapAddStream win_codes"));
 
   while (buffered_frames_ >= chunk_f) {
     for (int q = 0; q < num_codebooks_; ++q) {
@@ -691,21 +804,29 @@ std::vector<float> OverlapAddStream::push_codes(const std::int32_t* codes_qt, in
                   chunk_f, win_codes.data() + std::size_t(q) * std::size_t(chunk_f));
     }
     const std::vector<float> wav = decoder_->decode_cpu(win_codes.data(), chunk_f);
+    if (wav.size() != chunk_samples) {
+      throw std::runtime_error(
+          "fish_dac: OverlapAddStream decoded chunk PCM length mismatch with chunk_frames * hop_length");
+    }
 
-    const int emit_end = chunk_samples - ov_samples;
+    const std::size_t emit_end = chunk_samples - ov_samples;
     if (has_prev_tail_ && ov_samples > 0) {
+      if (prev_tail_pcm_.size() != ov_samples || ov_samples > emit_end) {
+        throw std::runtime_error("fish_dac: OverlapAddStream invalid overlap crossfade range");
+      }
       const std::size_t base = emitted.size();
-      emitted.resize(base + static_cast<std::size_t>(ov_samples));
+      emitted.resize(base + ov_samples);
       hann_crossfade_into(prev_tail_pcm_.data(), wav.data(), ov_samples, emitted.data() + base);
       if (emit_end > ov_samples) {
-        emitted.insert(emitted.end(), wav.begin() + ov_samples, wav.begin() + emit_end);
+        emitted.insert(emitted.end(), wav.begin() + static_cast<std::ptrdiff_t>(ov_samples),
+                       wav.begin() + static_cast<std::ptrdiff_t>(emit_end));
       }
     } else {
-      emitted.insert(emitted.end(), wav.begin(), wav.begin() + emit_end);
+      emitted.insert(emitted.end(), wav.begin(), wav.begin() + static_cast<std::ptrdiff_t>(emit_end));
     }
 
     if (ov_samples > 0) {
-      prev_tail_pcm_.assign(wav.begin() + emit_end, wav.end());
+      prev_tail_pcm_.assign(wav.begin() + static_cast<std::ptrdiff_t>(emit_end), wav.end());
       has_prev_tail_ = true;
     } else {
       prev_tail_pcm_.clear();
@@ -719,7 +840,9 @@ std::vector<float> OverlapAddStream::push_codes(const std::int32_t* codes_qt, in
 std::vector<float> OverlapAddStream::flush() {
   std::vector<float> emitted;
   const int ov_f = chunk_cfg_.overlap_frames;
-  const int ov_samples = ov_f * hop_length_;
+  const std::size_t ov_samples = checked_mul_size(static_cast<std::size_t>(ov_f),
+                                                  static_cast<std::size_t>(hop_length_),
+                                                  "OverlapAddStream flush ov_samples");
 
   if (!has_prev_tail_) {
     if (buffered_frames_ > 0) {
@@ -728,10 +851,18 @@ std::vector<float> OverlapAddStream::flush() {
   } else if (buffered_frames_ <= ov_f) {
     emitted = prev_tail_pcm_;
   } else {
+    const std::size_t expected_samples = checked_mul_size(static_cast<std::size_t>(buffered_frames_),
+                                                          static_cast<std::size_t>(hop_length_),
+                                                          "OverlapAddStream flush expected_samples");
     const std::vector<float> wav = decoder_->decode_cpu(pending_codes_qt_.data(), buffered_frames_);
-    emitted.resize(static_cast<std::size_t>(ov_samples));
+    if (wav.size() != expected_samples || wav.size() < ov_samples ||
+        prev_tail_pcm_.size() != ov_samples) {
+      throw std::runtime_error(
+          "fish_dac: OverlapAddStream flush decoded PCM length shorter than overlap range");
+    }
+    emitted.resize(ov_samples);
     hann_crossfade_into(prev_tail_pcm_.data(), wav.data(), ov_samples, emitted.data());
-    emitted.insert(emitted.end(), wav.begin() + ov_samples, wav.end());
+    emitted.insert(emitted.end(), wav.begin() + static_cast<std::ptrdiff_t>(ov_samples), wav.end());
   }
 
   reset();

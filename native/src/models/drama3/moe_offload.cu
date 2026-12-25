@@ -2,7 +2,6 @@
 
 #if defined(TELA_HAS_CUDA) || defined(__CUDACC__)
 
-#include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/os.h"
@@ -17,8 +16,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace h3::drama3 {
@@ -30,6 +31,53 @@ constexpr int k_warp_size = 32;
 inline cudaStream_t as_cuda_stream(StreamHandle h) noexcept {
   return static_cast<cudaStream_t>(h);
 }
+
+std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+    throw std::overflow_error(std::string("drama3 cuda: size overflow in ") + what);
+  }
+  return a * b;
+}
+
+std::size_t checked_add_size(std::size_t a, std::size_t b, const char* what) {
+  if (b > std::numeric_limits<std::size_t>::max() - a) {
+    throw std::overflow_error(std::string("drama3 cuda: size overflow in ") + what);
+  }
+  return a + b;
+}
+
+// C++17 RAII device buffer wrapper (avoids C++20 std::span in core/arena.h).
+class DeviceBuffer {
+ public:
+  DeviceBuffer() = default;
+  ~DeviceBuffer() noexcept { release(); }
+  DeviceBuffer(const DeviceBuffer&) = delete;
+  DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+
+  void release() noexcept {
+    if (base_ != nullptr) {
+      cudaFree(base_);  // perf-lint-ok: cold-path buffer release/teardown
+      base_ = nullptr;
+      capacity_ = 0;
+    }
+  }
+
+  void resize(std::size_t bytes) {
+    if (bytes <= capacity_) return;
+    release();
+    void* fresh = nullptr;
+    CUDA_CHECK(cudaMalloc(&fresh, bytes));  // perf-lint-ok: cold-path buffer init/grow
+    base_ = static_cast<std::byte*>(fresh);
+    capacity_ = bytes;
+  }
+
+  std::byte* at(std::size_t offset) const noexcept { return base_ + offset; }
+  std::size_t capacity() const noexcept { return capacity_; }
+
+ private:
+  std::byte* base_ = nullptr;
+  std::size_t capacity_ = 0;
+};
 
 inline int blocks_for(std::size_t n, int threads = 256) noexcept {
   return static_cast<int>((n + static_cast<std::size_t>(threads) - 1) /
@@ -61,6 +109,8 @@ __global__ void router_softmax_topk_kernel(const float* __restrict__ logits, int
 
   __shared__ float s_probs[k_max_experts];
   __shared__ float s_warp[8];
+  __shared__ float s_max;
+  __shared__ float s_sum;
 
   const float* row = logits + static_cast<std::size_t>(tok) * static_cast<std::size_t>(num_experts);
   const int tid = threadIdx.x;
@@ -80,10 +130,10 @@ __global__ void router_softmax_topk_kernel(const float* __restrict__ logits, int
   if (warp == 0) {
     float bmax = (lane < 8) ? s_warp[lane] : -INFINITY;
     bmax = warp_reduce_max(bmax);
-    if (lane == 0) s_warp[0] = bmax;
+    if (lane == 0) s_max = bmax;
   }
   __syncthreads();
-  const float max_val = s_warp[0];
+  const float max_val = s_max;
 
   float local_sum = 0.0f;
   for (int e = tid; e < num_experts; e += blockDim.x) {
@@ -98,11 +148,11 @@ __global__ void router_softmax_topk_kernel(const float* __restrict__ logits, int
   if (warp == 0) {
     float bsum = (lane < 8) ? s_warp[lane] : 0.0f;
     bsum = warp_reduce_sum(bsum);
-    if (lane == 0) s_warp[0] = bsum;
+    if (lane == 0) s_sum = bsum;
   }
   __syncthreads();
 
-  const float sum_exp = s_warp[0];
+  const float sum_exp = s_sum;
   const float inv_sum = (sum_exp > 0.0f && isfinite(sum_exp)) ? (1.0f / sum_exp) : 0.0f;
   const float uniform = 1.0f / static_cast<float>(num_experts);
   for (int e = tid; e < num_experts; e += blockDim.x) {
@@ -260,7 +310,10 @@ struct CudaCacheStateImpl {
   int staging_slots = 2;
   int staging_cursor = 0;
 
-  Arena vram_arena;
+  bool stream_bound = false;
+  cudaStream_t bound_compute_stream = nullptr;
+
+  DeviceBuffer vram_buffer;
   std::unique_ptr<Pinned> host_backing;
   std::unique_ptr<Pinned> staging_ring;
   std::size_t host_backing_cap_bytes = 0;
@@ -272,7 +325,20 @@ struct CudaCacheStateImpl {
   std::vector<std::uint8_t> slot_ever_freed;
   std::vector<std::uint8_t> staging_in_flight;
 
+  void bind_or_check_stream(cudaStream_t cu_stream) {
+    if (!stream_bound) {
+      bound_compute_stream = cu_stream;
+      stream_bound = true;
+    } else if (bound_compute_stream != cu_stream) {
+      throw std::invalid_argument(
+          "drama3::ExpertCache: cross-stream reuse is not supported; bind cache to one CUDA compute stream");
+    }
+  }
+
   ~CudaCacheStateImpl() {
+    if (stream_bound) {
+      gpu::drain_teardown(bound_compute_stream);
+    }
     gpu::drain_teardown(copy_stream);
     for (cudaEvent_t ev : copied_events) {
       if (ev != nullptr) cudaEventDestroy(ev);
@@ -294,7 +360,10 @@ struct CudaEngineWorkspaceImpl {
   int top_k = 0;
   int max_tokens_alloc = 0;
 
-  Arena scratch_arena;
+  bool stream_bound = false;
+  cudaStream_t bound_stream = nullptr;
+
+  DeviceBuffer scratch_buffer;
   std::int32_t* d_route_ids = nullptr;
   float* d_route_weights = nullptr;
   std::int32_t* d_group_tokens = nullptr;
@@ -313,56 +382,117 @@ struct CudaEngineWorkspaceImpl {
   std::vector<float> h_dequant_tmp;
   std::vector<std::byte> h_quant_tmp;
 
-  void ensure_tokens(int num_tokens) {
-    if (num_tokens <= max_tokens_alloc) return;
-    max_tokens_alloc = std::max(num_tokens, 64);
+  ~CudaEngineWorkspaceImpl() {
+    if (stream_bound) {
+      gpu::drain_teardown(bound_stream);
+    }
+  }
 
-    const std::size_t assign =
-        static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(top_k);
-    const std::size_t mat_elems =
-        static_cast<std::size_t>(hidden_dim) * static_cast<std::size_t>(inter_dim);
-    dequant_elems = mat_elems;
+  void bind_or_check_stream(cudaStream_t cu_stream) {
+    if (!stream_bound) {
+      bound_stream = cu_stream;
+      stream_bound = true;
+    } else if (bound_stream != cu_stream) {
+      throw std::invalid_argument(
+          "drama3::MoeOffloadEngine: cross-stream reuse is not supported; bind engine to one CUDA compute stream");
+    }
+  }
+
+  void invalidate_device_ptrs() noexcept {
+    max_tokens_alloc = 0;
+    dequant_elems = 0;
+    d_route_ids = nullptr;
+    d_route_weights = nullptr;
+    d_group_tokens = nullptr;
+    d_group_weights = nullptr;
+    d_grouped_in = nullptr;
+    d_gate = nullptr;
+    d_up = nullptr;
+    d_grouped_out = nullptr;
+    d_dequant = nullptr;
+  }
+
+  void ensure_tokens(int num_tokens, cudaStream_t cu_stream) {
+    if (num_tokens <= max_tokens_alloc && scratch_buffer.capacity() > 0 && d_route_ids != nullptr) {
+      return;
+    }
+    const int new_cap = std::max(num_tokens, 64);
+
+    const std::size_t assign = checked_mul_size(static_cast<std::size_t>(new_cap),
+                                                static_cast<std::size_t>(top_k),
+                                                "ensure_tokens assign");
+    const std::size_t mat_elems = checked_mul_size(static_cast<std::size_t>(hidden_dim),
+                                                   static_cast<std::size_t>(inter_dim),
+                                                   "ensure_tokens mat_elems");
+    const std::size_t tok_h_elems = checked_mul_size(static_cast<std::size_t>(new_cap),
+                                                     static_cast<std::size_t>(hidden_dim),
+                                                     "ensure_tokens tok_h_elems");
+    const std::size_t tok_i_elems = checked_mul_size(static_cast<std::size_t>(new_cap),
+                                                     static_cast<std::size_t>(inter_dim),
+                                                     "ensure_tokens tok_i_elems");
 
     std::size_t total = 0;
     auto bump_size = [&](std::size_t bytes) {
-      total = align_up_bytes(total, k_slot_align_bytes) + bytes;
+      total = checked_add_size(checked_align_up_bytes(total, k_slot_align_bytes), bytes,
+                               "ensure_tokens bump_size");
     };
-    bump_size(assign * sizeof(std::int32_t));
-    bump_size(assign * sizeof(float));
-    bump_size(assign * sizeof(std::int32_t));
-    bump_size(assign * sizeof(float));
-    bump_size(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(hidden_dim) *
-              sizeof(float));
-    bump_size(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(inter_dim) *
-              sizeof(float));
-    bump_size(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(inter_dim) *
-              sizeof(float));
-    bump_size(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(hidden_dim) *
-              sizeof(float));
-    bump_size(dequant_elems * sizeof(float));
-    total = align_up_bytes(total, k_slot_align_bytes);
+    bump_size(checked_mul_size(assign, sizeof(std::int32_t), "d_route_ids"));
+    bump_size(checked_mul_size(assign, sizeof(float), "d_route_weights"));
+    bump_size(checked_mul_size(assign, sizeof(std::int32_t), "d_group_tokens"));
+    bump_size(checked_mul_size(assign, sizeof(float), "d_group_weights"));
+    bump_size(checked_mul_size(tok_h_elems, sizeof(float), "d_grouped_in"));
+    bump_size(checked_mul_size(tok_i_elems, sizeof(float), "d_gate"));
+    bump_size(checked_mul_size(tok_i_elems, sizeof(float), "d_up"));
+    bump_size(checked_mul_size(tok_h_elems, sizeof(float), "d_grouped_out"));
+    bump_size(checked_mul_size(mat_elems, sizeof(float), "d_dequant"));
+    total = checked_align_up_bytes(total, k_slot_align_bytes);
 
-    scratch_arena.resize(total);
-    Bump b = Bump::over(scratch_arena.at(0), scratch_arena.capacity());
-    d_route_ids = b.alloc<std::int32_t>(assign);
-    d_route_weights = b.alloc<float>(assign);
-    d_group_tokens = b.alloc<std::int32_t>(assign);
-    d_group_weights = b.alloc<float>(assign);
-    d_grouped_in =
-        b.alloc<float>(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(hidden_dim));
-    d_gate =
-        b.alloc<float>(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(inter_dim));
-    d_up =
-        b.alloc<float>(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(inter_dim));
-    d_grouped_out =
-        b.alloc<float>(static_cast<std::size_t>(max_tokens_alloc) * static_cast<std::size_t>(hidden_dim));
-    d_dequant = b.alloc<float>(dequant_elems);
+    // Drain any in-flight work on the bound compute stream before releasing old scratch storage.
+    if (scratch_buffer.capacity() > 0) {
+      gpu::sync_setup(cu_stream);
+    }
+    invalidate_device_ptrs();
+    scratch_buffer.resize(total);
+
+    Bump b = Bump::over(scratch_buffer.at(0), scratch_buffer.capacity());
+    auto* p_route_ids = b.alloc<std::int32_t>(assign);
+    auto* p_route_weights = b.alloc<float>(assign);
+    auto* p_group_tokens = b.alloc<std::int32_t>(assign);
+    auto* p_group_weights = b.alloc<float>(assign);
+    auto* p_grouped_in = b.alloc<float>(tok_h_elems);
+    auto* p_gate = b.alloc<float>(tok_i_elems);
+    auto* p_up = b.alloc<float>(tok_i_elems);
+    auto* p_grouped_out = b.alloc<float>(tok_h_elems);
+    auto* p_dequant = b.alloc<float>(mat_elems);
+
+    // Publish pointers and capacity atomically only after allocation and suballocation succeed.
+    d_route_ids = p_route_ids;
+    d_route_weights = p_route_weights;
+    d_group_tokens = p_group_tokens;
+    d_group_weights = p_group_weights;
+    d_grouped_in = p_grouped_in;
+    d_gate = p_gate;
+    d_up = p_up;
+    d_grouped_out = p_grouped_out;
+    d_dequant = p_dequant;
+    dequant_elems = mat_elems;
+    max_tokens_alloc = new_cap;
   }
 };
 
 void expert_linear_cuda(const TensorSlice& slice_dev, const WeightProvider& provider,
-                        const float* d_x_mk, int m, float* d_y_mn,
-                        CudaEngineWorkspaceImpl& ws, cudaStream_t stream) {
+                        const float* d_x_mk, int m, int expected_rows, int expected_cols,
+                        float* d_y_mn, CudaEngineWorkspaceImpl& ws, cudaStream_t stream) {
+  if (slice_dev.data == nullptr || d_x_mk == nullptr || d_y_mn == nullptr || m <= 0) {
+    throw std::invalid_argument("drama3: invalid arguments to expert_linear_cuda");
+  }
+  if (slice_dev.rows != expected_rows || slice_dev.cols != expected_cols || slice_dev.rows <= 0 ||
+      slice_dev.cols <= 0) {
+    throw std::invalid_argument("drama3: CUDA expert weight slice dimensions mismatch");
+  }
+  if (dtype_elem_bytes(slice_dev.dtype) > 0) {
+    validate_dense_slice_for_backend(slice_dev, expected_rows, expected_cols);
+  }
   if (provider.try_expert_gemm_cuda(slice_dev, d_x_mk, m, d_y_mn, stream)) {
     return;
   }
@@ -385,8 +515,12 @@ void expert_linear_cuda(const TensorSlice& slice_dev, const WeightProvider& prov
   // Fallback for quantized formats without a custom CUDA GEMM hook: host dequant + upload.
   perf::state().note("drama3_quant_host_dequant",
                      "WeightProvider has no try_expert_gemm_cuda; dequantizing on host");
-  const std::size_t elems =
-      static_cast<std::size_t>(slice_dev.rows) * static_cast<std::size_t>(slice_dev.cols);
+  const std::size_t elems = checked_mul_size(static_cast<std::size_t>(slice_dev.rows),
+                                             static_cast<std::size_t>(slice_dev.cols),
+                                             "expert_linear_cuda quantized elems");
+  if (slice_dev.bytes == 0 || ws.d_dequant == nullptr || elems > ws.dequant_elems) {
+    throw std::runtime_error("drama3: CUDA fallback dequant workspace bounds mismatch");
+  }
   if (ws.h_quant_tmp.size() < slice_dev.bytes) ws.h_quant_tmp.resize(slice_dev.bytes);
   if (ws.h_dequant_tmp.size() < elems) ws.h_dequant_tmp.resize(elems);
   CUDA_CHECK(cudaMemcpyAsync(ws.h_quant_tmp.data(), slice_dev.data, slice_dev.bytes,
@@ -409,6 +543,7 @@ namespace cuda_ops {
 
 void route_topk_f32(const float* d_logits, int num_tokens, const RouterConfig& cfg,
                     std::int32_t* d_expert_ids, float* d_expert_weights, StreamHandle stream) {
+  validate_router_config(cfg);
   if (d_logits == nullptr || d_expert_ids == nullptr || d_expert_weights == nullptr ||
       num_tokens <= 0) {
     throw std::invalid_argument("drama3::cuda_ops::route_topk_f32: invalid args");
@@ -489,16 +624,18 @@ void* create_cache_state(int slot_count, std::size_t aligned_slot_bytes, int pre
   state->aligned_slot_bytes = aligned_slot_bytes;
   state->staging_slots = std::max(2, prefetch_depth);
 
-  const std::size_t vram_bytes = static_cast<std::size_t>(slot_count) * aligned_slot_bytes;
-  state->vram_arena.resize(vram_bytes);
-  out_vram_bytes = state->vram_arena.capacity();
+  const std::size_t vram_bytes = checked_mul_size(static_cast<std::size_t>(slot_count),
+                                                  aligned_slot_bytes, "create_cache_state vram");
+  state->vram_buffer.resize(vram_bytes);
+  out_vram_bytes = state->vram_buffer.capacity();
 
   const std::size_t avail_host = os::host_mem_available_bytes();
   const std::size_t safe_host_cap =
       avail_host > k_host_ram_reserve_bytes ? (avail_host - k_host_ram_reserve_bytes) : 0;
 
-  const std::size_t stage_bytes =
-      static_cast<std::size_t>(state->staging_slots) * aligned_slot_bytes;
+  const std::size_t stage_bytes = checked_mul_size(static_cast<std::size_t>(state->staging_slots),
+                                                   aligned_slot_bytes,
+                                                   "create_cache_state staging_ring");
   if (stage_bytes <= safe_host_cap) {
     state->staging_ring = try_pin(stage_bytes);
   }
@@ -548,7 +685,7 @@ void destroy_cache_state(void* state) noexcept {
 
 const std::byte* cache_slot_device_ptr(const void* state, int slot_idx) noexcept {
   const auto* impl = static_cast<const CudaCacheStateImpl*>(state);
-  return impl->vram_arena.at(static_cast<std::size_t>(slot_idx) * impl->aligned_slot_bytes);
+  return impl->vram_buffer.at(static_cast<std::size_t>(slot_idx) * impl->aligned_slot_bytes);
 }
 
 std::byte* cache_host_backing_ptr(void* state, std::size_t offset_bytes) noexcept {
@@ -565,9 +702,14 @@ std::size_t cache_host_backing_cap_bytes(const void* state) noexcept {
   return static_cast<const CudaCacheStateImpl*>(state)->host_backing_cap_bytes;
 }
 
-std::byte* cache_next_staging_ptr(void* state, StreamHandle compute_stream) {
-  (void)compute_stream;
+void cache_bind_or_check_stream(void* state, StreamHandle compute_stream) {
   auto* impl = static_cast<CudaCacheStateImpl*>(state);
+  impl->bind_or_check_stream(as_cuda_stream(compute_stream));
+}
+
+std::byte* cache_next_staging_ptr(void* state, StreamHandle compute_stream) {
+  auto* impl = static_cast<CudaCacheStateImpl*>(state);
+  impl->bind_or_check_stream(as_cuda_stream(compute_stream));
   const int idx = impl->staging_cursor;
   impl->staging_cursor = (impl->staging_cursor + 1) % impl->staging_slots;
   if (impl->staging_in_flight[static_cast<std::size_t>(idx)] != 0) {
@@ -579,13 +721,13 @@ std::byte* cache_next_staging_ptr(void* state, StreamHandle compute_stream) {
 
 void cache_async_h2d_slot(void* state, int slot_idx, const std::byte* host_src,
                           std::size_t payload_bytes, StreamHandle compute_stream) {
-  (void)compute_stream;
   auto* impl = static_cast<CudaCacheStateImpl*>(state);
+  impl->bind_or_check_stream(as_cuda_stream(compute_stream));
   const std::size_t idx = static_cast<std::size_t>(slot_idx);
   if (impl->slot_ever_freed[idx] != 0) {
     CUDA_CHECK(cudaStreamWaitEvent(impl->copy_stream, impl->freed_events[idx], 0));
   }
-  std::byte* dst = impl->vram_arena.at(idx * impl->aligned_slot_bytes);
+  std::byte* dst = impl->vram_buffer.at(idx * impl->aligned_slot_bytes);
   CUDA_CHECK(cudaMemcpyAsync(dst, host_src, payload_bytes, cudaMemcpyHostToDevice,
                              impl->copy_stream));
   CUDA_CHECK(cudaEventRecord(impl->copied_events[idx], impl->copy_stream));
@@ -605,7 +747,9 @@ void cache_async_h2d_slot(void* state, int slot_idx, const std::byte* host_src,
 
 void cache_wait_slot_ready(void* state, int slot_idx, StreamHandle compute_stream) {
   auto* impl = static_cast<CudaCacheStateImpl*>(state);
-  CUDA_CHECK(cudaStreamWaitEvent(as_cuda_stream(compute_stream),
+  const cudaStream_t cu_stream = as_cuda_stream(compute_stream);
+  impl->bind_or_check_stream(cu_stream);
+  CUDA_CHECK(cudaStreamWaitEvent(cu_stream,
                                  impl->copied_events[static_cast<std::size_t>(slot_idx)], 0));
 }
 
@@ -641,8 +785,13 @@ void engine_forward_cuda(void* ws_opaque, ExpertCache& cache, int layer_idx,
   }
 
   auto* ws = static_cast<CudaEngineWorkspaceImpl*>(ws_opaque);
-  ws->ensure_tokens(num_tokens);
+  validate_router_config(cfg.router);
+  if (cfg.hidden_dim != ws->hidden_dim || cfg.inter_dim != ws->inter_dim) {
+    throw std::invalid_argument("drama3::engine_forward_cuda: workspace dims mismatch config");
+  }
   cudaStream_t cu_stream = as_cuda_stream(stream);
+  ws->bind_or_check_stream(cu_stream);
+  ws->ensure_tokens(num_tokens, cu_stream);
 
   cuda_ops::route_topk_f32(d_router_logits, num_tokens, cfg.router, ws->d_route_ids,
                            ws->d_route_weights, stream);
@@ -738,6 +887,7 @@ void engine_forward_cuda(void* ws_opaque, ExpertCache& cache, int layer_idx,
   for (std::size_t u = 0; u < u_count; ++u) {
     const ExpertKey key{layer_idx, unique_experts[u]};
     ExpertCache::Lease lease = cache.acquire(key, provider, stream);
+    validate_expert_view_for_engine(lease.view, cfg.hidden_dim, cfg.inter_dim);
 
     if (allow_prefetch) {
       for (int p = 1; p <= prefetch_window && (u + static_cast<std::size_t>(p)) < u_count; ++p) {
@@ -763,13 +913,15 @@ void engine_forward_cuda(void* ws_opaque, ExpertCache& cache, int layer_idx,
       d_x = ws->d_grouped_in;
     }
 
-    expert_linear_cuda(lease.view.gate_slice(), provider, d_x, group_n, ws->d_gate, *ws, cu_stream);
-    expert_linear_cuda(lease.view.up_slice(), provider, d_x, group_n, ws->d_up, *ws, cu_stream);
+    expert_linear_cuda(lease.view.gate_slice(), provider, d_x, group_n, cfg.inter_dim,
+                       cfg.hidden_dim, ws->d_gate, *ws, cu_stream);
+    expert_linear_cuda(lease.view.up_slice(), provider, d_x, group_n, cfg.inter_dim,
+                       cfg.hidden_dim, ws->d_up, *ws, cu_stream);
     cuda_ops::swiglu_f32(ws->d_gate, ws->d_up, ws->d_gate,
                          static_cast<std::size_t>(group_n) * static_cast<std::size_t>(cfg.inter_dim),
                          stream);
-    expert_linear_cuda(lease.view.down_slice(), provider, ws->d_gate, group_n, ws->d_grouped_out,
-                       *ws, cu_stream);
+    expert_linear_cuda(lease.view.down_slice(), provider, ws->d_gate, group_n, cfg.hidden_dim,
+                       cfg.inter_dim, ws->d_grouped_out, *ws, cu_stream);
     cuda_ops::weighted_scatter_add_f32(ws->d_grouped_out, d_tok_slice, d_w_slice, group_n,
                                        cfg.hidden_dim, d_out_hidden, stream);
   }

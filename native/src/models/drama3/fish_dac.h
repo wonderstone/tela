@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/drama3/codec_contract.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -11,9 +13,9 @@
 
 namespace h3::drama3 {
 
-inline constexpr int k_fish_dac_sample_rate_hz = 44100;
-inline constexpr int k_fish_dac_num_codebooks = 10;
-inline constexpr int k_fish_dac_default_codebook_size = 1024;
+inline constexpr int k_fish_dac_sample_rate_hz = k_drama3_sample_rate_hz;
+inline constexpr int k_fish_dac_num_codebooks = k_drama3_num_codebooks;
+inline constexpr int k_fish_dac_default_codebook_size = k_drama3_default_codebook_size;
 inline constexpr int k_fish_dac_default_codebook_dim = 8;
 inline constexpr int k_fish_dac_default_latent_dim = 1024;
 inline constexpr int k_fish_dac_default_decoder_dim = 1536;
@@ -23,6 +25,7 @@ struct FishDacConfig {
   int sample_rate_hz = k_fish_dac_sample_rate_hz;
   int num_codebooks = k_fish_dac_num_codebooks;
   int codebook_size = k_fish_dac_default_codebook_size;
+  int semantic_codebook_size = 0;  // 0 => same as codebook_size; >0 => override codebook 0 size
   int codebook_dim = k_fish_dac_default_codebook_dim;
   int latent_dim = k_fish_dac_default_latent_dim;
   int decoder_dim = k_fish_dac_default_decoder_dim;
@@ -30,6 +33,10 @@ struct FishDacConfig {
   std::vector<int> upsample_rates = {8, 8, 4, 2};
   std::vector<int> residual_dilations = {1, 3, 9};
 
+  int codebook_size_for(int codebook_idx) const noexcept {
+    return (codebook_idx == 0 && semantic_codebook_size > 0) ? semantic_codebook_size : codebook_size;
+  }
+  void apply_contract(const Drama3CodecContract& contract);
   int hop_length() const;
   void validate() const;
 };
@@ -146,7 +153,10 @@ class FishDacDecoder {
 
 class OverlapAddStream {
  public:
+  // Borrows `decoder` without taking ownership; caller must keep `decoder` alive
+  // for the entire lifetime of this OverlapAddStream instance.
   OverlapAddStream(const FishDacDecoder& decoder, const ChunkDecodeConfig& chunk_cfg = ChunkDecodeConfig{});
+  OverlapAddStream(const FishDacDecoder&&, const ChunkDecodeConfig& = ChunkDecodeConfig{}) = delete;
 
   std::vector<float> push_codes(const std::int32_t* codes_qt, int frames);
   std::vector<float> flush();

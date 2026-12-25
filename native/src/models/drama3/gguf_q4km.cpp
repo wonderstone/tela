@@ -994,18 +994,41 @@ const TensorDesc& Drama3WeightStore::require_tensor(std::string_view name) const
   return *desc;
 }
 
+void Drama3WeightStore::verify_owned_tensor(const TensorDesc& desc) const {
+  if (!buffer_data_ || data_offset_bytes_ > buffer_size_bytes_) {
+    throw std::runtime_error("drama3 gguf: weight store has no backing buffer");
+  }
+  const std::size_t payload_bytes = buffer_size_bytes_ - data_offset_bytes_;
+  const std::size_t expected_bytes = compute_tensor_bytes(desc.type, desc.ggml_dims);
+  if (expected_bytes != desc.size_bytes) {
+    throw std::runtime_error("drama3 gguf: tensor byte extent mismatch for '" + desc.name + "'");
+  }
+  if (desc.offset_bytes > payload_bytes ||
+      desc.size_bytes > payload_bytes - static_cast<std::size_t>(desc.offset_bytes)) {
+    throw std::runtime_error("drama3 gguf: tensor '" + desc.name + "' out of store bounds");
+  }
+  const std::byte* expected_ptr =
+      buffer_data_ + data_offset_bytes_ + static_cast<std::size_t>(desc.offset_bytes);
+  if (desc.data != expected_ptr) {
+    throw std::runtime_error("drama3 gguf: tensor '" + desc.name + "' pointer does not belong to store");
+  }
+}
+
 std::vector<float> Drama3WeightStore::read_tensor_fp32(std::string_view name) const {
   const TensorDesc& desc = require_tensor(name);
+  verify_owned_tensor(desc);
   const std::uint64_t n64 = desc.numel();
   if (n64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
     throw std::runtime_error("drama3 gguf: tensor '" + desc.name + "' numel exceeds size_t");
   }
   std::vector<float> out(static_cast<std::size_t>(n64));
-  read_tensor_fp32(desc, out.data(), out.size());
+  dequant_to_fp32(desc.type, desc.data, out.size(), out.data());
   return out;
 }
 
-void Drama3WeightStore::read_tensor_fp32(const TensorDesc& desc, float* dst, std::size_t dst_elems) const {
+void Drama3WeightStore::read_tensor_fp32(std::string_view name, float* dst, std::size_t dst_elems) const {
+  const TensorDesc& desc = require_tensor(name);
+  verify_owned_tensor(desc);
   const std::uint64_t n64 = desc.numel();
   if (n64 != dst_elems) {
     throw std::invalid_argument("drama3 gguf: destination element count mismatch for '" + desc.name + "'");
@@ -1015,16 +1038,19 @@ void Drama3WeightStore::read_tensor_fp32(const TensorDesc& desc, float* dst, std
 
 std::vector<std::uint16_t> Drama3WeightStore::read_tensor_fp16(std::string_view name) const {
   const TensorDesc& desc = require_tensor(name);
+  verify_owned_tensor(desc);
   const std::uint64_t n64 = desc.numel();
   if (n64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
     throw std::runtime_error("drama3 gguf: tensor '" + desc.name + "' numel exceeds size_t");
   }
   std::vector<std::uint16_t> out(static_cast<std::size_t>(n64));
-  read_tensor_fp16(desc, out.data(), out.size());
+  dequant_to_fp16(desc.type, desc.data, out.size(), out.data());
   return out;
 }
 
-void Drama3WeightStore::read_tensor_fp16(const TensorDesc& desc, std::uint16_t* dst, std::size_t dst_elems) const {
+void Drama3WeightStore::read_tensor_fp16(std::string_view name, std::uint16_t* dst, std::size_t dst_elems) const {
+  const TensorDesc& desc = require_tensor(name);
+  verify_owned_tensor(desc);
   const std::uint64_t n64 = desc.numel();
   if (n64 != dst_elems) {
     throw std::invalid_argument("drama3 gguf: destination element count mismatch for '" + desc.name + "'");
@@ -1034,6 +1060,7 @@ void Drama3WeightStore::read_tensor_fp16(const TensorDesc& desc, std::uint16_t* 
 
 ExpertRawSlice Drama3WeightStore::find_expert_raw_slice(std::string_view tensor_name, int expert_index) const {
   const TensorDesc& desc = require_tensor(tensor_name);
+  verify_owned_tensor(desc);
   if (desc.shape.size() != 3u && desc.shape.size() != 2u) {
     throw std::invalid_argument("drama3 gguf: expert tensor '" + desc.name + "' must be 2D [E, C] or 3D [E, R, C]");
   }

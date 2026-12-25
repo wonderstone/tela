@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/drama3/codec_contract.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -9,8 +11,8 @@
 
 namespace h3::drama3 {
 
-constexpr int k_num_codebooks = 10;
-constexpr int k_num_residual_codebooks = k_num_codebooks - 1;
+constexpr int k_num_codebooks = k_drama3_num_codebooks;
+constexpr int k_num_residual_codebooks = k_drama3_num_residual_codebooks;
 constexpr std::uint32_t k_invalid_token_id = std::numeric_limits<std::uint32_t>::max();
 
 struct MtpFrame {
@@ -42,8 +44,8 @@ struct SamplingConfig {
 struct MtpConfig {
   int num_codebooks = k_num_codebooks;
   int max_codebooks = k_num_codebooks;
-  int semantic_vocab_size = 4097;
-  int codebook_vocab_size = 4096;
+  int semantic_vocab_size = k_drama3_default_semantic_vocab_size;
+  int codebook_vocab_size = k_drama3_default_codebook_size;
   int slow_hidden_size = 2048;
   int hidden_size = 1024;
   int intermediate_size = 2816;
@@ -53,8 +55,17 @@ struct MtpConfig {
   int head_dim = 64;
   float rms_norm_eps = 1e-6f;
   float rope_theta = 10000.0f;
-  std::uint32_t eos_token_id = 4096;
+  std::uint32_t eos_token_id = k_drama3_default_eos_token_id;
   std::uint32_t semantic_stop_token_id = k_invalid_token_id;
+
+  void apply_contract(const Drama3CodecContract& contract) {
+    contract.validate();
+    num_codebooks = contract.num_codebooks;
+    max_codebooks = contract.num_codebooks;
+    semantic_vocab_size = contract.semantic_vocab_size();
+    codebook_vocab_size = contract.residual_codebook_size;
+    eos_token_id = contract.eos_token_id;
+  }
 
   bool is_stop_token(std::uint32_t token_id) const noexcept {
     if (token_id == eos_token_id) return true;
@@ -156,6 +167,12 @@ std::uint32_t sample_logits(const float* logits, int vocab_size, const SamplingP
                             std::size_t suppress_count = 0);
 
 std::vector<std::uint32_t> pack_frames_codebook_major(const std::vector<MtpFrame>& frames);
+
+// Packs non-EOS M3 frames into Fish DAC [num_codebooks, T] int32 RVQ codes after applying
+// semantic_token_offset and verifying every emitted code fits the shared codec contract.
+std::vector<std::int32_t> pack_frames_for_fish_dac(
+    const std::vector<MtpFrame>& frames,
+    const Drama3CodecContract& contract = Drama3CodecContract{});
 
 class CodebookMtpDecoder {
  public:

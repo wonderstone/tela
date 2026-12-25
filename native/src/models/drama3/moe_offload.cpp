@@ -19,12 +19,124 @@ std::size_t next_power_of_two(std::size_t v) noexcept {
   return p;
 }
 
+std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+    throw std::overflow_error(std::string("drama3: size overflow in ") + what);
+  }
+  return a * b;
+}
+
+std::size_t checked_add_size(std::size_t a, std::size_t b, const char* what) {
+  if (b > std::numeric_limits<std::size_t>::max() - a) {
+    throw std::overflow_error(std::string("drama3: size overflow in ") + what);
+  }
+  return a + b;
+}
+
 std::size_t hash_key(std::uint64_t x) noexcept {
   x += 0x9e3779b97f4a7c15ull;
   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
   x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
   return static_cast<std::size_t>(x ^ (x >> 31));
 }
+
+bool builtin_dequantize_f32(const TensorSlice& src, float* dst_f32, std::size_t dst_elems) {
+  if (src.data == nullptr || dst_f32 == nullptr || src.rows <= 0 || src.cols <= 0) return false;
+  if (static_cast<std::size_t>(src.rows) >
+      std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(src.cols)) {
+    return false;
+  }
+  const std::size_t expected_elems =
+      static_cast<std::size_t>(src.rows) * static_cast<std::size_t>(src.cols);
+  if (dst_elems < expected_elems) return false;
+
+  if (src.dtype == WeightDtype::fp32) {
+    if (expected_elems > std::numeric_limits<std::size_t>::max() / sizeof(float)) return false;
+    const std::size_t need_bytes = expected_elems * sizeof(float);
+    if (src.bytes < need_bytes) return false;
+    std::memcpy(dst_f32, src.data, need_bytes);
+    return true;
+  }
+  if (src.dtype == WeightDtype::bf16) {
+    if (expected_elems > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t)) {
+      return false;
+    }
+    const std::size_t need_bytes = expected_elems * sizeof(std::uint16_t);
+    if (src.bytes < need_bytes) return false;
+    for (std::size_t i = 0; i < expected_elems; ++i) {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, src.data + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
+      dst_f32[i] = bf16_bits_to_f32(bits);
+    }
+    return true;
+  }
+  if (src.dtype == WeightDtype::fp16) {
+    if (expected_elems > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t)) {
+      return false;
+    }
+    const std::size_t need_bytes = expected_elems * sizeof(std::uint16_t);
+    if (src.bytes < need_bytes) return false;
+    for (std::size_t i = 0; i < expected_elems; ++i) {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, src.data + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
+      dst_f32[i] = fp16_bits_to_f32(bits);
+    }
+    return true;
+  }
+  return false;
+}
+
+void dense_gemm_f32_cpu(const float* x_mk, const float* w_nk, float* y_mn, int m, int n, int k) {
+  for (int row = 0; row < m; ++row) {
+    const float* x_row = x_mk + static_cast<std::size_t>(row) * static_cast<std::size_t>(k);
+    float* y_row = y_mn + static_cast<std::size_t>(row) * static_cast<std::size_t>(n);
+    for (int col = 0; col < n; ++col) {
+      const float* w_row = w_nk + static_cast<std::size_t>(col) * static_cast<std::size_t>(k);
+      double acc = 0.0;
+      for (int kk = 0; kk < k; ++kk) {
+        acc += static_cast<double>(x_row[kk]) * static_cast<double>(w_row[kk]);
+      }
+      y_row[col] = static_cast<float>(acc);
+    }
+  }
+}
+
+void expert_linear_cpu(const TensorSlice& slice, const WeightProvider* provider, const float* x_mk,
+                       int m, int expected_rows, int expected_cols, float* y_mn,
+                       std::vector<float>& scratch_dequant) {
+  if (slice.data == nullptr || x_mk == nullptr || y_mn == nullptr || m <= 0) {
+    throw std::invalid_argument("drama3: invalid arguments to expert_linear_cpu");
+  }
+  if (slice.rows != expected_rows || slice.cols != expected_cols || slice.rows <= 0 ||
+      slice.cols <= 0) {
+    throw std::invalid_argument("drama3: expert weight slice dimensions mismatch");
+  }
+  if (dtype_elem_bytes(slice.dtype) > 0) {
+    validate_dense_slice_for_backend(slice, expected_rows, expected_cols);
+  }
+  if (provider != nullptr && provider->try_expert_gemm_cpu(slice, x_mk, m, y_mn)) {
+    return;
+  }
+  const std::size_t elems = checked_mul_size(static_cast<std::size_t>(slice.rows),
+                                             static_cast<std::size_t>(slice.cols),
+                                             "expert_linear_cpu elems");
+  if (slice.dtype == WeightDtype::fp32) {
+    const auto* w_f32 = reinterpret_cast<const float*>(slice.data);
+    dense_gemm_f32_cpu(x_mk, w_f32, y_mn, m, slice.rows, slice.cols);
+    return;
+  }
+
+  if (scratch_dequant.size() < elems) scratch_dequant.resize(elems);
+  const bool ok = provider != nullptr
+                      ? provider->dequantize_matrix_f32(slice, scratch_dequant.data(), elems)
+                      : builtin_dequantize_f32(slice, scratch_dequant.data(), elems);
+  if (!ok) {
+    throw std::runtime_error("drama3: failed to dequantize expert weight slice");
+  }
+  dense_gemm_f32_cpu(x_mk, scratch_dequant.data(), y_mn, m, slice.rows, slice.cols);
+}
+
+}  // namespace
 
 void validate_router_config(const RouterConfig& cfg) {
   if (cfg.num_experts < 1 || cfg.num_experts > k_max_experts) {
@@ -56,86 +168,73 @@ void validate_expert_layout(const ExpertWeightLayout& layout, std::size_t max_sl
       !fits(layout.down_offset_bytes, layout.down_bytes)) {
     throw std::invalid_argument("drama3: expert tensor slice out of layout bounds");
   }
-}
-
-bool builtin_dequantize_f32(const TensorSlice& src, float* dst_f32, std::size_t dst_elems) {
-  if (src.data == nullptr || dst_f32 == nullptr || src.rows <= 0 || src.cols <= 0) return false;
-  const std::size_t expected_elems =
-      static_cast<std::size_t>(src.rows) * static_cast<std::size_t>(src.cols);
-  if (dst_elems < expected_elems) return false;
-
-  if (src.dtype == WeightDtype::fp32) {
-    const std::size_t need_bytes = expected_elems * sizeof(float);
-    if (src.bytes < need_bytes) return false;
-    std::memcpy(dst_f32, src.data, need_bytes);
-    return true;
-  }
-  if (src.dtype == WeightDtype::bf16) {
-    const std::size_t need_bytes = expected_elems * sizeof(std::uint16_t);
-    if (src.bytes < need_bytes) return false;
-    for (std::size_t i = 0; i < expected_elems; ++i) {
-      std::uint16_t bits = 0;
-      std::memcpy(&bits, src.data + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
-      dst_f32[i] = bf16_bits_to_f32(bits);
+  const std::size_t elem_bytes = dtype_elem_bytes(layout.dtype);
+  if (elem_bytes > 0) {
+    const std::size_t mat_elems = checked_mul_size(static_cast<std::size_t>(layout.hidden_dim),
+                                                   static_cast<std::size_t>(layout.inter_dim),
+                                                   "validate_expert_layout mat_elems");
+    const std::size_t need_bytes =
+        checked_mul_size(mat_elems, elem_bytes, "validate_expert_layout mat_bytes");
+    if (layout.gate_bytes < need_bytes || layout.up_bytes < need_bytes ||
+        layout.down_bytes < need_bytes) {
+      throw std::invalid_argument("drama3: dense expert tensor slice smaller than dims require");
     }
-    return true;
-  }
-  if (src.dtype == WeightDtype::fp16) {
-    const std::size_t need_bytes = expected_elems * sizeof(std::uint16_t);
-    if (src.bytes < need_bytes) return false;
-    for (std::size_t i = 0; i < expected_elems; ++i) {
-      std::uint16_t bits = 0;
-      std::memcpy(&bits, src.data + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
-      dst_f32[i] = fp16_bits_to_f32(bits);
-    }
-    return true;
-  }
-  return false;
-}
-
-void dense_gemm_f32_cpu(const float* x_mk, const float* w_nk, float* y_mn, int m, int n, int k) {
-  for (int row = 0; row < m; ++row) {
-    const float* x_row = x_mk + static_cast<std::size_t>(row) * static_cast<std::size_t>(k);
-    float* y_row = y_mn + static_cast<std::size_t>(row) * static_cast<std::size_t>(n);
-    for (int col = 0; col < n; ++col) {
-      const float* w_row = w_nk + static_cast<std::size_t>(col) * static_cast<std::size_t>(k);
-      double acc = 0.0;
-      for (int kk = 0; kk < k; ++kk) {
-        acc += static_cast<double>(x_row[kk]) * static_cast<double>(w_row[kk]);
-      }
-      y_row[col] = static_cast<float>(acc);
+    if ((layout.gate_offset_bytes % elem_bytes) != 0 ||
+        (layout.up_offset_bytes % elem_bytes) != 0 ||
+        (layout.down_offset_bytes % elem_bytes) != 0) {
+      throw std::invalid_argument("drama3: dense expert tensor slice offset is misaligned");
     }
   }
 }
 
-void expert_linear_cpu(const TensorSlice& slice, const WeightProvider* provider, const float* x_mk,
-                       int m, float* y_mn, std::vector<float>& scratch_dequant) {
-  if (provider != nullptr && provider->try_expert_gemm_cpu(slice, x_mk, m, y_mn)) {
-    return;
+void validate_expert_view_for_engine(const ExpertWeightsView& view, int expected_hidden_dim,
+                                     int expected_inter_dim) {
+  if (view.base == nullptr) {
+    throw std::invalid_argument("drama3: expert weights view has null base pointer");
   }
-  const std::size_t elems =
-      static_cast<std::size_t>(slice.rows) * static_cast<std::size_t>(slice.cols);
-  if (slice.dtype == WeightDtype::fp32) {
-    const std::size_t need_bytes = elems * sizeof(float);
-    if (slice.data == nullptr || slice.bytes < need_bytes) {
-      throw std::runtime_error("drama3: fp32 weight slice truncated");
-    }
-    const auto* w_f32 = reinterpret_cast<const float*>(slice.data);
-    dense_gemm_f32_cpu(x_mk, w_f32, y_mn, m, slice.rows, slice.cols);
-    return;
+  if (expected_hidden_dim <= 0 || expected_inter_dim <= 0) {
+    throw std::invalid_argument("drama3: invalid expected engine dimensions");
   }
-
-  if (scratch_dequant.size() < elems) scratch_dequant.resize(elems);
-  const bool ok = provider != nullptr
-                      ? provider->dequantize_matrix_f32(slice, scratch_dequant.data(), elems)
-                      : builtin_dequantize_f32(slice, scratch_dequant.data(), elems);
-  if (!ok) {
-    throw std::runtime_error("drama3: failed to dequantize expert weight slice");
+  if (view.layout.hidden_dim != expected_hidden_dim ||
+      view.layout.inter_dim != expected_inter_dim) {
+    throw std::invalid_argument(
+        "drama3: provider expert layout hidden_dim/inter_dim does not match engine config");
   }
-  dense_gemm_f32_cpu(x_mk, scratch_dequant.data(), y_mn, m, slice.rows, slice.cols);
+  validate_expert_layout(view.layout, view.layout.total_bytes);
+  if (dtype_elem_bytes(view.layout.dtype) > 0) {
+    validate_dense_slice_for_backend(view.gate_slice(), expected_inter_dim, expected_hidden_dim);
+    validate_dense_slice_for_backend(view.up_slice(), expected_inter_dim, expected_hidden_dim);
+    validate_dense_slice_for_backend(view.down_slice(), expected_hidden_dim, expected_inter_dim);
+  }
 }
 
-}  // namespace
+void validate_dense_slice_for_backend(const TensorSlice& slice, int expected_rows,
+                                      int expected_cols) {
+  if (slice.data == nullptr) {
+    throw std::invalid_argument("drama3: dense tensor slice has null data pointer");
+  }
+  if (expected_rows <= 0 || expected_cols <= 0 || slice.rows != expected_rows ||
+      slice.cols != expected_cols) {
+    throw std::invalid_argument("drama3: dense tensor slice shape mismatch");
+  }
+  const std::size_t elem_bytes = dtype_elem_bytes(slice.dtype);
+  if (elem_bytes == 0) {
+    throw std::invalid_argument("drama3: non-dense dtype passed to dense slice validator");
+  }
+  const std::size_t req_align =
+      (slice.dtype == WeightDtype::fp32) ? alignof(float) : alignof(std::uint16_t);
+  if ((reinterpret_cast<std::uintptr_t>(slice.data) % req_align) != 0) {
+    throw std::invalid_argument("drama3: dense tensor slice pointer is misaligned for dtype");
+  }
+  const std::size_t elems = checked_mul_size(static_cast<std::size_t>(slice.rows),
+                                             static_cast<std::size_t>(slice.cols),
+                                             "validate_dense_slice_for_backend elems");
+  const std::size_t need_bytes =
+      checked_mul_size(elems, elem_bytes, "validate_dense_slice_for_backend bytes");
+  if (slice.bytes < need_bytes) {
+    throw std::invalid_argument("drama3: dense tensor slice byte extent smaller than required");
+  }
+}
 
 void RouterLoadStats::reset(int experts) {
   if (experts < 1 || experts > k_max_experts) {
@@ -169,7 +268,22 @@ std::size_t dtype_elem_bytes(WeightDtype dtype) noexcept {
 
 std::size_t align_up_bytes(std::size_t bytes, std::size_t align_bytes) noexcept {
   if (align_bytes <= 1) return bytes;
-  return (bytes + align_bytes - 1) / align_bytes * align_bytes;
+  const std::size_t rem = bytes % align_bytes;
+  if (rem == 0) return bytes;
+  const std::size_t add = align_bytes - rem;
+  if (bytes > std::numeric_limits<std::size_t>::max() - add) return 0;
+  return bytes + add;
+}
+
+std::size_t checked_align_up_bytes(std::size_t bytes, std::size_t align_bytes) {
+  if (align_bytes == 0) {
+    throw std::invalid_argument("drama3::checked_align_up_bytes: alignment must be > 0");
+  }
+  if (align_bytes == 1) return bytes;
+  const std::size_t rem = bytes % align_bytes;
+  if (rem == 0) return bytes;
+  const std::size_t add = align_bytes - rem;
+  return checked_add_size(bytes, add, "checked_align_up_bytes");
 }
 
 ExpertWeightLayout make_dense_expert_layout(int hidden_dim, int inter_dim, WeightDtype dtype,
@@ -178,9 +292,11 @@ ExpertWeightLayout make_dense_expert_layout(int hidden_dim, int inter_dim, Weigh
   if (hidden_dim <= 0 || inter_dim <= 0 || elem_bytes == 0 || !is_power_of_two(tensor_align_bytes)) {
     throw std::invalid_argument("drama3::make_dense_expert_layout: invalid dense layout args");
   }
-  const std::size_t mat_elems =
-      static_cast<std::size_t>(hidden_dim) * static_cast<std::size_t>(inter_dim);
-  const std::size_t mat_bytes = mat_elems * elem_bytes;
+  const std::size_t mat_elems = checked_mul_size(static_cast<std::size_t>(hidden_dim),
+                                                 static_cast<std::size_t>(inter_dim),
+                                                 "make_dense_expert_layout mat_elems");
+  const std::size_t mat_bytes =
+      checked_mul_size(mat_elems, elem_bytes, "make_dense_expert_layout mat_bytes");
 
   ExpertWeightLayout layout{};
   layout.dtype = dtype;
@@ -188,11 +304,17 @@ ExpertWeightLayout make_dense_expert_layout(int hidden_dim, int inter_dim, Weigh
   layout.inter_dim = inter_dim;
   layout.gate_offset_bytes = 0;
   layout.gate_bytes = mat_bytes;
-  layout.up_offset_bytes = align_up_bytes(layout.gate_offset_bytes + layout.gate_bytes, tensor_align_bytes);
+  layout.up_offset_bytes = checked_align_up_bytes(
+      checked_add_size(layout.gate_offset_bytes, layout.gate_bytes, "up_offset"),
+      tensor_align_bytes);
   layout.up_bytes = mat_bytes;
-  layout.down_offset_bytes = align_up_bytes(layout.up_offset_bytes + layout.up_bytes, tensor_align_bytes);
+  layout.down_offset_bytes = checked_align_up_bytes(
+      checked_add_size(layout.up_offset_bytes, layout.up_bytes, "down_offset"),
+      tensor_align_bytes);
   layout.down_bytes = mat_bytes;
-  layout.total_bytes = align_up_bytes(layout.down_offset_bytes + layout.down_bytes, tensor_align_bytes);
+  layout.total_bytes = checked_align_up_bytes(
+      checked_add_size(layout.down_offset_bytes, layout.down_bytes, "total_bytes"),
+      tensor_align_bytes);
   return layout;
 }
 
@@ -286,9 +408,12 @@ InMemoryWeightProvider::InMemoryWeightProvider(int num_layers, int num_experts,
     throw std::invalid_argument("drama3::InMemoryWeightProvider: invalid layer/expert counts");
   }
   validate_expert_layout(layout, layout.total_bytes);
-  const std::size_t total_experts =
-      static_cast<std::size_t>(num_layers) * static_cast<std::size_t>(num_experts);
-  storage_.assign(total_experts * layout.total_bytes, std::byte{0});
+  const std::size_t total_experts = checked_mul_size(static_cast<std::size_t>(num_layers),
+                                                     static_cast<std::size_t>(num_experts),
+                                                     "InMemoryWeightProvider total_experts");
+  const std::size_t storage_bytes =
+      checked_mul_size(total_experts, layout.total_bytes, "InMemoryWeightProvider storage_bytes");
+  storage_.assign(storage_bytes, std::byte{0});
   populated_.assign(total_experts, 0);
 }
 
@@ -385,7 +510,10 @@ ExpertCache::ExpertCache(const ExpertCacheConfig& cfg) : cfg_(cfg) {
     throw std::invalid_argument("drama3::ExpertCache: prefetch_depth must be >= 1");
   }
 
-  aligned_slot_bytes_ = align_up_bytes(cfg_.slot_bytes, cfg_.slot_align_bytes);
+  aligned_slot_bytes_ = checked_align_up_bytes(cfg_.slot_bytes, cfg_.slot_align_bytes);
+  if (aligned_slot_bytes_ == 0) {
+    throw std::overflow_error("drama3::ExpertCache: aligned slot_bytes overflow");
+  }
   std::size_t computed_slots = cfg_.vram_budget_bytes / aligned_slot_bytes_;
   if (cfg_.max_slots_override > 0) {
     computed_slots = std::min(computed_slots, static_cast<std::size_t>(cfg_.max_slots_override));
@@ -410,13 +538,19 @@ ExpertCache::ExpertCache(const ExpertCacheConfig& cfg) : cfg_(cfg) {
   }
   free_head_ = 0;
 
-  const std::size_t table_cap = next_power_of_two(std::max<std::size_t>(8, static_cast<std::size_t>(slot_count_) * 2));
+  const std::size_t min_table_cap = checked_mul_size(static_cast<std::size_t>(slot_count_), 2u,
+                                                     "ExpertCache hash table capacity");
+  const std::size_t table_cap = next_power_of_two(std::max<std::size_t>(8, min_table_cap));
+  if (table_cap < min_table_cap) {
+    throw std::overflow_error("drama3::ExpertCache: hash table capacity overflow");
+  }
   hash_table_.assign(table_cap, HashBucket{});
   hash_mask_ = table_cap - 1;
 
   stats_.capacity_slots = slot_count_;
 
-  const std::size_t total_pool_bytes = static_cast<std::size_t>(slot_count_) * aligned_slot_bytes_;
+  const std::size_t total_pool_bytes = checked_mul_size(
+      static_cast<std::size_t>(slot_count_), aligned_slot_bytes_, "ExpertCache total_pool_bytes");
   if (using_cuda_) {
 #if defined(TELA_HAS_CUDA) || defined(__CUDACC__)
     cuda_state_ = cuda_detail::create_cache_state(
@@ -631,6 +765,11 @@ int ExpertCache::lookup_or_load_slot(ExpertKey key, const WeightProvider& provid
                                      StreamHandle stream, bool is_prefetch) {
   if (!key.valid()) {
     throw std::invalid_argument("drama3::ExpertCache: invalid ExpertKey");
+  }
+  if (using_cuda_) {
+#if defined(TELA_HAS_CUDA) || defined(__CUDACC__)
+    cuda_detail::cache_bind_or_check_stream(cuda_state_, stream);
+#endif
   }
   const std::uint64_t packed = key.packed();
   const int existing = hash_find(packed);
@@ -960,22 +1099,24 @@ void swiglu_expert_ffn_cpu(const float* x, int num_tokens, const ExpertWeightsVi
   validate_expert_layout(weights.layout, weights.layout.total_bytes);
 
   const int inter_dim = weights.layout.inter_dim;
-  const std::size_t inter_elems =
-      static_cast<std::size_t>(num_tokens) * static_cast<std::size_t>(inter_dim);
+  const int hidden_dim = weights.layout.hidden_dim;
+  const std::size_t inter_elems = checked_mul_size(static_cast<std::size_t>(num_tokens),
+                                                   static_cast<std::size_t>(inter_dim),
+                                                   "swiglu_expert_ffn_cpu inter_elems");
   if (scratch_gate.size() < inter_elems) scratch_gate.resize(inter_elems);
   if (scratch_up.size() < inter_elems) scratch_up.resize(inter_elems);
 
-  expert_linear_cpu(weights.gate_slice(), provider, x, num_tokens, scratch_gate.data(),
-                    scratch_dequant);
-  expert_linear_cpu(weights.up_slice(), provider, x, num_tokens, scratch_up.data(),
-                    scratch_dequant);
+  expert_linear_cpu(weights.gate_slice(), provider, x, num_tokens, inter_dim, hidden_dim,
+                    scratch_gate.data(), scratch_dequant);
+  expert_linear_cpu(weights.up_slice(), provider, x, num_tokens, inter_dim, hidden_dim,
+                    scratch_up.data(), scratch_dequant);
 
   for (std::size_t i = 0; i < inter_elems; ++i) {
     scratch_gate[i] = silu_f32(scratch_gate[i]) * scratch_up[i];
   }
 
-  expert_linear_cpu(weights.down_slice(), provider, scratch_gate.data(), num_tokens, out,
-                    scratch_dequant);
+  expert_linear_cpu(weights.down_slice(), provider, scratch_gate.data(), num_tokens, hidden_dim,
+                    inter_dim, out, scratch_dequant);
 }
 
 MoeOffloadEngine::MoeOffloadEngine(const MoeEngineConfig& cfg) : cfg_(cfg), cache_(cfg.cache) {
@@ -1020,7 +1161,13 @@ int MoeOffloadEngine::preload_experts(int layer_idx, const int* expert_ids, int 
     if (expert_ids[i] < 0 || expert_ids[i] >= cfg_.router.num_experts) {
       throw std::out_of_range("drama3::MoeOffloadEngine::preload_experts: expert_id out of range");
     }
-    keys[static_cast<std::size_t>(i)] = ExpertKey{layer_idx, expert_ids[i]};
+    const ExpertKey key{layer_idx, expert_ids[i]};
+    const ExpertWeightLayout layout = provider.expert_layout(key);
+    if (layout.hidden_dim != cfg_.hidden_dim || layout.inter_dim != cfg_.inter_dim) {
+      throw std::invalid_argument(
+          "drama3::MoeOffloadEngine::preload_experts: provider layout dims mismatch engine config");
+    }
+    keys[static_cast<std::size_t>(i)] = key;
   }
   return cache_.preload_host_store(keys.data(), count, provider);
 }
@@ -1094,6 +1241,7 @@ void MoeOffloadEngine::forward_cpu(int layer_idx, const float* hidden_states,
     const int eid = scratch_unique_experts_[u];
     const ExpertKey key{layer_idx, eid};
     ExpertCache::Lease lease = cache_.acquire(key, provider, nullptr);
+    validate_expert_view_for_engine(lease.view, cfg_.hidden_dim, cfg_.inter_dim);
 
     if (allow_prefetch) {
       for (int p = 1; p <= prefetch_window && (u + static_cast<std::size_t>(p)) < unique_count; ++p) {

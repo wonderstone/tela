@@ -10,9 +10,31 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
+
+template <typename Store, typename = void>
+struct has_desc_read_fp32 : std::false_type {};
+template <typename Store>
+struct has_desc_read_fp32<
+    Store, std::void_t<decltype(std::declval<const Store&>().read_tensor_fp32(
+               std::declval<const h3::drama3::TensorDesc&>(), std::declval<float*>(),
+               std::declval<std::size_t>()))>> : std::true_type {};
+
+template <typename Store, typename = void>
+struct has_desc_read_fp16 : std::false_type {};
+template <typename Store>
+struct has_desc_read_fp16<
+    Store, std::void_t<decltype(std::declval<const Store&>().read_tensor_fp16(
+               std::declval<const h3::drama3::TensorDesc&>(), std::declval<std::uint16_t*>(),
+               std::declval<std::size_t>()))>> : std::true_type {};
+
+static_assert(!has_desc_read_fp32<h3::drama3::Drama3WeightStore>::value,
+              "raw TensorDesc read_tensor_fp32 overload must be disabled");
+static_assert(!has_desc_read_fp16<h3::drama3::Drama3WeightStore>::value,
+              "raw TensorDesc read_tensor_fp16 overload must be disabled");
 
 using namespace h3::drama3;
 
@@ -406,6 +428,20 @@ void test_synthetic_gguf_v3_and_weight_store() {
 
     const std::vector<float> f32_vals = store.read_tensor_fp32("blk.0.scale");
     require(f32_vals.size() == 4u && std::fabs(f32_vals[3] - 2.0f) < 1e-6f, "F32 read mismatch");
+
+    // Verify safe name-based buffer overloads (raw TensorDesc overloads are deleted).
+    std::vector<float> f32_buf(4u, 0.0f);
+    store.read_tensor_fp32("blk.0.scale", f32_buf.data(), f32_buf.size());
+    require(f32_buf == f32_vals, "name-based read_tensor_fp32 buffer overload mismatch");
+    require_throws([&] { store.read_tensor_fp32("blk.0.scale", f32_buf.data(), 3u); },
+                   "name-based read_tensor_fp32 size mismatch");
+
+    std::vector<std::uint16_t> f16_buf(8u, 0u);
+    store.read_tensor_fp16("blk.0.attn_norm.weight", f16_buf.data(), f16_buf.size());
+    require(f16_buf == store.read_tensor_fp16("blk.0.attn_norm.weight"),
+            "name-based read_tensor_fp16 buffer overload mismatch");
+    require_throws([&] { store.read_tensor_fp16("blk.0.attn_norm.weight", f16_buf.data(), 7u); },
+                   "name-based read_tensor_fp16 size mismatch");
 
     // Verify bounds checks on expert slicing.
     require_throws([&] { (void)store.read_expert_slice("blk.0.ffn_gate_exps.weight", -1); }, "negative expert index");

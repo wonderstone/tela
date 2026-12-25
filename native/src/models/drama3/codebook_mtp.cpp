@@ -3,12 +3,31 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace h3::drama3 {
 namespace {
 
 constexpr float k_neg_inf = -std::numeric_limits<float>::infinity();
+
+std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* what) {
+  if (a != 0 && b > std::numeric_limits<std::size_t>::max() / a) {
+    throw std::overflow_error(std::string("drama3::codebook_mtp: size overflow in ") + what);
+  }
+  return a * b;
+}
+
+int checked_mul_int(int a, int b, const char* what) {
+  if (a <= 0 || b <= 0) {
+    throw std::invalid_argument(std::string("drama3::codebook_mtp: non-positive dim in ") + what);
+  }
+  if (a > std::numeric_limits<int>::max() / b) {
+    throw std::overflow_error(std::string("drama3::codebook_mtp: int overflow in ") + what);
+  }
+  return a * b;
+}
 
 void rms_norm(const float* x, const float* weight, float* out, int dim, float eps) {
   double sum_sq = 0.0;
@@ -118,18 +137,26 @@ void MtpKvCache::init(int num_layers, int num_kv_heads, int head_dim, int max_co
   if (max_codebooks <= 0 || max_codebooks > k_num_codebooks) {
     throw std::invalid_argument("drama3::MtpKvCache::init: max_codebooks must be in [1, 10]");
   }
+  const int kv_dim = checked_mul_int(num_kv_heads, head_dim, "MtpKvCache kv_dim");
+  const std::size_t layer_slots = checked_mul_size(static_cast<std::size_t>(num_layers),
+                                                   static_cast<std::size_t>(max_codebooks),
+                                                   "MtpKvCache layer_slots");
+  const std::size_t total =
+      checked_mul_size(layer_slots, static_cast<std::size_t>(kv_dim), "MtpKvCache total elements");
+  const std::size_t one_buf_bytes =
+      checked_mul_size(total, sizeof(float), "MtpKvCache buffer bytes");
+  (void)checked_mul_size(one_buf_bytes, 2u, "MtpKvCache total bytes");
+
+  std::vector<float> new_k(total, 0.0f);
+  std::vector<float> new_v(total, 0.0f);
+
   num_layers_ = num_layers;
   num_kv_heads_ = num_kv_heads;
   head_dim_ = head_dim;
   max_codebooks_ = max_codebooks;
   seq_len_ = 0;
-
-  const std::size_t total = static_cast<std::size_t>(num_layers_) *
-                            static_cast<std::size_t>(max_codebooks_) *
-                            static_cast<std::size_t>(num_kv_heads_) *
-                            static_cast<std::size_t>(head_dim_);
-  k_data_.assign(total, 0.0f);
-  v_data_.assign(total, 0.0f);
+  k_data_.swap(new_k);
+  v_data_.swap(new_v);
 }
 
 void MtpKvCache::advance() {
@@ -345,12 +372,49 @@ std::vector<std::uint32_t> pack_frames_codebook_major(const std::vector<MtpFrame
   for (const auto& f : frames) {
     if (!f.is_eos) ++valid_frames;
   }
-  std::vector<std::uint32_t> packed(static_cast<std::size_t>(k_num_codebooks) * valid_frames, 0);
+  const std::size_t total = checked_mul_size(static_cast<std::size_t>(k_num_codebooks),
+                                             valid_frames, "pack_frames_codebook_major");
+  std::vector<std::uint32_t> packed(total, 0);
   std::size_t t = 0;
   for (const auto& f : frames) {
     if (f.is_eos) continue;
     for (int cb = 0; cb < k_num_codebooks; ++cb) {
       packed[static_cast<std::size_t>(cb) * valid_frames + t] = f.codes[cb];
+    }
+    ++t;
+  }
+  return packed;
+}
+
+std::vector<std::int32_t> pack_frames_for_fish_dac(const std::vector<MtpFrame>& frames,
+                                                   const Drama3CodecContract& contract) {
+  contract.validate();
+  std::size_t valid_frames = 0;
+  for (const auto& f : frames) {
+    if (!f.is_eos) ++valid_frames;
+  }
+  const std::size_t total = checked_mul_size(static_cast<std::size_t>(contract.num_codebooks),
+                                             valid_frames, "pack_frames_for_fish_dac");
+  std::vector<std::int32_t> packed(total, 0);
+  std::size_t t = 0;
+  for (const auto& f : frames) {
+    if (f.is_eos) continue;
+    for (int cb = 0; cb < contract.num_codebooks; ++cb) {
+      std::uint32_t raw_code = f.codes[cb];
+      if (cb == 0) {
+        if (raw_code < contract.semantic_token_offset) {
+          throw std::out_of_range(
+              "drama3::pack_frames_for_fish_dac: semantic code below semantic_token_offset");
+        }
+        raw_code -= contract.semantic_token_offset;
+      }
+      const int max_code = contract.codebook_size_for(cb);
+      if (raw_code >= static_cast<std::uint32_t>(max_code)) {
+        throw std::out_of_range("drama3::pack_frames_for_fish_dac: code " +
+                                std::to_string(raw_code) + " out of range [0, " +
+                                std::to_string(max_code) + ") at codebook " + std::to_string(cb));
+      }
+      packed[static_cast<std::size_t>(cb) * valid_frames + t] = static_cast<std::int32_t>(raw_code);
     }
     ++t;
   }
@@ -386,6 +450,27 @@ void CodebookMtpDecoder::validate_config_and_weights(const MtpConfig& cfg,
   if (!std::isfinite(cfg.rope_theta) || cfg.rope_theta <= 0.0f) {
     throw std::invalid_argument("drama3::CodebookMtpDecoder: rope_theta must be positive");
   }
+
+  // Checked products and narrowing guards before storing dimensions or allocating buffers.
+  const int q_dim = checked_mul_int(cfg.num_attention_heads, cfg.head_dim, "q_dim");
+  const int kv_dim = checked_mul_int(cfg.num_key_value_heads, cfg.head_dim, "kv_dim");
+  (void)checked_mul_size(static_cast<std::size_t>(q_dim), sizeof(float), "q buffer bytes");
+  (void)checked_mul_size(static_cast<std::size_t>(kv_dim), sizeof(float), "kv buffer bytes");
+  (void)checked_mul_size(static_cast<std::size_t>(cfg.hidden_size), sizeof(float), "h buffer bytes");
+  (void)checked_mul_size(static_cast<std::size_t>(cfg.max_codebooks),
+                         static_cast<std::size_t>(cfg.head_dim / 2), "rope table size");
+  (void)checked_mul_size(static_cast<std::size_t>(q_dim), static_cast<std::size_t>(cfg.hidden_size),
+                         "wq matrix elems");
+  (void)checked_mul_size(static_cast<std::size_t>(kv_dim),
+                         static_cast<std::size_t>(cfg.hidden_size), "wk/wv matrix elems");
+  (void)checked_mul_size(static_cast<std::size_t>(cfg.intermediate_size),
+                         static_cast<std::size_t>(cfg.hidden_size), "mlp matrix elems");
+  (void)checked_mul_size(static_cast<std::size_t>(cfg.semantic_vocab_size),
+                         static_cast<std::size_t>(cfg.slow_hidden_size), "semantic_lm_head elems");
+  (void)checked_mul_size(static_cast<std::size_t>(cfg.semantic_vocab_size),
+                         static_cast<std::size_t>(cfg.hidden_size), "semantic emb elems");
+  (void)checked_mul_size(static_cast<std::size_t>(cfg.codebook_vocab_size),
+                         static_cast<std::size_t>(cfg.hidden_size), "residual emb/head elems");
 
   if (cfg.slow_hidden_size != cfg.hidden_size && weights.input_proj_w == nullptr) {
     throw std::invalid_argument("drama3::CodebookMtpDecoder: input_proj_w required when slow_hidden_size != hidden_size");
@@ -432,15 +517,17 @@ void CodebookMtpDecoder::build_rope_table() {
 }
 
 void CodebookMtpDecoder::init(const MtpConfig& cfg, const MtpWeights& weights) {
+  initialized_ = false;
   validate_config_and_weights(cfg, weights);
+
+  const int q_dim = checked_mul_int(cfg.num_attention_heads, cfg.head_dim, "q_dim");
+  const int kv_dim = checked_mul_int(cfg.num_key_value_heads, cfg.head_dim, "kv_dim");
+
+  kv_cache_.init(cfg.num_layers, cfg.num_key_value_heads, cfg.head_dim, cfg.max_codebooks);
   cfg_ = cfg;
   weights_ = weights;
-
-  kv_cache_.init(cfg_.num_layers, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.max_codebooks);
   build_rope_table();
 
-  const int q_dim = cfg_.num_attention_heads * cfg_.head_dim;
-  const int kv_dim = cfg_.num_key_value_heads * cfg_.head_dim;
   h_.assign(static_cast<std::size_t>(cfg_.hidden_size), 0.0f);
   normed_.assign(static_cast<std::size_t>(cfg_.hidden_size), 0.0f);
   q_.assign(static_cast<std::size_t>(q_dim), 0.0f);

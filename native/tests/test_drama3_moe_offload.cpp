@@ -714,6 +714,42 @@ void test_bounds_and_invalid_inputs() {
                           nullptr);
     }, "forward_cuda without CUDA must fail closed");
   }
+
+  // Blocker #4 regression tests: provider dim mismatch, misaligned dense slice, truncated slice, overflow align.
+  {
+    const ExpertWeightLayout wrong_layout = make_dense_expert_layout(H + 1, I, WeightDtype::fp32);
+    InMemoryWeightProvider wrong_provider(1, E, wrong_layout);
+    for (int e = 0; e < E; ++e) {
+      std::memset(wrong_provider.mutable_expert_bytes(ExpertKey{0, e}), 0, wrong_layout.total_bytes);
+    }
+    MoeEngineConfig mismatch_cfg = ecfg;
+    mismatch_cfg.cache.slot_bytes = wrong_layout.total_bytes;
+    mismatch_cfg.cache.vram_budget_bytes = wrong_layout.total_bytes * 3;
+    MoeOffloadEngine mismatch_engine(mismatch_cfg);
+    require_throws([&]() {
+      mismatch_engine.forward_cpu(0, x.data(), logits.data(), T, wrong_provider,
+                                  guarded_out.data() + kGuard);
+    }, "provider hidden_dim mismatch must fail closed");
+
+    std::vector<std::byte> raw_buf(layout.total_bytes + 8, std::byte{0});
+    TensorSlice misaligned{raw_buf.data() + 1, layout.gate_bytes, I, H, WeightDtype::fp32};
+    require_throws([&]() { validate_dense_slice_for_backend(misaligned, I, H); },
+                   "misaligned fp32 slice must fail closed");
+
+    TensorSlice truncated{raw_buf.data(), layout.gate_bytes - 4, I, H, WeightDtype::fp32};
+    require_throws([&]() { validate_dense_slice_for_backend(truncated, I, H); },
+                   "truncated fp32 slice must fail closed");
+
+    require_throws([&]() { (void)checked_align_up_bytes(std::numeric_limits<std::size_t>::max(), 256); },
+                   "checked_align_up_bytes overflow must throw");
+
+    ExpertCacheConfig ovf_cache = ecfg.cache;
+    ovf_cache.slot_bytes = std::numeric_limits<std::size_t>::max();
+    ovf_cache.vram_budget_bytes = std::numeric_limits<std::size_t>::max();
+    ovf_cache.max_total_vram_bytes = std::numeric_limits<std::size_t>::max();
+    require_throws([&]() { ExpertCache bad_cache(ovf_cache); },
+                   "overflowing slot_bytes in ExpertCache must throw");
+  }
 }
 
 }  // namespace

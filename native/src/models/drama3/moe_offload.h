@@ -150,6 +150,13 @@ struct ExpertWeightsView {
 
 std::size_t dtype_elem_bytes(WeightDtype dtype) noexcept;
 std::size_t align_up_bytes(std::size_t bytes, std::size_t align_bytes) noexcept;
+std::size_t checked_align_up_bytes(std::size_t bytes, std::size_t align_bytes);
+void validate_router_config(const RouterConfig& cfg);
+void validate_expert_layout(const ExpertWeightLayout& layout, std::size_t max_slot_bytes);
+void validate_expert_view_for_engine(const ExpertWeightsView& view, int expected_hidden_dim,
+                                     int expected_inter_dim);
+void validate_dense_slice_for_backend(const TensorSlice& slice, int expected_rows,
+                                      int expected_cols);
 ExpertWeightLayout make_dense_expert_layout(int hidden_dim, int inter_dim, WeightDtype dtype,
                                             std::size_t tensor_align_bytes = k_slot_align_bytes);
 
@@ -435,6 +442,7 @@ const std::byte* cache_slot_device_ptr(const void* state, int slot_idx) noexcept
 std::byte* cache_host_backing_ptr(void* state, std::size_t offset_bytes) noexcept;
 const std::byte* cache_host_backing_ptr(const void* state, std::size_t offset_bytes) noexcept;
 std::size_t cache_host_backing_cap_bytes(const void* state) noexcept;
+void cache_bind_or_check_stream(void* state, StreamHandle compute_stream);
 std::byte* cache_next_staging_ptr(void* state, StreamHandle compute_stream);
 void cache_async_h2d_slot(void* state, int slot_idx, const std::byte* host_src,
                           std::size_t payload_bytes, StreamHandle compute_stream);

@@ -511,6 +511,20 @@ void test_negative_validation() {
     require(throws_exception([&] { uninit.init(fx.cfg, bad_w); }),
             "missing input_proj_w with slow_hidden != hidden must throw");
   }
+  // Blocker #7 regression tests: overflowing KV and attention dim products must throw before allocating.
+  {
+    MtpKvCache kv;
+    require(throws_exception([&] { kv.init(1, 1 << 20, 1 << 12, 10); }),
+            "MtpKvCache::init signed int kv_dim overflow must throw");
+  }
+  {
+    MtpConfig bad = fx.cfg;
+    bad.num_attention_heads = 1 << 20;
+    bad.num_key_value_heads = 1 << 10;
+    bad.head_dim = 1 << 12;
+    require(throws_exception([&] { uninit.init(bad, fx.weights); }),
+            "CodebookMtpDecoder::init q_dim overflow must throw");
+  }
 }
 
 }  // namespace

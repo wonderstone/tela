@@ -9,7 +9,18 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+static_assert(std::is_constructible_v<h3::drama3::OverlapAddStream, const h3::drama3::FishDacDecoder&>,
+              "OverlapAddStream must accept lvalue FishDacDecoder");
+static_assert(!std::is_constructible_v<h3::drama3::OverlapAddStream, h3::drama3::FishDacDecoder&&>,
+              "OverlapAddStream must reject rvalue FishDacDecoder");
+static_assert(!std::is_constructible_v<h3::drama3::OverlapAddStream, const h3::drama3::FishDacDecoder&&>,
+              "OverlapAddStream must reject const rvalue FishDacDecoder");
+static_assert(!std::is_constructible_v<h3::drama3::OverlapAddStream, h3::drama3::FishDacDecoder&&,
+                                       h3::drama3::ChunkDecodeConfig>,
+              "OverlapAddStream must reject rvalue FishDacDecoder with config");
 
 namespace {
 
@@ -481,6 +492,86 @@ void test_wav_pcm16_44100() {
   std::filesystem::remove(tmp_wav);
 }
 
+void test_shortened_pcm_and_checked_arithmetic() {
+  using namespace h3::drama3;
+
+  // Blocker #9: shortened final_conv padding must fail closed in chunked/streaming overlap-add
+  // instead of reading past decoded audio.
+  FishDacConfig cfg;
+  cfg.num_codebooks = 10;
+  cfg.codebook_size = 16;
+  cfg.codebook_dim = 4;
+  cfg.latent_dim = 4;
+  cfg.decoder_dim = 8;
+  cfg.out_channels = 1;
+  cfg.upsample_rates = {4, 2};
+  cfg.residual_dilations = {1, 3, 9};
+
+  FishDacWeights short_w = make_initialized_weights(cfg, /*seed=*/99, /*weight_scale=*/0.1f);
+  short_w.final_conv.left_pad = 0;
+  short_w.final_conv.right_pad = 0;  // k=7 without padding shortens PCM by 6 samples
+  FishDacDecoder short_dec(std::move(short_w));
+
+  ChunkDecodeConfig chunk_cfg;
+  chunk_cfg.chunk_frames = 8;
+  chunk_cfg.overlap_frames = 2;
+  std::vector<std::int32_t> codes(std::size_t(cfg.num_codebooks) * 16u, 0);
+
+  bool chunked_threw = false;
+  try {
+    (void)short_dec.decode_chunked_cpu(codes.data(), 16, chunk_cfg);
+  } catch (const std::runtime_error&) {
+    chunked_threw = true;
+  }
+  require(chunked_threw, "decode_chunked_cpu with shortened PCM must throw fail-closed");
+
+  OverlapAddStream stream(short_dec, chunk_cfg);
+  bool stream_threw = false;
+  try {
+    (void)stream.push_codes(codes.data(), 16);
+  } catch (const std::runtime_error&) {
+    stream_threw = true;
+  }
+  require(stream_threw, "OverlapAddStream with shortened PCM must throw fail-closed");
+
+  // Checked signed arithmetic on conv lengths and ChunkDecodeConfig.
+  ChunkDecodeConfig ovf_chunk;
+  ovf_chunk.chunk_frames = 10;
+  ovf_chunk.overlap_frames = std::numeric_limits<int>::max();
+  bool chunk_cfg_threw = false;
+  try {
+    ovf_chunk.validate();
+  } catch (const std::invalid_argument&) {
+    chunk_cfg_threw = true;
+  }
+  require(chunk_cfg_threw, "overflowing overlap_frames in ChunkDecodeConfig must fail");
+
+  ConvTranspose1dLayer huge_tc;
+  huge_tc.stride = 8;
+  huge_tc.kernel_size = 16;
+  bool tc_threw = false;
+  try {
+    (void)conv_transpose1d_out_frames(std::numeric_limits<int>::max() / 2, huge_tc);
+  } catch (const std::overflow_error&) {
+    tc_threw = true;
+  }
+  require(tc_threw, "overflowing conv_transpose1d_out_frames must throw overflow_error");
+
+  Conv1dLayer huge_c;
+  huge_c.stride = 1;
+  huge_c.kernel_size = 1;
+  huge_c.dilation = 1;
+  huge_c.left_pad = std::numeric_limits<int>::max();
+  huge_c.right_pad = 1;
+  bool c_threw = false;
+  try {
+    (void)conv1d_out_frames(100, huge_c);
+  } catch (const std::overflow_error&) {
+    c_threw = true;
+  }
+  require(c_threw, "overflowing conv1d_out_frames must throw overflow_error");
+}
+
 }  // namespace
 
 int main() {
@@ -492,7 +583,8 @@ int main() {
     test_full_decoder_upsampling_and_bounds();
     test_chunked_and_streaming_overlap_add();
     test_wav_pcm16_44100();
-    std::printf("test_drama3_fish_dac: ALL 7 SUITES PASSED\n");
+    test_shortened_pcm_and_checked_arithmetic();
+    std::printf("test_drama3_fish_dac: ALL 8 SUITES PASSED\n");
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "test_drama3_fish_dac FAILED: %s\n", ex.what());
