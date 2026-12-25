@@ -489,12 +489,18 @@ def export_lyric_tables(dr2_root: Path, out_dir: Path, extra_word_list: Path | N
         except Exception:
             continue
 
+    for punc in (",", "，", ".", "。", "!", "！", "?", "？"):
+        if punc in vmap:
+            chars[punc] = [int(vmap[punc]) + 1]
+    if "," in vmap and "，" not in chars:
+        chars["，"] = [int(vmap[","]) + 1]
+
     if not words and not chars:
         sys.exit("CNENTokenizer produced zero lexicon entries")
 
     # Capture upstream whole-line references and verify the word separator token is emitted between words.
     line_parity: dict[str, list[int]] = {}
-    for sample_line in ("hello world", "hello 温暖", "温暖明亮"):
+    for sample_line in ("hello world", "hello 温暖", "温暖明亮", "温暖，明亮"):
         line_ids = [int(x) for x in tok.encode(sample_line) if 1 <= int(x) <= 499]
         if line_ids:
             line_parity[sample_line] = line_ids

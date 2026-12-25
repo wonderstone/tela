@@ -274,7 +274,7 @@ TinyWeights make_tiny_text_encoder(const fs::path& dir, bool as_f16, bool with_l
     const json lex = {
         {"word_separator_id", 5},
         {"words", {{"hello", {11, 12, 13, 14}}, {"world", {15, 16, 13, 17}}}},
-        {"chars", {{"\xE6\xB8\xA9", {21, 22}}, {"\xE6\x9A\x96", {23, 24}}}},
+        {"chars", {{"\xE6\xB8\xA9", {21, 22}}, {"\xE6\x9A\x96", {23, 24}}, {",", {1}}, {"\xEF\xBC\x8C", {1}}}},
         {"graphemes", {{"a", {25}}}},
     };
     std::ofstream(dir / "lyric_lexicon.json") << lex.dump(2);
@@ -593,19 +593,16 @@ void check_native_text_encoder_and_lyrics_e2e(const fs::path& tmp) {
   // "▁indie" (4), "▁" (7), "温暖" (10, preferred over 温+暖 because -0.5 > -1.1 + -1.1)
   require(tok_zh == std::vector<std::int32_t>({0, 4, 7, 10, 2}), "ZH+EN Viterbi Unigram tokenization");
 
-  // Unicode whitespace parity: NBSP (\u00a0), EN QUAD (\u2000), EM SPACE (\u2003), IDEOGRAPHIC SPACE (\u3000).
+  // Hugging Face Metaspace replaces ASCII space ' ' only; interior NBSP (\u00a0) stays intact as a single segment
+  // unless normalized earlier, while leading/trailing Unicode whitespace is stripped by trim_whitespace.
   const std::vector<std::int32_t> tok_warm_space = te.tokenize_style("warm piano");
   require(tok_warm_space == std::vector<std::int32_t>({0, 12, 13, 2}), "warm piano baseline");
-  require(te.tokenize_style("warm\xC2\xA0piano") == tok_warm_space, "warm\\u00a0piano matches warm piano");
-  require(te.tokenize_style("warm\xE2\x80\x80piano") == tok_warm_space, "warm\\u2000piano matches warm piano");
-  require(te.tokenize_style("warm\xE2\x80\x83\xE3\x80\x80piano") == tok_warm_space,
-          "warm\\u2003\\u3000piano matches warm piano");
-  require(te.tokenize_style("\xC2\xA0warm\xC2\xA0piano\xE3\x80\x80") == tok_warm_space,
+  require(te.tokenize_style("warm\xC2\xA0piano") != tok_warm_space,
+          "interior NBSP stays intact under HF Metaspace (not split into ASCII space)");
+  require(te.tokenize_style("\xC2\xA0warm piano\xE3\x80\x80") == tok_warm_space,
           "leading/trailing Unicode spaces trimmed");
   const std::vector<std::int32_t> tok_mixed = te.tokenize_style("warm \xE6\xB8\xA9\xE6\x9A\x96\xE6\x98\x8E\xE4\xBA\xAE piano");
   require(tok_mixed == std::vector<std::int32_t>({0, 12, 7, 10, 14, 13, 2}), "EN+ZH mixed prompt tokenization");
-  require(te.tokenize_style("warm\xC2\xA0\xE6\xB8\xA9\xE6\x9A\x96\xE6\x98\x8E\xE4\xBA\xAE\xE3\x80\x80piano") == tok_mixed,
-          "EN+ZH mixed prompt with NBSP & ideographic space");
   // Exported normalizer Replace ("``" -> "\"") must take effect before Metaspace/Viterbi.
   require(te.tokenize_style("`` warm") == std::vector<std::int32_t>({0, 15, 12, 2}),
           "exported normalizer Replace rule applied");
@@ -658,8 +655,11 @@ void check_native_text_encoder_and_lyrics_e2e(const fs::path& tmp) {
           "multiword EN with NBSP emits word separator id 5");
   require(te.encode_lyrics("[verse]\nHello, world!\n[chorus]\n\xE6\xB8\xA9\xE6\x9A\x96", false) ==
               std::vector<std::int32_t>(
-                  {500, 511, 503, 511, 11, 12, 13, 14, 5, 15, 16, 13, 17, 511, 504, 511, 21, 22, 23, 24, 511}),
-          "EN+ZH sung lyrics preserve '_' separator id 5 between words and omit inside contiguous ZH");
+                  {500, 511, 503, 511, 11, 12, 13, 14, 1, 15, 16, 13, 17, 511, 504, 511, 21, 22, 23, 24, 511}),
+          "EN+ZH sung lyrics preserve comma id 1 and omit word separator inside contiguous ZH");
+  require(te.encode_lyrics("[verse]\n\xE6\xB8\xA9\xEF\xBC\x8C\xE6\x9A\x96", false) ==
+              std::vector<std::int32_t>({500, 511, 503, 511, 21, 22, 1, 23, 24, 511}),
+          "Chinese comma preserved as shifted id 1");
   require(te.encode_lyrics("[verse]\nhello \xE6\xB8\xA9\xE6\x9A\x96 world", false) ==
               std::vector<std::int32_t>(
                   {500, 511, 503, 511, 11, 12, 13, 14, 5, 21, 22, 23, 24, 5, 15, 16, 13, 17, 511}),

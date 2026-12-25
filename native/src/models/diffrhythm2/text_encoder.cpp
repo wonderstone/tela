@@ -798,6 +798,27 @@ struct UnigramTokenizer {
     const std::string_view trimmed = trim_whitespace(text);
     if (trimmed.empty()) return {};
 
+    auto split_metaspace = [&](const std::string& s, std::vector<std::string>& dst) {
+      if (!metaspace_split) {
+        dst.push_back(s);
+        return;
+      }
+      const std::size_t rep_len = metaspace_rep.size();
+      std::size_t start = 0;
+      while (start < s.size()) {
+        const std::size_t search_from =
+            (s.compare(start, rep_len, metaspace_rep) == 0) ? (start + rep_len) : (start + 1);
+        const std::size_t next =
+            (search_from < s.size()) ? s.find(metaspace_rep, search_from) : std::string::npos;
+        if (next == std::string::npos) {
+          dst.push_back(s.substr(start));
+          break;
+        }
+        dst.push_back(s.substr(start, next - start));
+        start = next;
+      }
+    };
+
     std::vector<std::string> segments;
     if (use_whitespace_split) {
       std::string cur;
@@ -815,11 +836,15 @@ struct UnigramTokenizer {
       }
       if (!cur.empty()) segments.push_back(std::move(cur));
       if (use_metaspace) {
+        std::vector<std::string> out;
         for (std::size_t k = 0; k < segments.size(); ++k) {
           const bool add = (prepend_scheme == PrependScheme::always) || (prepend_scheme == PrependScheme::first && k == 0);
-          if (add && segments[k].compare(0, metaspace_rep.size(), metaspace_rep) != 0)
-            segments[k] = metaspace_rep + segments[k];
+          std::string seg = segments[k];
+          if (add && seg.compare(0, metaspace_rep.size(), metaspace_rep) != 0)
+            seg = metaspace_rep + seg;
+          split_metaspace(seg, out);
         }
+        return out;
       }
       return segments;
     }
@@ -829,43 +854,22 @@ struct UnigramTokenizer {
       return segments;
     }
 
-    // Metaspace: collapse Unicode whitespace runs to metaspace_rep, prepend if configured, and split before metaspace_rep.
+    // Hugging Face Metaspace: replaces ASCII space ' ' with metaspace_rep (leaving interior NBSP etc. intact
+    // unless normalized earlier), prepends if configured, and splits before metaspace_rep when split=true.
     std::string joined;
     joined.reserve(trimmed.size() + 16);
     const bool add_prefix = (prepend_scheme == PrependScheme::always) || (prepend_scheme == PrependScheme::first);
     if (add_prefix && trimmed.compare(0, metaspace_rep.size(), metaspace_rep) != 0) joined += metaspace_rep;
-    bool in_ws = false;
     for (std::size_t i = 0; i < trimmed.size();) {
       const Utf8Cp u = decode_utf8(trimmed, i);
-      if (is_unicode_whitespace(u.cp)) {
-        if (!in_ws) {
-          joined += metaspace_rep;
-          in_ws = true;
-        }
+      if (u.cp == ' ') {
+        joined += metaspace_rep;
       } else {
-        in_ws = false;
         joined.append(trimmed.data() + i, u.len);
       }
       i += u.len;
     }
-    if (!metaspace_split) {
-      segments.push_back(std::move(joined));
-      return segments;
-    }
-    const std::size_t rep_len = metaspace_rep.size();
-    std::size_t start = 0;
-    while (start < joined.size()) {
-      const std::size_t search_from =
-          (joined.compare(start, rep_len, metaspace_rep) == 0) ? (start + rep_len) : (start + 1);
-      const std::size_t next =
-          (search_from < joined.size()) ? joined.find(metaspace_rep, search_from) : std::string::npos;
-      if (next == std::string::npos) {
-        segments.push_back(joined.substr(start));
-        break;
-      }
-      segments.push_back(joined.substr(start, next - start));
-      start = next;
-    }
+    split_metaspace(joined, segments);
     return segments;
   }
 
@@ -1054,7 +1058,15 @@ struct LyricTable {
         const unsigned char c = static_cast<unsigned char>(line[i]);
         if (c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':' || c == '"' || c == '(' ||
             c == ')' || c == '-') {
-          if (has_emitted) pending_sep = true;
+          const std::string punc(1, char(c));
+          if (const auto pit = chars.find(punc); pit != chars.end()) {
+            out.insert(out.end(), pit->second.begin(), pit->second.end());
+            has_emitted = true;
+            pending_sep = false;
+            last_script = Script::none;
+          } else if (has_emitted) {
+            pending_sep = true;
+          }
           ++i;
           continue;
         }
@@ -1089,14 +1101,33 @@ struct LyricTable {
       const std::string ch_str(line.data() + i, u.len);
       i += u.len;
       if (const auto it = chars.find(ch_str); it != chars.end()) {
-        emit_boundary(Script::zh);
-        out.insert(out.end(), it->second.begin(), it->second.end());
+        const bool is_punc = (ch_str == "\xEF\xBC\x8C" || ch_str == "\xE3\x80\x82" || ch_str == "\xEF\xBC\x81" ||
+                              ch_str == "\xEF\xBC\x9F" || ch_str == "\xE3\x80\x81" || ch_str == "\xEF\xBC\x9B" ||
+                              ch_str == "\xEF\xBC\x9A");
+        if (is_punc) {
+          out.insert(out.end(), it->second.begin(), it->second.end());
+          has_emitted = true;
+          pending_sep = false;
+          last_script = Script::none;
+        } else {
+          emit_boundary(Script::zh);
+          out.insert(out.end(), it->second.begin(), it->second.end());
+        }
       } else if (u.len > 1) {
         if (ch_str == "\xEF\xBC\x8C" || ch_str == "\xE3\x80\x82" || ch_str == "\xEF\xBC\x81" ||
             ch_str == "\xEF\xBC\x9F" || ch_str == "\xE3\x80\x81" || ch_str == "\xEF\xBC\x9B" ||
             ch_str == "\xEF\xBC\x9A" || ch_str == "\xE2\x80\x9C" || ch_str == "\xE2\x80\x9D" ||
             ch_str == "\xE2\x80\x98" || ch_str == "\xE2\x80\x99" || ch_str == "\xEF\xBC\x88" ||
             ch_str == "\xEF\xBC\x89") {
+          if (ch_str == "\xEF\xBC\x8C") {
+            if (const auto cit = chars.find(","); cit != chars.end()) {
+              out.insert(out.end(), cit->second.begin(), cit->second.end());
+              has_emitted = true;
+              pending_sep = false;
+              last_script = Script::none;
+              continue;
+            }
+          }
           if (has_emitted) pending_sep = true;
           continue;
         }
