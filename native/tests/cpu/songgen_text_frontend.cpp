@@ -1,19 +1,26 @@
 // Pure-CPU (zero-CUDA, macOS + Linux + Windows buildable) unit tests for Tencent SongGeneration (LeVo)
 // natural-language text-to-music frontend:
 //   1. /generate JSON request parsing (style/caption/description, lyrics, instrumental, duration_s, output_mode,
-//      backwards-compatible vocal_codes/bgm_codes and conditions_path, fail-closed guards).
-//   2. Qwen2-7B base BPE tokenizer + SongGeneration added structure tokens (zero collision with Qwen2.5/3 IDs).
-//   3. Tokenizer discovery (explicit dir, <model_dir>/tokenizer, <model_dir>/prompt_encoder, fail-closed error).
+//      backwards-compatible vocal_codes/bgm_codes and conditions_path, BGM+lyrics rejection, fail-closed guards).
+//   2. Qwen2-7B base BPE tokenizer + SongGeneration added structure tokens, plus fail-closed validation of both
+//      vocab.json+merges.txt and tokenizer.json against Qwen2-7B base vocab size, anchor IDs, and merge ranks.
+//   3. Deterministic tokenizer discovery via explicit candidate lists (works identically with or without H3_ASSETS_DIR).
 //   4. TextConditioner exact embedding lookup math against F32 / BF16 / F16 safetensors (v1 and v2), structure span
-//      embeddings, null prompt_audio EOT + padding rows, CFG uncond rows, instrumental '.' conditioning, and
+//      embeddings, null prompt_audio EOT + padding rows, CFG uncond rows, instrumental + BGM '.' normalization, and
 //      fail-closed validation on missing conditioner tensors.
+//   5. Decoupled TextFrontend + Service lifecycle: explicit missing/invalid --songgen-tokenizer-dir and files
+//      disappearing before lazy load keep legacy codes/conditions working, return HTTP 400 (std::invalid_argument,
+//      never HTTP 500) naming expected files and searched paths, and report identical frontend.text in /health.
 #include "h3/songgen_conditioner.h"
 #include "models/text/tokenizer.h"
 #include "songgen_service.h"
+#include "songgen_text_frontend.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +28,8 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -51,8 +60,87 @@ void expect_err(auto&& fn, const std::string& needle, const std::string& label) 
   require(err.find(needle) != std::string::npos, label + ": expected '" + needle + "' in '" + err + "'");
 }
 
+void expect_http_400(auto&& fn, const std::string& needle, const std::string& label) {
+  bool saw_invalid_arg = false;
+  std::string err;
+  try {
+    fn();
+  } catch (const std::invalid_argument& e) {
+    saw_invalid_arg = true;
+    err = e.what();
+  } catch (const std::exception& e) {
+    throw std::runtime_error(label + ": expected std::invalid_argument (HTTP 400), got other exception: " + e.what());
+  }
+  require(saw_invalid_arg, label + ": expected std::invalid_argument (HTTP 400)");
+  require(err.find(needle) != std::string::npos, label + ": expected '" + needle + "' in '" + err + "'");
+}
+
 fs::path repo_root() {
   return fs::weakly_canonical(fs::path(__FILE__)).parent_path().parent_path().parent_path().parent_path();
+}
+
+fs::path make_unique_tmp_dir(const char* prefix) {
+  const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+  std::random_device rd;
+  const std::uint64_t salt = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+  const fs::path dir =
+      fs::temp_directory_path() / (std::string(prefix) + "_" + std::to_string(tick) + "_" + std::to_string(salt));
+  fs::create_directories(dir);
+  return dir;
+}
+
+std::string read_all_bytes(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary | std::ios::ate);
+  require(bool(in), "cannot open " + p.string());
+  const auto sz = in.tellg();
+  std::string buf(static_cast<std::size_t>(std::max<std::streamoff>(sz, 0)), '\0');
+  in.seekg(0);
+  if (sz > 0) require(bool(in.read(buf.data(), sz)), "failed reading " + p.string());
+  return buf;
+}
+
+void write_all_bytes(const fs::path& p, const std::string& data) {
+  std::ofstream out(p, std::ios::binary);
+  require(bool(out), "cannot write " + p.string());
+  out.write(data.data(), static_cast<std::streamsize>(data.size()));
+  require(bool(out), "failed writing " + p.string());
+}
+
+// Fast streaming assembly of a genuine Qwen2-7B tokenizer.json from bundled vocab.json + merges.txt.
+void write_qwen2_tokenizer_json(const fs::path& dst_file, const fs::path& asset_tok, std::int32_t eot_id = 151643,
+                                bool swap_first_merges = false) {
+  const std::string vocab_raw = read_all_bytes(asset_tok / "vocab.json");
+  const std::string merges_raw = read_all_bytes(asset_tok / "merges.txt");
+  std::vector<std::string> merges;
+  merges.reserve(152000);
+  std::size_t pos = 0;
+  while (pos < merges_raw.size()) {
+    std::size_t nl = merges_raw.find('\n', pos);
+    if (nl == std::string::npos) nl = merges_raw.size();
+    std::string line = merges_raw.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    pos = nl + 1;
+    if (line.empty() || (merges.empty() && line.starts_with("#version:"))) continue;
+    merges.push_back(std::move(line));
+  }
+  require(merges.size() == 151387, "expected 151387 bundled merges");
+  if (swap_first_merges) std::swap(merges[0], merges[1]);
+
+  std::ofstream out(dst_file, std::ios::binary);
+  require(bool(out), "cannot create " + dst_file.string());
+  out << "{\"added_tokens\":["
+      << "{\"id\":" << eot_id << ",\"content\":\"<|endoftext|>\",\"special\":true},"
+      << "{\"id\":151644,\"content\":\"<|im_start|>\",\"special\":true},"
+      << "{\"id\":151645,\"content\":\"<|im_end|>\",\"special\":true}"
+      << "],\"model\":{\"type\":\"BPE\",\"vocab\":";
+  out.write(vocab_raw.data(), static_cast<std::streamsize>(vocab_raw.size()));
+  out << ",\"merges\":[";
+  for (std::size_t i = 0; i < merges.size(); ++i) {
+    if (i) out << ',';
+    out << json(merges[i]).dump();
+  }
+  out << "]}}";
+  require(bool(out), "failed writing " + dst_file.string());
 }
 
 std::uint16_t f32_to_bf16(float x) {
@@ -219,6 +307,11 @@ void test_request_parsing(const fs::path& tmp) {
               ri.mode == sg::Mode::bgm && ri.frames == 300 && ri.base64,
           "caption + instrumental request");
 
+  // bgm without lyrics is valid
+  const json bgm_ok = {{"style", "ambient piano"}, {"output_mode", "bgm"}, {"response_format", "base64"}};
+  const sg::Request rb = sg::parse_request(bgm_ok, lim);
+  require(rb.source == sg::Source::text && rb.mode == sg::Mode::bgm && rb.lyrics.empty(), "bgm without lyrics");
+
   // description alias + default output_mode == mixed
   const json desc = {{"description", "acoustic folk guitar"}, {"response_format", "base64"}};
   const sg::Request rd = sg::parse_request(desc, lim);
@@ -239,37 +332,44 @@ void test_request_parsing(const fs::path& tmp) {
   const sg::Request rcond = sg::parse_request(cond, lim);
   require(rcond.source == sg::Source::conditions, "backwards-compatible conditions_path");
 
-  // Fail-closed guards
-  expect_err([&] { sg::parse_request({{"style", "pop"}, {"duration_s", 61.0}, {"response_format", "base64"}}, lim); },
-             "'duration_s' must be in", "duration past --songgen-max-duration");
-  expect_err([&] { sg::parse_request({{"style", "pop"}, {"caption", "rock"}, {"response_format", "base64"}}, lim); },
-             "not both", "conflicting style aliases");
-  expect_err([&] {
+  // Fail-closed guards (all HTTP 400 std::invalid_argument)
+  expect_http_400([&] { sg::parse_request({{"style", "pop"}, {"duration_s", 61.0}, {"response_format", "base64"}}, lim); },
+                  "'duration_s' must be in", "duration past --songgen-max-duration");
+  expect_http_400([&] { sg::parse_request({{"style", "pop"}, {"caption", "rock"}, {"response_format", "base64"}}, lim); },
+                  "not both", "conflicting style aliases");
+  expect_http_400([&] {
     sg::parse_request({{"style", "pop"}, {"lyrics", "[verse] hi"}, {"instrumental", true}, {"response_format", "base64"}},
                       lim);
   }, "'instrumental': true cannot be combined with non-empty", "instrumental with non-empty lyrics");
-  expect_err([&] {
+  expect_http_400([&] {
+    sg::parse_request({{"style", "pop"}, {"lyrics", "[verse] hi"}, {"output_mode", "bgm"}, {"response_format", "base64"}},
+                      lim);
+  }, "\"bgm\" cannot be combined with non-empty", "bgm mode with non-empty lyrics");
+  expect_http_400([&] {
     sg::parse_request({{"style", "pop"}, {"instrumental", true}, {"output_mode", "vocal"}, {"response_format", "base64"}},
                       lim);
   }, "output_mode", "instrumental with vocal output_mode");
-  expect_err([&] { sg::parse_request({{"style", "pop"}, {"vocal_codes", {1}}, {"bgm_codes", {1}}, {"response_format", "base64"}}, lim); },
-             "only one source", "mixing text and codes");
-  expect_err([&] { sg::parse_request({{"instrumental", true}, {"response_format", "base64"}}, lim); },
-             "non-empty", "instrumental without style");
-  expect_err([&] { sg::parse_request({{"prompt_audio_path", (tmp / "p.wav").string()}, {"response_format", "base64"}}, lim); },
-             "prompt-audio encoder", "prompt_audio still rejected");
+  expect_http_400([&] {
+    sg::parse_request({{"style", "pop"}, {"vocal_codes", {1}}, {"bgm_codes", {1}}, {"response_format", "base64"}}, lim);
+  }, "only one source", "mixing text and codes");
+  expect_http_400([&] { sg::parse_request({{"instrumental", true}, {"response_format", "base64"}}, lim); },
+                  "non-empty", "instrumental without style");
+  expect_http_400([&] {
+    sg::parse_request({{"prompt_audio_path", (tmp / "p.wav").string()}, {"response_format", "base64"}}, lim);
+  }, "prompt-audio encoder", "prompt_audio still rejected");
 
   sg::Limits missing_tok = lim;
   missing_tok.text_frontend_ready = false;
   missing_tok.text_frontend_error = "Qwen2 BPE tokenizer files missing (expected vocab.json + merges.txt or tokenizer.json)";
-  expect_err([&] { sg::parse_request(full, missing_tok); }, "vocab.json + merges.txt or tokenizer.json",
-             "fail closed when tokenizer missing");
+  expect_http_400([&] { sg::parse_request(full, missing_tok); }, "vocab.json + merges.txt or tokenizer.json",
+                  "fail closed when tokenizer missing");
   // Codes still work even when tokenizer is missing.
   require(sg::parse_request(codes, missing_tok).source == sg::Source::codes, "codes work without tokenizer");
 }
 
-void test_tokenizer_and_discovery(const fs::path& tmp, const fs::path& asset_tok) {
+void test_tokenizer_validation_and_discovery(const fs::path& tmp, const fs::path& asset_tok) {
   require(h3::songgen::has_tokenizer_files(asset_tok), "bundled qwen2-tokenizer has vocab.json + merges.txt");
+  h3::songgen::validate_tokenizer_dir(asset_tok);
 
   // SongGeneration structure tokens must land on 151646..151658 without colliding with Qwen2.5/3 tokens.
   const std::vector<std::pair<std::string_view, std::int32_t>> added = {
@@ -278,50 +378,115 @@ void test_tokenizer_and_discovery(const fs::path& tmp, const fs::path& asset_tok
       {"[outro-short]", 151652}, {"[silence]", 151658},
   };
   const h3::text_encoder::Tokenizer tok = h3::text_encoder::Tokenizer::from_base_bpe(asset_tok, added);
-  require(tok.token_to_id("<|im_start|>") == 151644 && tok.token_to_id("[verse]") == 151646 &&
+  require(tok.token_to_id("<|endoftext|>") == 151643 && tok.token_to_id("<|im_start|>") == 151644 &&
+              tok.token_to_id("a") == 64 && tok.token_to_id("0") == 15 && tok.token_to_id("[verse]") == 151646 &&
               tok.token_to_id("[silence]") == 151658 && !tok.token_to_id("<think>").has_value(),
           "exact Qwen2-7B + SongGeneration special token IDs");
-  const std::vector<std::int32_t> ids = tok.encode("<|im_start|>[intro-short] ; [verse] 你好世界.hello ; [outro-short]");
+  const std::string sample_text = "<|im_start|>[intro-short] ; [verse] 你好世界.hello ; [outro-short]";
+  const std::vector<std::int32_t> ids = tok.encode(sample_text);
   require(ids.size() >= 6 && ids[0] == 151644 && ids[1] == 151649 && ids.back() == 151652,
           "bilingual lyrics + structure tokens");
   require(std::find(ids.begin(), ids.end(), 151646) != ids.end(), "[verse] emitted as single special token 151646");
 
-  // Discovery order: explicit dir -> <root>/tokenizer -> <root>/prompt_encoder; missing fails closed naming files.
+  // Deterministic empty/missing candidate search (works identically even when h3_songgen has -DH3_ASSETS_DIR).
   const fs::path fake_root = tmp / "model_root";
   const fs::path empty_dir = tmp / "empty_tok";
   fs::create_directories(fake_root / "prompt_encoder");
   fs::create_directories(empty_dir);
   expect_err([&] { h3::songgen::find_tokenizer_dir(fake_root, empty_dir); },
              "vocab.json + merges.txt or tokenizer.json", "invalid explicit tokenizer dir");
-#ifndef H3_ASSETS_DIR
-  expect_err([&] { h3::songgen::find_tokenizer_dir(fake_root); },
-             "vocab.json + merges.txt or tokenizer.json", "missing tokenizer fails closed naming expected files");
-#endif
+  expect_err([&] { h3::songgen::find_tokenizer_dir(fake_root, empty_dir); }, empty_dir.string(),
+             "explicit missing tokenizer names searched path");
+  const std::array<fs::path, 2> missing_cands = {fake_root / "tokenizer", fake_root / "prompt_encoder"};
+  expect_err([&] { h3::songgen::find_tokenizer_dir(std::span<const fs::path>(missing_cands)); },
+             "vocab.json + merges.txt or tokenizer.json", "empty candidate search fails closed naming expected files");
+  expect_err([&] { h3::songgen::find_tokenizer_dir(std::span<const fs::path>(missing_cands)); },
+             (fake_root / "prompt_encoder").string(), "empty candidate search names searched paths");
 
-  // Minimal valid tokenizer.json in <root>/prompt_encoder is discovered and loadable.
-  const json mini_tok = {
+  // Negative tests: wrong/corrupt tokenizers MUST be rejected fail-closed (both layouts).
+  // 1) Toy tokenizer.json mapping a -> 0 (not Qwen2-7B): rejected by from_base_bpe AND find_tokenizer_dir.
+  const fs::path toy_dir = tmp / "toy_tok";
+  fs::create_directories(toy_dir);
+  const json toy_tok = {
       {"model", {{"type", "BPE"}, {"vocab", {{"a", 0}, {"b", 1}, {".", 13}}}, {"merges", json::array()}}},
       {"added_tokens", json::array()},
   };
+  write_all_bytes(toy_dir / "tokenizer.json", toy_tok.dump());
+  expect_err([&] { h3::text_encoder::Tokenizer::from_base_bpe(toy_dir, added); }, "expected base vocab size 151643",
+             "toy tokenizer.json rejected by from_base_bpe");
+  const std::array<fs::path, 1> toy_cands = {toy_dir};
+  expect_err([&] { h3::songgen::find_tokenizer_dir(std::span<const fs::path>(toy_cands)); }, "invalid Qwen2-7B BPE",
+             "toy tokenizer.json rejected by discovery");
+
+  // 2) Full-size vocab.json with tampered anchor (a -> 65, b -> 64): rejected fail-closed.
+  const fs::path bad_vocab_dir = tmp / "bad_vocab_tok";
+  fs::create_directories(bad_vocab_dir);
   {
-    std::ofstream f(fake_root / "prompt_encoder" / "tokenizer.json");
-    f << mini_tok.dump();
+    json bad_v = json::parse(read_all_bytes(asset_tok / "vocab.json"));
+    bad_v["a"] = 65;
+    bad_v["b"] = 64;
+    write_all_bytes(bad_vocab_dir / "vocab.json", bad_v.dump());
+    fs::copy_file(asset_tok / "merges.txt", bad_vocab_dir / "merges.txt", fs::copy_options::overwrite_existing);
   }
-  require(h3::songgen::find_tokenizer_dir(fake_root) == fake_root / "prompt_encoder",
-          "discovers tokenizer.json inside prompt_encoder/");
-  const std::vector<std::pair<std::string_view, std::int32_t>> mini_added = {{"<|im_start|>", 151644}};
-  const h3::text_encoder::Tokenizer mini =
-      h3::text_encoder::Tokenizer::from_base_bpe(fake_root / "prompt_encoder", mini_added);
-  require(mini.encode("<|im_start|>ab.") == std::vector<std::int32_t>({151644, 0, 1, 13}),
-          "from_base_bpe loads tokenizer.json");
+  expect_err([&] { h3::text_encoder::Tokenizer::from_base_bpe(bad_vocab_dir, added); }, "vocab anchor 'a'",
+             "tampered vocab.json anchor rejected");
+
+  // 3) Full-size merges.txt with swapped merge ranks (rank 0 <-> rank 1): rejected fail-closed.
+  const fs::path bad_merges_dir = tmp / "bad_merges_tok";
+  fs::create_directories(bad_merges_dir);
+  {
+    fs::copy_file(asset_tok / "vocab.json", bad_merges_dir / "vocab.json", fs::copy_options::overwrite_existing);
+    const std::string raw = read_all_bytes(asset_tok / "merges.txt");
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+      std::size_t nl = raw.find('\n', pos);
+      if (nl == std::string::npos) nl = raw.size();
+      lines.push_back(raw.substr(pos, nl - pos));
+      pos = nl + 1;
+    }
+    const std::size_t first = (!lines.empty() && lines[0].starts_with("#version:")) ? 1 : 0;
+    require(first + 1 < lines.size(), "merges has at least 2 entries");
+    std::swap(lines[first], lines[first + 1]);
+    std::string rebuilt;
+    rebuilt.reserve(raw.size());
+    for (const std::string& l : lines) {
+      rebuilt += l;
+      rebuilt.push_back('\n');
+    }
+    write_all_bytes(bad_merges_dir / "merges.txt", rebuilt);
+  }
+  expect_err([&] { h3::text_encoder::Tokenizer::from_base_bpe(bad_merges_dir, added); }, "merge anchor rank 0",
+             "swapped merges.txt ranks rejected");
+
+  // 4) Full-size tokenizer.json with wrong <|endoftext|> ID (50256 instead of 151643): rejected fail-closed.
+  const fs::path bad_eot_dir = tmp / "bad_eot_tok";
+  fs::create_directories(bad_eot_dir);
+  write_qwen2_tokenizer_json(bad_eot_dir / "tokenizer.json", asset_tok, 50256, false);
+  expect_err([&] { h3::text_encoder::Tokenizer::from_base_bpe(bad_eot_dir, added); }, "<|endoftext|>",
+             "tokenizer.json with wrong <|endoftext|> ID rejected");
+
+  // 5) Full-size tokenizer.json with swapped merge ranks: rejected fail-closed.
+  const fs::path bad_json_merges_dir = tmp / "bad_json_merges_tok";
+  fs::create_directories(bad_json_merges_dir);
+  write_qwen2_tokenizer_json(bad_json_merges_dir / "tokenizer.json", asset_tok, 151643, true);
+  expect_err([&] { h3::text_encoder::Tokenizer::from_base_bpe(bad_json_merges_dir, added); }, "merge anchor rank 0",
+             "tokenizer.json with swapped merge ranks rejected");
+
+  // Valid full Qwen2-7B tokenizer.json in <root>/prompt_encoder is discovered, validated, and matches vocab.json+merges.txt.
+  write_qwen2_tokenizer_json(fake_root / "prompt_encoder" / "tokenizer.json", asset_tok);
+  const std::array<fs::path, 2> root_cands = {fake_root / "tokenizer", fake_root / "prompt_encoder"};
+  require(h3::songgen::find_tokenizer_dir(std::span<const fs::path>(root_cands)) == fake_root / "prompt_encoder",
+          "discovers valid Qwen2-7B tokenizer.json inside prompt_encoder/");
+  const h3::text_encoder::Tokenizer from_json =
+      h3::text_encoder::Tokenizer::from_base_bpe(fake_root / "prompt_encoder", added);
+  require(from_json.encode(sample_text) == ids, "tokenizer.json produces identical token IDs to vocab.json+merges.txt");
 
   // <root>/tokenizer takes precedence over <root>/prompt_encoder when present.
   fs::create_directories(fake_root / "tokenizer");
-  {
-    std::ofstream f(fake_root / "tokenizer" / "tokenizer.json");
-    f << mini_tok.dump();
-  }
-  require(h3::songgen::find_tokenizer_dir(fake_root) == fake_root / "tokenizer",
+  fs::copy_file(fake_root / "prompt_encoder" / "tokenizer.json", fake_root / "tokenizer" / "tokenizer.json",
+                fs::copy_options::overwrite_existing);
+  require(h3::songgen::find_tokenizer_dir(std::span<const fs::path>(root_cands)) == fake_root / "tokenizer",
           "tokenizer/ preferred over prompt_encoder/");
 }
 
@@ -419,6 +584,19 @@ void verify_v1_conditioner(const fs::path& tmp, const fs::path& asset_tok, const
             "instrumental row 1 is '.' token (13)");
   }
 
+  // BGM mode normalizes description input to '.' even if lyrics are passed directly to TextConditioner (LeVo parity).
+  const h3::songgen::ConditionRows bgm = cond.encode({"Ambient Jazz", "[verse] ignored lyric", false, true}, false);
+  require(bgm.desc_tokens == 2, "v1 bgm_mode normalizes description to <|im_start|>.");
+  for (int t = 0; t < 16; ++t) {
+    const int tok = (t == 0) ? 151644 : ((t == 1) ? 13 : 151643);
+    for (int c = 0; c < 8; ++c) {
+      const std::size_t off = static_cast<std::size_t>(t) * 8 + static_cast<std::size_t>(c);
+      const float want = synth_val(1, tok, c) + synth_val(2, 0, c);
+      require(std::fabs(bgm.cond_prefix[off] - want) < 1e-6f && std::fabs(bgm.cond_track[off] - want) < 1e-6f,
+              "v1 bgm_mode description row " + std::to_string(t) + " matches '.' normalization");
+    }
+  }
+
   cond.release();
   require(!cond.loaded(), "release clears loaded state");
   expect_err([&] { cond.encode({"pop", "", true, false}); }, "not loaded", "encode after release fails closed");
@@ -430,7 +608,20 @@ void verify_v2_and_fail_closed(const fs::path& tmp, const fs::path& asset_tok) {
   h3::songgen::TextConditioner cond;
   cond.load(lm_v2, asset_tok);
   require(cond.info().is_v2, "v2 auto-detected from type_info vocab 151652");
-  const h3::songgen::ConditionRows rows = cond.encode({"piano", "", true, true}, true);
+  const h3::songgen::ConditionRows rows = cond.encode({"piano", "[verse] ignored", false, true}, true);
+  require(rows.desc_tokens == 2, "v2 bgm_mode normalizes description to <|im_start|>.");
+  // Row 0 = <|im_start|> (151644), Row 1 = '.' (13), Row 2 = <|endoftext|> (151643), all struct_idx = 0.
+  for (int c = 0; c < 8; ++c) {
+    require(std::fabs(rows.cond_prefix[static_cast<std::size_t>(c)] - (synth_val(1, 151644, c) + synth_val(2, 0, c))) <
+                1e-6f,
+            "v2 bgm_mode row 0 is <|im_start|>");
+    require(std::fabs(rows.cond_prefix[8 + static_cast<std::size_t>(c)] - (synth_val(1, 13, c) + synth_val(2, 0, c))) <
+                1e-6f,
+            "v2 bgm_mode row 1 is '.' token (13)");
+    require(std::fabs(rows.cond_prefix[16 + static_cast<std::size_t>(c)] -
+                      (synth_val(1, 151643, c) + synth_val(2, 0, c))) < 1e-6f,
+            "v2 bgm_mode row 2 is pad token (151643)");
+  }
   // Row 22 is <|im_start|> (151644); row 23 is [Musicality-very-high] (151646) in cond, [Musicality-very-low] (151650) in uncond.
   for (int c = 0; c < 8; ++c) {
     const std::size_t off = 23 * 8 + static_cast<std::size_t>(c);
@@ -446,22 +637,156 @@ void verify_v2_and_fail_closed(const fs::path& tmp, const fs::path& asset_tok) {
              "missing structure_emb fails closed");
 }
 
+// Mirrors GpuBackend's decoupled text-frontend + legacy-model lifecycle on CPU.
+class CpuDecoupledBackend final : public sg::Backend {
+ public:
+  CpuDecoupledBackend(fs::path model_root, fs::path explicit_tok)
+      : text_frontend_(std::move(model_root), std::move(explicit_tok)) {}
+
+  void load() override {
+    if (core_loaded_) return;
+    core_loaded_ = true;
+    ++core_loads;
+    text_frontend_.try_load();
+  }
+
+  void release() override {
+    text_frontend_.release();
+    core_loaded_ = false;
+  }
+
+  sg::Song render(const sg::Request& r) override {
+    if (r.source == sg::Source::text) {
+      const h3::songgen::TextPrompt tp{r.style, r.lyrics, r.instrumental, r.mode == sg::Mode::bgm};
+      (void)text_frontend_.encode_or_reject(tp, r.cfg != 1.0);
+    }
+    sg::Song s;
+    s.frames = r.frames;
+    s.stems.push_back({"mixed", std::vector<float>(9600, 0.1f)});
+    return s;
+  }
+
+  sg::Limits limits(const fs::path& allowed_root) {
+    sg::Limits lim;
+    lim.allowed_roots = {allowed_root.string()};
+    text_frontend_.apply_to_limits(lim);
+    return lim;
+  }
+
+  json health() {
+    json j = json::object();
+    text_frontend_.fill_health(j);
+    return j;
+  }
+
+  int core_loads = 0;
+
+ private:
+  sg::TextFrontend text_frontend_;
+  bool core_loaded_ = false;
+};
+
+void test_decoupled_frontend_lifecycle(const fs::path& tmp, const fs::path& asset_tok) {
+  const fs::path model_root = tmp / "decoupled_model";
+  write_synth_lm(model_root / "lm", "BF16", false);
+
+  const json codes_req = {{"vocal_codes", {1, 2, 3}}, {"bgm_codes", {4, 5, 6}}, {"response_format", "base64"}};
+  const json cond_req = {{"conditions_path", (tmp / "c.safetensors").string()}, {"response_format", "base64"}};
+  const json text_req = {{"style", "dreamy synthwave"}, {"instrumental", true}, {"response_format", "base64"}};
+
+  // 1) Explicit missing --songgen-tokenizer-dir: startup succeeds, legacy works, text is HTTP 400, /health matches.
+  {
+    const fs::path missing_dir = tmp / "explicit_missing_tok";
+    CpuDecoupledBackend be(model_root, missing_dir);
+    sg::Service svc(be);
+
+    const json h = be.health();
+    require(!h["frontend"]["text"].get<bool>(), "explicit missing dir: /health frontend.text == false");
+    const std::string health_err = h["frontend"]["text_error"].get<std::string>();
+    require(health_err.find("vocab.json + merges.txt or tokenizer.json") != std::string::npos &&
+                health_err.find(missing_dir.string()) != std::string::npos,
+            "explicit missing dir: /health text_error names files and searched path");
+
+    // Legacy codes & conditions_path requests work cleanly.
+    const sg::Request rc = sg::parse_request(codes_req, be.limits(tmp));
+    require(svc.render(rc).song.frames == 3 && be.core_loads == 1, "legacy codes render succeeds without tokenizer");
+    const sg::Request rcond = sg::parse_request(cond_req, be.limits(tmp));
+    require(svc.render(rcond).song.frames > 0, "legacy conditions_path render succeeds without tokenizer");
+
+    // Text request returns HTTP 400 (std::invalid_argument) with the exact same availability error.
+    expect_http_400([&] { sg::parse_request(text_req, be.limits(tmp)); }, "vocab.json + merges.txt or tokenizer.json",
+                    "explicit missing dir: text request fails with HTTP 400");
+    expect_http_400([&] { sg::parse_request(text_req, be.limits(tmp)); }, missing_dir.string(),
+                    "explicit missing dir: text 400 names searched path");
+  }
+
+  // 2) Tokenizer present at startup, then files disappear BEFORE lazy load (both direct & race after parse_request).
+  {
+    const fs::path ephemeral_tok = tmp / "ephemeral_tok";
+    fs::create_directories(ephemeral_tok);
+    fs::copy_file(asset_tok / "vocab.json", ephemeral_tok / "vocab.json", fs::copy_options::overwrite_existing);
+    fs::copy_file(asset_tok / "merges.txt", ephemeral_tok / "merges.txt", fs::copy_options::overwrite_existing);
+
+    CpuDecoupledBackend be(model_root, ephemeral_tok);
+    sg::Service svc(be);
+    require(be.health()["frontend"]["text"].get<bool>(), "ephemeral tok ready at startup");
+
+    // Simulate a text request parsed just BEFORE files disappear, then files vanish before lazy load!
+    const sg::Request parsed_text = sg::parse_request(text_req, be.limits(tmp));
+    fs::remove(ephemeral_tok / "vocab.json");
+    fs::remove(ephemeral_tok / "merges.txt");
+
+    // Render triggers lazy load: core model loads cleanly, text render throws HTTP 400 (never HTTP 500)!
+    expect_http_400([&] { svc.render(parsed_text); }, "vocab.json + merges.txt or tokenizer.json",
+                    "vanished tokenizer before lazy load returns HTTP 400 (not 500)");
+    expect_http_400([&] { svc.render(parsed_text); }, ephemeral_tok.string(),
+                    "vanished tokenizer HTTP 400 names searched path");
+
+    // Service stayed ready (core model loaded), /health now matches frontend.text == false, and legacy still works!
+    require(svc.phase() == sg::Phase::ready && be.core_loads == 1, "core model remains resident after text 400");
+    const json h = be.health();
+    require(!h["frontend"]["text"].get<bool>() &&
+                h["frontend"]["text_error"].get<std::string>().find("vocab.json + merges.txt or tokenizer.json") !=
+                    std::string::npos,
+            "/health reflects vanished tokenizer");
+    const sg::Request rc = sg::parse_request(codes_req, be.limits(tmp));
+    require(svc.render(rc).song.frames == 3, "legacy codes still work after tokenizer vanishes");
+  }
+
+  // 3) Tokenizer files deleted while unloaded: /health detects immediately even before any /generate call.
+  {
+    const fs::path ephemeral_tok2 = tmp / "ephemeral_tok2";
+    fs::create_directories(ephemeral_tok2);
+    fs::copy_file(asset_tok / "vocab.json", ephemeral_tok2 / "vocab.json", fs::copy_options::overwrite_existing);
+    fs::copy_file(asset_tok / "merges.txt", ephemeral_tok2 / "merges.txt", fs::copy_options::overwrite_existing);
+
+    CpuDecoupledBackend be(model_root, ephemeral_tok2);
+    require(be.health()["frontend"]["text"].get<bool>(), "ephemeral tok2 ready before deletion");
+    fs::remove(ephemeral_tok2 / "vocab.json");
+    const json h = be.health();
+    require(!h["frontend"]["text"].get<bool>(), "/health immediately detects deleted tokenizer before lazy load");
+    expect_http_400([&] { sg::parse_request(text_req, be.limits(tmp)); }, ephemeral_tok2.string(),
+                    "subsequent text request fails closed at parse_request with HTTP 400");
+  }
+}
+
 }  // namespace
 
 int main() {
+  const fs::path tmp = make_unique_tmp_dir("tela_songgen_text_frontend_test");
   try {
     const fs::path asset_tok = repo_root() / "native" / "assets" / "qwen2-tokenizer";
-    const fs::path tmp = fs::temp_directory_path() / "tela_songgen_text_frontend_test";
-    fs::remove_all(tmp);
-    fs::create_directories(tmp);
     test_request_parsing(tmp);
-    test_tokenizer_and_discovery(tmp, asset_tok);
+    test_tokenizer_validation_and_discovery(tmp, asset_tok);
     for (const std::string& dtype : {"F32", "BF16", "F16"}) verify_v1_conditioner(tmp, asset_tok, dtype);
     verify_v2_and_fail_closed(tmp, asset_tok);
+    test_decoupled_frontend_lifecycle(tmp, asset_tok);
     fs::remove_all(tmp);
     std::printf("PASS songgen_text_frontend\n");
     return 0;
   } catch (const std::exception& e) {
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
     std::fprintf(stderr, "FAIL songgen_text_frontend: %s\n", e.what());
     return 1;
   }

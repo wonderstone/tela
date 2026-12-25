@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -44,12 +45,21 @@ struct ConditionerInfo {
 // True when `dir` holds vocab.json + merges.txt OR tokenizer.json.
 bool has_tokenizer_files(const std::filesystem::path& dir);
 
-// Resolves a Qwen2 BPE tokenizer directory:
-//   1) explicit_dir (if non-empty; throws naming missing files if invalid)
+// Validates that `dir` holds a valid Qwen2-7B base BPE tokenizer (vocab.json + merges.txt or tokenizer.json)
+// matching base vocab size 151,643, merge count 151,387, and Qwen2-7B anchor token IDs / merge ranks.
+// Throws std::runtime_error if files are missing, malformed, or do not match Qwen2-7B.
+void validate_tokenizer_dir(const std::filesystem::path& dir);
+
+// Resolves and validates a Qwen2-7B BPE tokenizer directory from an explicit ordered candidate list.
+// Throws std::runtime_error naming expected files and every searched location when absent or invalid.
+std::filesystem::path find_tokenizer_dir(std::span<const std::filesystem::path> candidates);
+
+// Resolves and validates a Qwen2-7B BPE tokenizer directory:
+//   1) explicit_dir (if non-empty; throws naming missing/invalid files and searched path)
 //   2) <model_root>/{tokenizer, qwen2-tokenizer, lm/tokenizer, prompt_encoder}
 //   3) <exe_dir>/{,../,../../,../../../}assets/qwen2-tokenizer
 //   4) H3_ASSETS_DIR/qwen2-tokenizer (when built with H3_ASSETS_DIR)
-// Throws std::runtime_error naming exact expected files and searched locations when absent.
+// Throws std::runtime_error naming exact expected files and searched locations when absent or invalid.
 std::filesystem::path find_tokenizer_dir(const std::filesystem::path& model_root,
                                          const std::filesystem::path& explicit_dir = {});
 

@@ -397,6 +397,9 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
     r.instrumental = detail::boolean(instrumental, "instrumental", false);
     if (r.instrumental && !detail::is_blank(r.lyrics))
       reject("'instrumental': true cannot be combined with non-empty '" + std::string(lyrics_key) + "'");
+    if (r.mode == Mode::bgm && !detail::is_blank(r.lyrics))
+      reject("'" + std::string(mode_key) + "': \"bgm\" cannot be combined with non-empty '" +
+             std::string(lyrics_key) + "'");
     if (r.instrumental && r.mode == Mode::vocal)
       reject("'instrumental': true cannot be combined with '" + std::string(mode_key) + "': \"vocal\"");
     if (detail::is_blank(r.style) && detail::is_blank(r.lyrics))

@@ -13,6 +13,7 @@
 #include "models/audio_codec/audio_io.h"
 #include "peak_limit.h"
 #include "songgen_service.h"
+#include "songgen_text_frontend.h"
 
 #include <cuda_runtime.h>
 
@@ -68,7 +69,10 @@ std::vector<std::int32_t> codebook_row(const songgen::lm::Result& r, int k) {
 class GpuBackend final : public sg::Backend {
  public:
   GpuBackend(const SonggenServeConfig& cfg, int device, fs::path root)
-      : device_(device), root_(std::move(root)), storage_(songgen::parse_storage(cfg.dtype)) {
+      : device_(device),
+        root_(std::move(root)),
+        storage_(songgen::parse_storage(cfg.dtype)),
+        text_frontend_(root_, cfg.tokenizer_dir.empty() ? fs::path{} : utf8_to_path(cfg.tokenizer_dir)) {
     const songgen::lm::Config lc = songgen::lm::read_config(root_ / "lm");
     const songgen::flow_vae::FlowConfig fc = songgen::flow_vae::read_flow_config(root_ / "flow_septoken");
     if (!fc.has_estimator)
@@ -86,23 +90,11 @@ class GpuBackend final : public sg::Backend {
     options_.flow_storage = storage_;
     options_.lm.capacity =
         int(std::ceil(limits_.max_duration_s * lc.frame_rate)) + lc.max_delay() + 1 + k_prefix_reserve;
-    const fs::path explicit_tok = cfg.tokenizer_dir.empty() ? fs::path{} : utf8_to_path(cfg.tokenizer_dir);
-    if (!explicit_tok.empty()) {
-      tokenizer_dir_ = songgen::find_tokenizer_dir(root_, explicit_tok);
-      limits_.text_frontend_ready = true;
-      options_.load_conditioner = true;
-      options_.tokenizer_dir = tokenizer_dir_;
-    } else {
-      try {
-        tokenizer_dir_ = songgen::find_tokenizer_dir(root_);
-        limits_.text_frontend_ready = true;
-        options_.load_conditioner = true;
-        options_.tokenizer_dir = tokenizer_dir_;
-      } catch (const std::exception& e) {
-        limits_.text_frontend_ready = false;
-        limits_.text_frontend_error = e.what();
-        options_.load_conditioner = false;
-      }
+    options_.load_conditioner = false;  // decoupled: text_frontend_ loads independently of legacy GPU models
+    const sg::TextFrontend::Status ts = text_frontend_.status();
+    if (!ts.ready) {
+      std::fprintf(stderr, "[songgen] text frontend unavailable at startup: %s\n", ts.error.c_str());
+      std::fflush(stderr);
     }
   }
 
@@ -115,16 +107,19 @@ class GpuBackend final : public sg::Backend {
     lm_bytes_.store(pipeline_.lm().weights_bytes());
     flow_bytes_.store(pipeline_.flow().weights_bytes());
     vae_bytes_.store(pipeline_.vae().weights_bytes());
+    text_frontend_.try_load();
+    const sg::TextFrontend::Status ts = text_frontend_.status();
     std::fprintf(stderr,
                  "[songgen] loaded (lm %s %.0f MiB, flow %s %.0f MiB, vae f32 %.0f MiB, text=%s) in %.0f ms\n",
                  songgen::storage_name(storage_), double(lm_bytes_.load()) / k_mib, songgen::storage_name(storage_),
                  double(flow_bytes_.load()) / k_mib, double(vae_bytes_.load()) / k_mib,
-                 pipeline_.conditioner().loaded() ? tokenizer_dir_.string().c_str() : "unavailable", ms_since(t));
+                 text_frontend_.loaded() ? ts.tokenizer_dir.string().c_str() : "unavailable", ms_since(t));
     std::fflush(stderr);
   }
 
   void release() override {
     CUDA_CHECK(cudaSetDevice(device_));
+    text_frontend_.release();
     pipeline_.release();
     lm_bytes_.store(0);
     flow_bytes_.store(0);
@@ -217,17 +212,18 @@ class GpuBackend final : public sg::Backend {
     return song;
   }
 
-  bool loaded() {
-    return pipeline_.lm().loaded() && pipeline_.flow().loaded() && pipeline_.vae().loaded() &&
-           (!options_.load_conditioner || pipeline_.conditioner().loaded());
+  bool loaded() { return pipeline_.lm().loaded() && pipeline_.flow().loaded() && pipeline_.vae().loaded(); }
+  sg::Limits limits() {
+    sg::Limits lim = limits_;
+    text_frontend_.apply_to_limits(lim);
+    return lim;
   }
-  const sg::Limits& limits() const { return limits_; }
+  void fill_text_health(nlohmann::json& j) { text_frontend_.fill_health(j); }
   const char* storage() const { return songgen::storage_name(storage_); }
   std::size_t lm_bytes() const { return lm_bytes_.load(); }
   std::size_t flow_bytes() const { return flow_bytes_.load(); }
   std::size_t vae_bytes() const { return vae_bytes_.load(); }
   const fs::path& root() const { return root_; }
-  const fs::path& tokenizer_dir() const { return tokenizer_dir_; }
 
  private:
   void apply_sampling(const sg::Request& r, const songgen::lm::Config& lc, songgen::lm::Request& lr) {
@@ -249,12 +245,9 @@ class GpuBackend final : public sg::Backend {
 
   songgen::lm::Request build_text_request(const sg::Request& r, const songgen::lm::Config& lc,
                                           nlohmann::json& metrics) {
-    if (!pipeline_.conditioner().loaded())
-      sg::reject(limits_.text_frontend_error.empty() ? "songgen text conditioner is not loaded"
-                                                     : limits_.text_frontend_error);
     const auto t0 = Clock::now();
     songgen::TextPrompt tp{r.style, r.lyrics, r.instrumental, r.mode == sg::Mode::bgm};
-    songgen::ConditionRows rows = pipeline_.conditioner().encode(tp, r.cfg != 1.0);
+    songgen::ConditionRows rows = text_frontend_.encode_or_reject(tp, r.cfg != 1.0);
     metrics["cond_ms"] = ms_since(t0);
     metrics["cond_rows"] = rows.rows;
     metrics["desc_tokens"] = rows.desc_tokens;
@@ -289,8 +282,8 @@ class GpuBackend final : public sg::Backend {
 
   int device_ = 0;
   fs::path root_;
-  fs::path tokenizer_dir_;
   songgen::Storage storage_ = songgen::Storage::bf16;
+  sg::TextFrontend text_frontend_;
   songgen::PipelineOptions options_;
   sg::Limits limits_;
   songgen::Pipeline pipeline_;
@@ -355,7 +348,7 @@ std::unique_ptr<SonggenServer, SonggenServerDeleter> create_songgen_server(const
 
 nlohmann::json songgen_health(SonggenServer& srv, const std::string& gpu_name) {
   const Vram v = query_vram(srv.device);
-  const sg::Limits& lim = srv.backend->limits();
+  const sg::Limits lim = srv.backend->limits();
   const double lm_mib = double(srv.backend->lm_bytes()) / k_mib, flow_mib = double(srv.backend->flow_bytes()) / k_mib;
   const double vae_mib = double(srv.backend->vae_bytes()) / k_mib;
   nlohmann::json j = srv.service->health();
@@ -380,15 +373,7 @@ nlohmann::json songgen_health(SonggenServer& srv, const std::string& gpu_name) {
                    {"output_mode", "mixed"},
                    {"sample_rate", sg::k_sample_rate}};
   j["outputs"] = {"mixed", "vocal", "bgm", "separate"};
-  const bool text_ready = lim.text_frontend_ready;
-  j["frontend"] = {{"conditions_path", true}, {"codes", true},       {"text", text_ready},
-                   {"style", text_ready},     {"lyrics", text_ready}, {"description", text_ready},
-                   {"prompt_audio", false}};
-  if (text_ready) {
-    j["tokenizer_dir"] = srv.backend->tokenizer_dir().string();
-  } else {
-    j["frontend"]["text_error"] = lim.text_frontend_error;
-  }
+  srv.backend->fill_text_health(j);
   return j;
 }
 

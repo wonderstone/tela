@@ -121,6 +121,11 @@ void check_parse(const fs::path& tmp) {
   json inst_with_lyrics = inst_req;
   inst_with_lyrics["lyrics"] = "[verse] singing";
   expect_reject(inst_with_lyrics, lim, "'instrumental': true cannot be combined with non-empty", "instrumental + lyrics");
+  json bgm_with_lyrics = {{"style", "cinematic strings"},
+                          {"lyrics", "[verse] singing"},
+                          {"output_mode", "bgm"},
+                          {"response_format", "base64"}};
+  expect_reject(bgm_with_lyrics, lim, "\"bgm\" cannot be combined with non-empty", "bgm + lyrics");
   json inst_vocal = inst_req;
   inst_vocal["output_mode"] = "vocal";
   expect_reject(inst_vocal, lim, "output_mode", "instrumental + vocal mode");

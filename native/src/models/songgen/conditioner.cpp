@@ -239,12 +239,45 @@ bool has_tokenizer_files(const fs::path& dir) {
   return bpe_pair || tok_json;
 }
 
+void validate_tokenizer_dir(const fs::path& dir) {
+  if (!has_tokenizer_files(dir))
+    fail("tokenizer directory '" + dir.string() +
+         "' is missing Qwen2-7B BPE files (expected vocab.json + merges.txt or tokenizer.json)");
+  constexpr std::array<std::pair<std::string_view, std::int32_t>, 3> k_core_specials = {{
+      {"<|endoftext|>", k_pad_token_id},
+      {"<|im_start|>", k_im_start_token_id},
+      {"<|im_end|>", k_im_end_token_id},
+  }};
+  (void)text_encoder::Tokenizer::from_base_bpe(dir, k_core_specials);
+}
+
+fs::path find_tokenizer_dir(std::span<const fs::path> candidates) {
+  std::string searched;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    if (i) searched += ", ";
+    searched += candidates[i].string();
+  }
+  for (const fs::path& cand : candidates) {
+    if (!has_tokenizer_files(cand)) continue;
+    try {
+      validate_tokenizer_dir(cand);
+      return cand;
+    } catch (const std::exception& e) {
+      fail("invalid Qwen2-7B BPE tokenizer in '" + cand.string() +
+           "' (expected Qwen2-7B vocab.json + merges.txt or tokenizer.json); searched: [" + searched + "]; detail: " +
+           e.what());
+    }
+  }
+  fail("Qwen2 BPE tokenizer files missing (expected vocab.json + merges.txt or tokenizer.json); searched: [" +
+       searched + "]. Place Qwen2-7B vocab.json + merges.txt (or tokenizer.json) in <songgen-model-dir>/tokenizer/ "
+                  "(or <songgen-model-dir>/prompt_encoder/), ship assets/qwen2-tokenizer next to h3, or pass "
+                  "--songgen-tokenizer-dir <dir>");
+}
+
 fs::path find_tokenizer_dir(const fs::path& model_root, const fs::path& explicit_dir) {
   if (!explicit_dir.empty()) {
-    if (!has_tokenizer_files(explicit_dir))
-      fail("tokenizer directory '" + explicit_dir.string() +
-           "' is missing Qwen2 tokenizer files (expected vocab.json + merges.txt or tokenizer.json)");
-    return explicit_dir;
+    const std::array<fs::path, 1> only = {explicit_dir};
+    return find_tokenizer_dir(std::span<const fs::path>(only));
   }
   std::vector<fs::path> candidates;
   if (!model_root.empty()) {
@@ -261,18 +294,7 @@ fs::path find_tokenizer_dir(const fs::path& model_root, const fs::path& explicit
 #ifdef H3_ASSETS_DIR
   candidates.push_back(fs::path(H3_ASSETS_DIR) / "qwen2-tokenizer");
 #endif
-  for (const fs::path& cand : candidates)
-    if (has_tokenizer_files(cand)) return cand;
-
-  std::string searched;
-  for (std::size_t i = 0; i < candidates.size(); ++i) {
-    if (i) searched += ", ";
-    searched += candidates[i].string();
-  }
-  fail("Qwen2 BPE tokenizer files missing (expected vocab.json + merges.txt or tokenizer.json); searched: [" +
-       searched + "]. Place Qwen2-7B vocab.json + merges.txt (or tokenizer.json) in <songgen-model-dir>/tokenizer/ "
-                  "(or <songgen-model-dir>/prompt_encoder/), ship assets/qwen2-tokenizer next to h3, or pass "
-                  "--songgen-tokenizer-dir <dir>");
+  return find_tokenizer_dir(std::span<const fs::path>(candidates));
 }
 
 struct TextConditioner::Impl {
@@ -486,7 +508,7 @@ ConditionRows TextConditioner::encode(const TextPrompt& prompt, bool with_uncond
     fail("at least one of style/description or lyrics must be non-empty");
 
   const bool pure_music = prompt.instrumental || prompt.bgm_mode;
-  const std::string cond_lyrics = (prompt.instrumental || clean_lyrics.empty()) ? std::string(".") : clean_lyrics;
+  const std::string cond_lyrics = (pure_music || clean_lyrics.empty()) ? std::string(".") : clean_lyrics;
   std::optional<std::string> cond_style;
   std::optional<std::string> uncond_style;
   if (m.info.is_v2) {
