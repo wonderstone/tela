@@ -574,28 +574,26 @@ void verify_v1_conditioner(const fs::path& tmp, const fs::path& asset_tok, const
     }
   }
 
-  // Instrumental request uses '.' for description (ID 13, struct_idx = 0) and skips uncond when with_uncond == false.
+  // v1 instrumental & BGM requests normalize description to explicit structural instrumental spans
+  // ([intro-short] ; [inst-medium] ; [inst-medium] ; [outro-short]) rather than v2-only '.'.
   const h3::songgen::ConditionRows inst = cond.encode({"Ambient Jazz", "", true, false}, false);
-  require(inst.uncond_prefix.empty() && inst.uncond_track.empty() && inst.desc_tokens == 2,
-          "instrumental no-cfg encodes <|im_start|>.");
+  const std::vector<std::int32_t> want_inst_ids =
+      desc_tok.encode("<|im_start|>[intro-short] ; [inst-medium] ; [inst-medium] ; [outro-short]");
+  require(inst.uncond_prefix.empty() && inst.uncond_track.empty() &&
+              inst.desc_tokens == static_cast<int>(want_inst_ids.size()) && inst.desc_tokens > 2,
+          "v1 instrumental no-cfg encodes structural instrumental spans");
   for (int c = 0; c < 8; ++c) {
-    const float want_dot = synth_val(1, 13, c) + synth_val(2, 0, c);
-    require(std::fabs(inst.cond_prefix[8 + static_cast<std::size_t>(c)] - want_dot) < 1e-6f,
-            "instrumental row 1 is '.' token (13)");
+    // Row 1 is [intro-short] (151649), struct_idx = 151649 - 151645 = 4.
+    const float want_intro = synth_val(1, 151649, c) + synth_val(2, 4, c);
+    require(std::fabs(inst.cond_prefix[8 + static_cast<std::size_t>(c)] - want_intro) < 1e-6f,
+            "v1 instrumental row 1 is [intro-short] (151649) + struct_idx 4");
   }
 
-  // BGM mode normalizes description input to '.' even if lyrics are passed directly to TextConditioner (LeVo parity).
+  // v1 BGM mode also normalizes description to structural instrumental spans even if lyrics were passed.
   const h3::songgen::ConditionRows bgm = cond.encode({"Ambient Jazz", "[verse] ignored lyric", false, true}, false);
-  require(bgm.desc_tokens == 2, "v1 bgm_mode normalizes description to <|im_start|>.");
-  for (int t = 0; t < 16; ++t) {
-    const int tok = (t == 0) ? 151644 : ((t == 1) ? 13 : 151643);
-    for (int c = 0; c < 8; ++c) {
-      const std::size_t off = static_cast<std::size_t>(t) * 8 + static_cast<std::size_t>(c);
-      const float want = synth_val(1, tok, c) + synth_val(2, 0, c);
-      require(std::fabs(bgm.cond_prefix[off] - want) < 1e-6f && std::fabs(bgm.cond_track[off] - want) < 1e-6f,
-              "v1 bgm_mode description row " + std::to_string(t) + " matches '.' normalization");
-    }
-  }
+  require(bgm.desc_tokens == inst.desc_tokens, "v1 bgm_mode matches v1 instrumental structural spans");
+  require(bgm.cond_prefix == inst.cond_prefix && bgm.cond_track == inst.cond_track,
+          "v1 bgm_mode description/type_info rows match v1 instrumental rows");
 
   cond.release();
   require(!cond.loaded(), "release clears loaded state");

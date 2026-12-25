@@ -508,7 +508,14 @@ ConditionRows TextConditioner::encode(const TextPrompt& prompt, bool with_uncond
     fail("at least one of style/description or lyrics must be non-empty");
 
   const bool pure_music = prompt.instrumental || prompt.bgm_mode;
-  const std::string cond_lyrics = (pure_music || clean_lyrics.empty()) ? std::string(".") : clean_lyrics;
+  // v2 checkpoints (type_vocab >= 151652) accept '.' paired with [Pure-Music]; v1 checkpoints
+  // (songgeneration_base_new) require explicit instrumental structure spans so the LM has a valid
+  // structure_emb plan and avoids opening white-noise bursts / collapse.
+  const std::string cond_lyrics =
+      (pure_music || clean_lyrics.empty())
+          ? (m.info.is_v2 ? std::string(".")
+                          : std::string("[intro-short] ; [inst-medium] ; [inst-medium] ; [outro-short]"))
+          : clean_lyrics;
   std::optional<std::string> cond_style;
   std::optional<std::string> uncond_style;
   if (m.info.is_v2) {

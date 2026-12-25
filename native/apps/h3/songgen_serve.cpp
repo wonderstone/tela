@@ -181,11 +181,13 @@ class GpuBackend final : public sg::Backend {
       song.stems.push_back(sg::Stem{name, std::move(d.audio)});
     };
     switch (r.mode) {
-      case sg::Mode::mixed: run(songgen::Output::mixed, "mixed"); break;
+      case sg::Mode::mixed:
+        run(r.instrumental ? songgen::Output::bgm : songgen::Output::mixed, "mixed");
+        break;
       case sg::Mode::vocal: run(songgen::Output::vocal, "vocal"); break;
       case sg::Mode::bgm: run(songgen::Output::bgm, "bgm"); break;
       case sg::Mode::separate:
-        run(songgen::Output::mixed, "mixed");
+        run(r.instrumental ? songgen::Output::bgm : songgen::Output::mixed, "mixed");
         run(songgen::Output::vocal, "vocal");
         run(songgen::Output::bgm, "bgm");
         break;
