@@ -1056,7 +1056,7 @@ struct LyricTable {
     while (i < line.size()) {
       const Utf8Cp u = decode_utf8(line, i);
       if (is_unicode_whitespace(u.cp)) {
-        if (has_emitted) pending_sep = true;
+        if (has_emitted && last_script != Script::none) pending_sep = true;
         i += u.len;
         continue;
       }
