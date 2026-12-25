@@ -13,10 +13,11 @@ constexpr int k_diffrhythm2_port = 18710;
 struct Diffrhythm2ServeConfig {
   bool enabled = false;
   bool preload = true;
-  std::string model_dir;     // holds dit/ and vocoder/ (tools/convert_diffrhythm2_weights.py --preset diffrhythm2)
-  std::string dit_dir;       // overrides <model_dir>/dit
-  std::string vocoder_dir;   // overrides <model_dir>/vocoder
-  std::string dtype = "f32";  // DiT layer storage: f32 | bf16 | f16 (math stays FP32)
+  std::string model_dir;         // holds dit/, vocoder/, and optional text_encoder/
+  std::string dit_dir;           // overrides <model_dir>/dit
+  std::string vocoder_dir;       // overrides <model_dir>/vocoder
+  std::string text_encoder_dir;  // overrides <model_dir>/text_encoder
+  std::string dtype = "f32";     // DiT layer storage: f32 | bf16 | f16 (math stays FP32)
   double max_duration = 600.0;
   std::vector<std::string> allowed_roots;  // output and cond paths must sit under one of these when non-empty
 };

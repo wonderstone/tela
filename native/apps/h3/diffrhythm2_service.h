@@ -3,6 +3,8 @@
 // The GPU backend (DiT + BigVGAN) lives in diffrhythm2_serve.cpp.
 #pragma once
 
+#include "h3/diffrhythm2_text_encoder.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -40,6 +42,19 @@ constexpr double k_min_peak_dbfs = -24.0;
 constexpr double k_max_peak_dbfs = -1.0;  // the served ceiling: a caller may ask for more headroom, never less
 constexpr double k_default_peak_dbfs = -1.0;
 constexpr double k_max_supported_duration_s = 600.0;  // 3000 latent frames: far inside int and the DiT's frame cap
+constexpr std::size_t k_max_style_bytes = 8192;
+constexpr std::size_t k_max_lyrics_bytes = 65536;
+
+enum class CondSource : std::uint8_t { arrays, cond_path, text };
+
+inline const char* cond_source_name(CondSource s) {
+  switch (s) {
+    case CondSource::cond_path: return "cond_path";
+    case CondSource::text: return "text";
+    case CondSource::arrays: break;
+  }
+  return "arrays";
+}
 
 // What the loaded checkpoint and the server flags allow; the backend fills it from config.json at startup.
 struct Limits {
@@ -49,12 +64,20 @@ struct Limits {
   int min_frames = 20;  // one vocoder chunk
   double max_duration_s = 600.0;
   std::vector<std::string> allowed_roots;  // output and cond paths must sit under one of these when non-empty
+  bool text_encoder_ready = false;         // true only when <model_dir>/text_encoder/ validated cleanly
+  std::string text_encoder_error;          // fail-closed message naming HF repos + converter command
+  bool lyric_g2p_ready = false;            // true only when lyric_vocab.json + lyric_lexicon.json validated
+  std::string lyric_g2p_error;
 };
 
 struct Request {
+  CondSource source = CondSource::arrays;
   std::vector<std::int32_t> token_ids;  // g2p phone id + 1; structure tags 500..512
   std::vector<float> style;             // MuQ-MuLan embedding [style_dim]
   std::filesystem::path cond_path;      // safetensors with text_ids + style, instead of the two arrays
+  std::string style_text;               // natural-language style / caption / description
+  std::string lyrics;                   // optional natural-language lyrics (empty when instrumental)
+  bool instrumental = false;
   int max_frames = 0;
   int steps = k_default_steps;
   double cfg = k_default_cfg;
@@ -101,6 +124,28 @@ inline void check_handoff(const std::vector<float>& latent, int frames, int voco
       latent.size() != static_cast<std::size_t>(frames) * static_cast<std::size_t>(vocoder_in_channels))
     throw std::runtime_error("diffrhythm2: latent holds " + std::to_string(latent.size()) + " floats, not " +
                              std::to_string(frames) + " frames x " + std::to_string(vocoder_in_channels) + " channels");
+}
+
+// Final conditioning invariant right before DiT prepare(): validates text_ids range/count and style shape/finiteness.
+inline void check_conditioning(const std::vector<std::int32_t>& ids, const std::vector<float>& style,
+                               const Limits& lim, bool require_nonzero_style = false) {
+  if (ids.size() > static_cast<std::size_t>(lim.max_tokens))
+    throw std::runtime_error("diffrhythm2: conditioning text_ids holds " + std::to_string(ids.size()) +
+                             " tokens, exceeding max " + std::to_string(lim.max_tokens));
+  for (const std::int32_t id : ids)
+    if (id < 0 || id > lim.max_token_id)
+      throw std::runtime_error("diffrhythm2: conditioning token id " + std::to_string(id) + " outside [0, " +
+                               std::to_string(lim.max_token_id) + "]");
+  if (style.size() != static_cast<std::size_t>(lim.style_dim))
+    throw std::runtime_error("diffrhythm2: conditioning style holds " + std::to_string(style.size()) +
+                             " floats, expected " + std::to_string(lim.style_dim));
+  double norm_sq = 0.0;
+  for (const float v : style) {
+    if (!std::isfinite(v)) throw std::runtime_error("diffrhythm2: conditioning style holds a non-finite value");
+    norm_sq += double(v) * double(v);
+  }
+  if (require_nonzero_style && !(norm_sq > 1e-12))
+    throw std::runtime_error("diffrhythm2: text encoder produced a zero-norm style vector");
 }
 
 namespace detail {
@@ -405,24 +450,85 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
   if (!j.is_object()) reject("request body must be a JSON object");
   Request r;
 
-  // The lyric G2P (espeak-ng + chn_eng_g2p) and the MuQ-MuLan style encoder are Python upstream; this server has
-  // neither, so raw lyrics or style input is refused before any conditioning source is chosen, even next to valid
-  // arrays or a cond_path, rather than being silently dropped.
-  if (field_any(j, {"lyrics", "lyric", "style_text", "style_prompt", "style_audio", "style_audio_path", "prompt"}))
-    reject("no lyrics/style frontend is configured on this server (no native G2P or MuQ-MuLan): send 'token_ids' "
-           "(g2p phone id + 1, structure tags 500..512) and 'style_emb' (float[" +
-           std::to_string(lim.style_dim) + "] MuQ-MuLan), or 'cond_path', and no raw lyrics/style fields");
+  if (field_any(j, {"style_audio", "style_audio_path"}))
+    reject("audio style reference ('style_audio'/'style_audio_path') is not supported on this server; send natural-language "
+           "'style'/'caption'/'description', or precomputed 'cond_path' / 'token_ids'+'style_emb'");
 
   const nlohmann::json* tokens = field(j, "token_ids");
-  const nlohmann::json* style = field_any(j, {"style_emb", "style_embedding"});
+  const nlohmann::json* style_emb = field_any(j, {"style_emb", "style_embedding"});
   const nlohmann::json* cond = field(j, "cond_path");
-  if (cond && (tokens || style)) reject("'cond_path' replaces 'token_ids' + 'style_emb'; send one or the other");
-  if (cond) {
+
+  const nlohmann::json* style_text = nullptr;
+  const char* style_key = nullptr;
+  for (const char* key : {"style", "caption", "description", "style_text", "style_prompt", "prompt"}) {
+    if (const nlohmann::json* v = field(j, key)) {
+      if (style_text)
+        reject(std::string("send only one style description field (got both '") + style_key + "' and '" + key + "')");
+      style_text = v;
+      style_key = key;
+    }
+  }
+  const nlohmann::json* lyrics_a = field(j, "lyrics");
+  const nlohmann::json* lyrics_b = field(j, "lyric");
+  if (lyrics_a && lyrics_b) reject("send 'lyrics' or 'lyric', not both");
+  const nlohmann::json* lyrics_field = lyrics_a ? lyrics_a : lyrics_b;
+  const char* lyrics_key = lyrics_a ? "lyrics" : "lyric";
+  const nlohmann::json* inst_field = field(j, "instrumental");
+  const bool has_nl = style_text != nullptr || lyrics_field != nullptr || inst_field != nullptr;
+
+  if (cond && (tokens || style_emb)) reject("'cond_path' replaces 'token_ids' + 'style_emb'; send one or the other");
+  if (has_nl && (cond || tokens || style_emb))
+    reject("natural-language fields ('style'/'caption'/'description'/'lyrics'/'instrumental') cannot be combined with "
+           "'cond_path' or 'token_ids' + 'style_emb'");
+
+  if (has_nl) {
+    r.source = CondSource::text;
+    if (!style_text)
+      reject("'style' (or 'caption' / 'description') is required for natural-language generation");
+    if (!style_text->is_string()) {
+      if (std::string(style_key) == "style")
+        reject("'style' must be a natural-language string (use 'style_emb' for a raw float vector)");
+      reject(std::string("'") + style_key + "' must be a string");
+    }
+    r.style_text = style_text->get<std::string>();
+    const auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+    const auto trim_empty = [&](const std::string& s) {
+      return std::all_of(s.begin(), s.end(), [&](char c) { return is_ws(static_cast<unsigned char>(c)); });
+    };
+    if (trim_empty(r.style_text))
+      reject(std::string("'") + style_key + "' must be a non-empty natural-language string");
+    if (r.style_text.size() > k_max_style_bytes)
+      reject(std::string("'") + style_key + "' exceeds the " + std::to_string(k_max_style_bytes) + "-byte limit");
+
+    r.instrumental = detail::boolean(inst_field, "instrumental", false);
+    if (lyrics_field) {
+      if (!lyrics_field->is_string()) reject(std::string("'") + lyrics_key + "' must be a string");
+      r.lyrics = lyrics_field->get<std::string>();
+      if (r.lyrics.size() > k_max_lyrics_bytes)
+        reject(std::string("'") + lyrics_key + "' exceeds the " + std::to_string(k_max_lyrics_bytes) + "-byte limit");
+    }
+    if (r.instrumental && !trim_empty(r.lyrics))
+      reject("'lyrics' must be empty or omitted when 'instrumental' is true");
+
+    // Fail closed when the real text encoder (or lyric G2P tables for sung lyrics) is not installed.
+    if (!lim.text_encoder_ready)
+      reject(lim.text_encoder_error.empty()
+                 ? h3::diffrhythm2::missing_text_encoder_error({}, "text_encoder weights not configured")
+                 : lim.text_encoder_error);
+    if (!r.instrumental && !trim_empty(r.lyrics) && h3::diffrhythm2::lyrics_need_g2p(r.lyrics) && !lim.lyric_g2p_ready)
+      reject(lim.lyric_g2p_error.empty()
+                 ? h3::diffrhythm2::missing_lyric_g2p_error({}, "lyric G2P tables not configured")
+                 : lim.lyric_g2p_error);
+  } else if (cond) {
+    r.source = CondSource::cond_path;
     if (!cond->is_string()) reject("'cond_path' must be a path string");
     r.cond_path = detail::checked_path(cond->get<std::string>(), "cond_path", {".safetensors"}, lim.allowed_roots);
-  } else if (!tokens || !style) {
+  } else if (!tokens && !style_emb) {
+    reject("'style' (or 'caption' / 'description'), 'cond_path', or 'token_ids' + 'style_emb' is required");
+  } else if (!tokens || !style_emb) {
     reject(std::string("'") + (tokens ? "style_emb" : "token_ids") + "' is required (or 'cond_path')");
   } else {
+    r.source = CondSource::arrays;
     if (!tokens->is_array()) reject("'token_ids' must be an array of integers");
     if (tokens->size() > std::size_t(lim.max_tokens))
       reject("'token_ids' holds " + std::to_string(tokens->size()) + " ids, more than " +
@@ -435,10 +541,10 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
         reject("'token_ids' value " + std::to_string(v) + " is outside [0, " + std::to_string(lim.max_token_id) + "]");
       r.token_ids.push_back(std::int32_t(v));
     }
-    if (!style->is_array() || style->size() != std::size_t(lim.style_dim))
+    if (!style_emb->is_array() || style_emb->size() != std::size_t(lim.style_dim))
       reject("'style_emb' must be an array of " + std::to_string(lim.style_dim) + " numbers");
-    r.style.reserve(style->size());
-    for (const nlohmann::json& x : *style) {
+    r.style.reserve(style_emb->size());
+    for (const nlohmann::json& x : *style_emb) {
       if (!x.is_number()) reject("'style_emb' must hold finite numbers only");
       const double v = x.get<double>();
       if (!std::isfinite(v) || std::abs(v) > double(std::numeric_limits<float>::max()))
