@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -25,6 +26,7 @@ using json = nlohmann::json;
 constexpr std::uintmax_t k_max_weights_bytes = 4ull * 1024 * 1024 * 1024;
 constexpr std::uint64_t k_max_header_bytes = 32ull * 1024 * 1024;
 constexpr std::uintmax_t k_max_json_bytes = 128ull * 1024 * 1024;
+constexpr std::size_t k_probe_chunk_bytes = 1024u * 1024u;
 constexpr int k_max_layers = 64;
 constexpr int k_max_seq_cap = 4096;
 constexpr std::int32_t k_max_phone_id = 499;  // shifted phone ids stay strictly below [start]=500
@@ -39,18 +41,91 @@ std::string ascii_lower(std::string_view s) {
   return out;
 }
 
-std::string_view trim_ascii(std::string_view s) {
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+struct Utf8Cp {
+  std::uint32_t cp = 0;
+  std::size_t len = 1;
+};
+
+Utf8Cp decode_utf8(std::string_view s, std::size_t pos) {
+  const unsigned char b0 = static_cast<unsigned char>(s[pos]);
+  if (b0 < 0x80u) return {b0, 1};
+  if ((b0 & 0xE0u) == 0xC0u && pos + 1 < s.size()) {
+    const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    if ((b1 & 0xC0u) == 0x80u) {
+      const std::uint32_t cp = (std::uint32_t(b0 & 0x1Fu) << 6) | std::uint32_t(b1 & 0x3Fu);
+      if (cp >= 0x80u) return {cp, 2};
+    }
+  } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < s.size()) {
+    const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+      const std::uint32_t cp = (std::uint32_t(b0 & 0x0Fu) << 12) | (std::uint32_t(b1 & 0x3Fu) << 6) |
+                               std::uint32_t(b2 & 0x3Fu);
+      if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) return {cp, 3};
+    }
+  } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < s.size()) {
+    const unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    const unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    const unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
+    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+      const std::uint32_t cp = (std::uint32_t(b0 & 0x07u) << 18) | (std::uint32_t(b1 & 0x3Fu) << 12) |
+                               (std::uint32_t(b2 & 0x3Fu) << 6) | std::uint32_t(b3 & 0x3Fu);
+      if (cp >= 0x10000u && cp <= 0x10FFFFu) return {cp, 4};
+    }
+  }
+  return {0xFFFDu, 1};
+}
+
+bool is_unicode_whitespace(std::uint32_t cp) {
+  if (cp == 0x20u || (cp >= 0x09u && cp <= 0x0Du)) return true;
+  if (cp == 0x85u || cp == 0xA0u || cp == 0x1680u || cp == 0x180Eu) return true;
+  if (cp >= 0x2000u && cp <= 0x200Au) return true;
+  return cp == 0x2028u || cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+std::string_view trim_whitespace(std::string_view s) {
+  while (!s.empty()) {
+    const Utf8Cp u = decode_utf8(s, 0);
+    if (!is_unicode_whitespace(u.cp)) break;
+    s.remove_prefix(u.len);
+  }
+  while (!s.empty()) {
+    std::size_t back = s.size() - 1;
+    while (back > 0 && (static_cast<unsigned char>(s[back]) & 0xC0u) == 0x80u) --back;
+    const Utf8Cp u = decode_utf8(s, back);
+    if (back + u.len != s.size() || !is_unicode_whitespace(u.cp)) break;
+    s.remove_suffix(u.len);
+  }
   return s;
 }
 
-std::size_t utf8_char_len(unsigned char c) {
-  if ((c & 0x80u) == 0) return 1;
-  if ((c & 0xE0u) == 0xC0u) return 2;
-  if ((c & 0xF0u) == 0xE0u) return 3;
-  if ((c & 0xF8u) == 0xF0u) return 4;
-  return 1;
+std::vector<std::uint8_t> decode_base64(std::string_view in) {
+  static constexpr std::array<std::int8_t, 128> k_dec = [] {
+    std::array<std::int8_t, 128> t{};
+    t.fill(-1);
+    for (int i = 0; i < 26; ++i) t[std::size_t('A' + i)] = std::int8_t(i);
+    for (int i = 0; i < 26; ++i) t[std::size_t('a' + i)] = std::int8_t(26 + i);
+    for (int i = 0; i < 10; ++i) t[std::size_t('0' + i)] = std::int8_t(52 + i);
+    t[std::size_t('+')] = 62;
+    t[std::size_t('/')] = 63;
+    return t;
+  }();
+  std::vector<std::uint8_t> out;
+  out.reserve((in.size() * 3) / 4);
+  std::uint32_t acc = 0;
+  int bits = 0;
+  for (const char ch : in) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+    if (c >= 128 || k_dec[c] < 0) fail("invalid base64 byte in precompiled_charsmap");
+    acc = (acc << 6) | std::uint32_t(k_dec[c]);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(std::uint8_t((acc >> bits) & 0xFFu));
+    }
+  }
+  return out;
 }
 
 float f16_to_f32(std::uint16_t h) {
@@ -193,6 +268,36 @@ const StEntry* optional_tensor(const StHeader& hdr, const std::string& name, con
   return &it->second;
 }
 
+bool raw_elem_finite(FloatDtype dt, const std::uint8_t* p) {
+  if (dt == FloatDtype::f32) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, p, 4);
+    return (bits & 0x7F800000u) != 0x7F800000u;
+  }
+  std::uint16_t bits = 0;
+  std::memcpy(&bits, p, 2);
+  return dt == FloatDtype::f16 ? ((bits & 0x7C00u) != 0x7C00u) : ((bits & 0x7F80u) != 0x7F80u);
+}
+
+void validate_tensor_data(std::ifstream& in, std::uint64_t data_offset, const StEntry& e, const std::string& name,
+                          std::vector<std::uint8_t>& scratch) {
+  const std::size_t total_bytes = e.count * e.elem_bytes;
+  if (total_bytes == 0) return;
+  const std::size_t step_bytes = (scratch.size() / e.elem_bytes) * e.elem_bytes;
+  in.clear();
+  in.seekg(static_cast<std::streamoff>(data_offset + e.begin), std::ios::beg);
+  std::size_t done = 0;
+  while (done < total_bytes) {
+    const std::size_t chunk = std::min(step_bytes, total_bytes - done);
+    in.read(reinterpret_cast<char*>(scratch.data()), static_cast<std::streamsize>(chunk));
+    if (in.gcount() != static_cast<std::streamsize>(chunk)) fail("short read on tensor '" + name + "'");
+    for (std::size_t off = 0; off < chunk; off += e.elem_bytes) {
+      if (!raw_elem_finite(e.dtype, scratch.data() + off)) fail("non-finite weight in tensor '" + name + "'");
+    }
+    done += chunk;
+  }
+}
+
 std::vector<float> decode_f32_tensor(std::ifstream& in, std::uint64_t data_offset, const StEntry& e,
                                      const std::string& name) {
   const std::size_t bytes = e.count * e.elem_bytes;
@@ -230,6 +335,9 @@ struct RawMatrix {
     in.seekg(static_cast<std::streamoff>(data_offset + e.begin), std::ios::beg);
     in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (in.gcount() != static_cast<std::streamsize>(bytes.size())) fail("short read on tensor '" + name + "'");
+    for (std::size_t off = 0; off < bytes.size(); off += elem_bytes) {
+      if (!raw_elem_finite(dtype, bytes.data() + off)) fail("non-finite weight in tensor '" + name + "'");
+    }
   }
 
   void row_into(int r, float* dst) const {
@@ -276,82 +384,359 @@ void validate_config(const TextEncoderConfig& cfg, int expected_cond_dim) {
     fail("mulan.pooling must be 'mean' or 'cls', got '" + m.pooling + "'");
 }
 
-void validate_weights_header(const StHeader& hdr, const TextEncoderConfig& cfg) {
+std::vector<std::pair<std::string, const StEntry*>> validate_weights_header(const StHeader& hdr,
+                                                                            const TextEncoderConfig& cfg) {
+  std::vector<std::pair<std::string, const StEntry*>> checked;
+  auto req = [&](const std::string& name, const std::vector<std::int64_t>& shape) {
+    checked.emplace_back(name, &require_tensor(hdr, name, shape));
+  };
+  auto opt = [&](const std::string& name, const std::vector<std::int64_t>& shape) {
+    if (const StEntry* e = optional_tensor(hdr, name, shape)) checked.emplace_back(name, e);
+  };
+
   const auto& r = cfg.roberta;
   const auto& m = cfg.mulan;
   const std::int64_t rh = r.hidden_size, ri = r.intermediate_size;
-  require_tensor(hdr, "roberta.embeddings.word_embeddings.weight", {r.vocab_size, rh});
-  require_tensor(hdr, "roberta.embeddings.position_embeddings.weight", {r.max_position_embeddings, rh});
-  require_tensor(hdr, "roberta.embeddings.token_type_embeddings.weight", {r.type_vocab_size, rh});
-  require_tensor(hdr, "roberta.embeddings.LayerNorm.weight", {rh});
-  require_tensor(hdr, "roberta.embeddings.LayerNorm.bias", {rh});
+  req("roberta.embeddings.word_embeddings.weight", {r.vocab_size, rh});
+  req("roberta.embeddings.position_embeddings.weight", {r.max_position_embeddings, rh});
+  req("roberta.embeddings.token_type_embeddings.weight", {r.type_vocab_size, rh});
+  req("roberta.embeddings.LayerNorm.weight", {rh});
+  req("roberta.embeddings.LayerNorm.bias", {rh});
   for (int l = 0; l < r.num_hidden_layers; ++l) {
     const std::string p = "roberta.encoder.layer." + std::to_string(l) + ".";
     for (const char* proj : {"query", "key", "value"}) {
-      require_tensor(hdr, p + "attention.self." + proj + ".weight", {rh, rh});
-      require_tensor(hdr, p + "attention.self." + proj + ".bias", {rh});
+      req(p + "attention.self." + proj + ".weight", {rh, rh});
+      req(p + "attention.self." + proj + ".bias", {rh});
     }
-    require_tensor(hdr, p + "attention.output.dense.weight", {rh, rh});
-    require_tensor(hdr, p + "attention.output.dense.bias", {rh});
-    require_tensor(hdr, p + "attention.output.LayerNorm.weight", {rh});
-    require_tensor(hdr, p + "attention.output.LayerNorm.bias", {rh});
-    require_tensor(hdr, p + "intermediate.dense.weight", {ri, rh});
-    require_tensor(hdr, p + "intermediate.dense.bias", {ri});
-    require_tensor(hdr, p + "output.dense.weight", {rh, ri});
-    require_tensor(hdr, p + "output.dense.bias", {rh});
-    require_tensor(hdr, p + "output.LayerNorm.weight", {rh});
-    require_tensor(hdr, p + "output.LayerNorm.bias", {rh});
+    req(p + "attention.output.dense.weight", {rh, rh});
+    req(p + "attention.output.dense.bias", {rh});
+    req(p + "attention.output.LayerNorm.weight", {rh});
+    req(p + "attention.output.LayerNorm.bias", {rh});
+    req(p + "intermediate.dense.weight", {ri, rh});
+    req(p + "intermediate.dense.bias", {ri});
+    req(p + "output.dense.weight", {rh, ri});
+    req(p + "output.dense.bias", {rh});
+    req(p + "output.LayerNorm.weight", {rh});
+    req(p + "output.LayerNorm.bias", {rh});
   }
 
   const std::int64_t md = m.dim, inner = std::int64_t(m.heads) * m.dim_head;
   const std::int64_t ff_w1_rows = m.ff_activation == "geglu" ? std::int64_t(2) * m.ff_hidden : std::int64_t(m.ff_hidden);
   if (m.has_pre_proj) {
-    require_tensor(hdr, "mulan.pre_proj.weight", {md, rh});
-    optional_tensor(hdr, "mulan.pre_proj.bias", {md});
+    req("mulan.pre_proj.weight", {md, rh});
+    opt("mulan.pre_proj.bias", {md});
   }
-  if (m.has_cls_token) require_tensor(hdr, "mulan.cls_token", {md});
-  if (m.has_pos_emb) require_tensor(hdr, "mulan.pos_emb.weight", {m.max_seq_len, md});
+  if (m.has_cls_token) req("mulan.cls_token", {md});
+  if (m.has_pos_emb) req("mulan.pos_emb.weight", {m.max_seq_len, md});
   for (int l = 0; l < m.tf_depth; ++l) {
     const std::string p = "mulan.layers." + std::to_string(l) + ".";
-    require_tensor(hdr, p + "attn.norm.weight", {md});
-    optional_tensor(hdr, p + "attn.norm.bias", {md});
-    require_tensor(hdr, p + "attn.to_q.weight", {inner, md});
-    optional_tensor(hdr, p + "attn.to_q.bias", {inner});
-    require_tensor(hdr, p + "attn.to_kv.weight", {2 * inner, md});
-    optional_tensor(hdr, p + "attn.to_kv.bias", {2 * inner});
+    req(p + "attn.norm.weight", {md});
+    opt(p + "attn.norm.bias", {md});
+    req(p + "attn.to_q.weight", {inner, md});
+    opt(p + "attn.to_q.bias", {inner});
+    req(p + "attn.to_kv.weight", {2 * inner, md});
+    opt(p + "attn.to_kv.bias", {2 * inner});
     if (m.qk_norm) {
-      require_tensor(hdr, p + "attn.q_scale", {m.dim_head});
-      require_tensor(hdr, p + "attn.k_scale", {m.dim_head});
+      req(p + "attn.q_scale", {m.dim_head});
+      req(p + "attn.k_scale", {m.dim_head});
     }
-    require_tensor(hdr, p + "attn.to_out.weight", {md, inner});
-    optional_tensor(hdr, p + "attn.to_out.bias", {md});
-    require_tensor(hdr, p + "ff.norm.weight", {md});
-    optional_tensor(hdr, p + "ff.norm.bias", {md});
-    require_tensor(hdr, p + "ff.w1.weight", {ff_w1_rows, md});
-    optional_tensor(hdr, p + "ff.w1.bias", {ff_w1_rows});
-    require_tensor(hdr, p + "ff.w2.weight", {md, m.ff_hidden});
-    optional_tensor(hdr, p + "ff.w2.bias", {md});
+    req(p + "attn.to_out.weight", {md, inner});
+    opt(p + "attn.to_out.bias", {md});
+    req(p + "ff.norm.weight", {md});
+    opt(p + "ff.norm.bias", {md});
+    req(p + "ff.w1.weight", {ff_w1_rows, md});
+    opt(p + "ff.w1.bias", {ff_w1_rows});
+    req(p + "ff.w2.weight", {md, m.ff_hidden});
+    opt(p + "ff.w2.bias", {md});
   }
   if (m.has_final_norm) {
-    require_tensor(hdr, "mulan.norm.weight", {md});
-    optional_tensor(hdr, "mulan.norm.bias", {md});
+    req("mulan.norm.weight", {md});
+    opt("mulan.norm.bias", {md});
   }
-  require_tensor(hdr, "mulan.to_latents.weight", {cfg.dim_latent, md});
-  optional_tensor(hdr, "mulan.to_latents.bias", {cfg.dim_latent});
+  req("mulan.to_latents.weight", {cfg.dim_latent, md});
+  opt("mulan.to_latents.bias", {cfg.dim_latent});
+  return checked;
 }
 
 // ---- SentencePiece Unigram tokenizer (HuggingFace tokenizer.json) ----
+
+struct PrecompiledCharsMap {
+  std::vector<std::uint32_t> trie;
+  std::string pool;
+
+  void parse(std::string_view b64) {
+    trie.clear();
+    pool.clear();
+    if (b64.empty()) return;
+    const std::vector<std::uint8_t> blob = decode_base64(b64);
+    if (blob.empty()) return;
+    if (blob.size() < 4) fail("precompiled_charsmap too short");
+    std::uint32_t trie_bytes = 0;
+    std::memcpy(&trie_bytes, blob.data(), 4);
+    if (trie_bytes % 4 != 0 || 4u + std::size_t(trie_bytes) > blob.size())
+      fail("precompiled_charsmap trie size out of bounds");
+    trie.resize(trie_bytes / 4);
+    if (trie_bytes > 0) std::memcpy(trie.data(), blob.data() + 4, trie_bytes);
+    pool.assign(reinterpret_cast<const char*>(blob.data() + 4 + trie_bytes), blob.size() - 4 - trie_bytes);
+  }
+
+  std::string apply(std::string_view input) const {
+    if (trie.empty()) return std::string(input);
+    const auto offset = [](std::uint32_t u) -> std::uint32_t {
+      return (u >> 10) << ((u & (1u << 9)) >> 6);
+    };
+    const auto has_leaf = [](std::uint32_t u) -> bool { return ((u >> 8) & 1u) != 0; };
+    const auto label = [](std::uint32_t u) -> std::uint32_t { return u & ((1u << 31) | 0xFFu); };
+
+    std::string out;
+    out.reserve(input.size() + 16);
+    for (std::size_t i = 0; i < input.size();) {
+      std::size_t best_len = 0;
+      std::size_t best_val = std::string::npos;
+      std::size_t node_pos = offset(trie[0]);
+      for (std::size_t k = 0; i + k < input.size(); ++k) {
+        const unsigned char c = static_cast<unsigned char>(input[i + k]);
+        if (c == 0) break;
+        node_pos ^= std::size_t(c);
+        if (node_pos >= trie.size()) break;
+        const std::uint32_t unit = trie[node_pos];
+        if (label(unit) != std::uint32_t(c)) break;
+        node_pos ^= std::size_t(offset(unit));
+        if (has_leaf(unit) && node_pos < trie.size()) {
+          const std::size_t val = std::size_t(trie[node_pos] & 0x7FFFFFFFu);
+          if (val < pool.size()) {
+            best_len = k + 1;
+            best_val = val;
+          }
+        }
+      }
+      if (best_len > 0 && best_val != std::string::npos) {
+        const std::size_t nul = pool.find('\0', best_val);
+        const std::size_t rep_len = (nul == std::string::npos) ? (pool.size() - best_val) : (nul - best_val);
+        out.append(pool.data() + best_val, rep_len);
+        i += best_len;
+      } else {
+        const Utf8Cp u = decode_utf8(input, i);
+        out.append(input.data() + i, u.len);
+        i += u.len;
+      }
+    }
+    return out;
+  }
+};
+
+struct NormalizerOp {
+  enum class Kind : std::uint8_t { precompiled, replace_str, replace_ws_run, replace_space2, replace_regex, strip, nfkc, lower };
+  Kind kind = Kind::nfkc;
+  PrecompiledCharsMap precompiled;
+  std::string pattern;
+  std::string content;
+  bool strip_left = true;
+  bool strip_right = true;
+
+  std::string apply(std::string_view s) const {
+    switch (kind) {
+      case Kind::precompiled:
+        return precompiled.apply(s);
+      case Kind::replace_str: {
+        if (pattern.empty()) return std::string(s);
+        std::string out;
+        out.reserve(s.size());
+        std::size_t pos = 0;
+        while (pos < s.size()) {
+          const std::size_t hit = s.find(pattern, pos);
+          if (hit == std::string_view::npos) {
+            out.append(s.data() + pos, s.size() - pos);
+            break;
+          }
+          out.append(s.data() + pos, hit - pos);
+          out += content;
+          pos = hit + pattern.size();
+        }
+        return out;
+      }
+      case Kind::replace_ws_run: {
+        std::string out;
+        out.reserve(s.size());
+        bool in_ws = false;
+        for (std::size_t i = 0; i < s.size();) {
+          const Utf8Cp u = decode_utf8(s, i);
+          if (is_unicode_whitespace(u.cp)) {
+            if (!in_ws) {
+              out += content;
+              in_ws = true;
+            }
+          } else {
+            in_ws = false;
+            out.append(s.data() + i, u.len);
+          }
+          i += u.len;
+        }
+        return out;
+      }
+      case Kind::replace_space2: {
+        std::string out;
+        out.reserve(s.size());
+        for (std::size_t i = 0; i < s.size();) {
+          if (s[i] == ' ') {
+            std::size_t j = i;
+            while (j < s.size() && s[j] == ' ') ++j;
+            if (j - i >= 2) out += content;
+            else out.push_back(' ');
+            i = j;
+          } else {
+            out.push_back(s[i++]);
+          }
+        }
+        return out;
+      }
+      case Kind::replace_regex: {
+        try {
+          return std::regex_replace(std::string(s), std::regex(pattern), content);
+        } catch (const std::regex_error&) {
+          return std::string(s);
+        }
+      }
+      case Kind::strip: {
+        std::string_view v = s;
+        if (strip_left) {
+          while (!v.empty()) {
+            const Utf8Cp u = decode_utf8(v, 0);
+            if (!is_unicode_whitespace(u.cp)) break;
+            v.remove_prefix(u.len);
+          }
+        }
+        if (strip_right) {
+          while (!v.empty()) {
+            std::size_t back = v.size() - 1;
+            while (back > 0 && (static_cast<unsigned char>(v[back]) & 0xC0u) == 0x80u) --back;
+            const Utf8Cp u = decode_utf8(v, back);
+            if (back + u.len != v.size() || !is_unicode_whitespace(u.cp)) break;
+            v.remove_suffix(u.len);
+          }
+        }
+        return std::string(v);
+      }
+      case Kind::nfkc: {
+        std::string out;
+        out.reserve(s.size());
+        for (std::size_t i = 0; i < s.size();) {
+          const Utf8Cp u = decode_utf8(s, i);
+          if (u.cp == 0xFEFFu || (u.cp >= 0x200Bu && u.cp <= 0x200Du)) {
+            // Strip zero-width format characters.
+          } else if (is_unicode_whitespace(u.cp)) {
+            out.push_back(' ');
+          } else if (u.cp >= 0xFF01u && u.cp <= 0xFF5Eu) {
+            out.push_back(char(u.cp - 0xFF01u + 0x21u));
+          } else {
+            out.append(s.data() + i, u.len);
+          }
+          i += u.len;
+        }
+        return out;
+      }
+      case Kind::lower:
+        return ascii_lower(s);
+    }
+    return std::string(s);
+  }
+};
+
+void parse_normalizer(const json& node, std::vector<NormalizerOp>& ops) {
+  if (!node.is_object()) return;
+  const std::string type = node.value("type", "");
+  if (type == "Sequence") {
+    if (const auto it = node.find("normalizers"); it != node.end() && it->is_array()) {
+      for (const json& child : *it) parse_normalizer(child, ops);
+    }
+  } else if (type == "Precompiled") {
+    NormalizerOp op;
+    op.kind = NormalizerOp::Kind::precompiled;
+    if (const auto it = node.find("precompiled_charsmap"); it != node.end() && it->is_string())
+      op.precompiled.parse(it->get<std::string>());
+    ops.push_back(std::move(op));
+  } else if (type == "Replace") {
+    const auto pit = node.find("pattern");
+    const auto cit = node.find("content");
+    if (pit == node.end() || !pit->is_object() || cit == node.end() || !cit->is_string()) return;
+    NormalizerOp op;
+    op.content = cit->get<std::string>();
+    if (const auto sit = pit->find("String"); sit != pit->end() && sit->is_string()) {
+      op.kind = NormalizerOp::Kind::replace_str;
+      op.pattern = sit->get<std::string>();
+      ops.push_back(std::move(op));
+    } else if (const auto rit = pit->find("Regex"); rit != pit->end() && rit->is_string()) {
+      const std::string rx = rit->get<std::string>();
+      if (rx == " {2,}") {
+        op.kind = NormalizerOp::Kind::replace_space2;
+      } else if (rx == "\\s+" || rx == "[\\s]+") {
+        op.kind = NormalizerOp::Kind::replace_ws_run;
+      } else {
+        op.kind = NormalizerOp::Kind::replace_regex;
+        op.pattern = rx;
+      }
+      ops.push_back(std::move(op));
+    }
+  } else if (type == "Strip") {
+    NormalizerOp op;
+    op.kind = NormalizerOp::Kind::strip;
+    op.strip_left = node.value("strip_left", true);
+    op.strip_right = node.value("strip_right", true);
+    ops.push_back(std::move(op));
+  } else if (type == "NFKC" || type == "NFC") {
+    NormalizerOp op;
+    op.kind = NormalizerOp::Kind::nfkc;
+    ops.push_back(std::move(op));
+  } else if (type == "Lowercase") {
+    NormalizerOp op;
+    op.kind = NormalizerOp::Kind::lower;
+    ops.push_back(std::move(op));
+  }
+}
 
 struct UnigramTokenizer {
   struct Entry {
     std::int32_t id = 0;
     double score = 0.0;
   };
+  enum class PrependScheme : std::uint8_t { always, first, never };
+
   std::unordered_map<std::string, Entry> pieces;
   std::size_t max_piece_bytes = 0;
   int vocab_size = 0;
   std::int32_t bos_id = 0, eos_id = 2, unk_id = 3, pad_id = 1;
-  bool add_prefix_space = true;
+  std::vector<NormalizerOp> normalizers;
+  bool use_whitespace_split = false;
+  bool use_metaspace = true;
+  std::string metaspace_rep = k_metaspace;
+  PrependScheme prepend_scheme = PrependScheme::always;
+  bool metaspace_split = true;
+
+  void parse_pre_tokenizer(const json& node) {
+    if (!node.is_object()) return;
+    const std::string type = node.value("type", "");
+    if (type == "Sequence") {
+      if (const auto it = node.find("pretokenizers"); it != node.end() && it->is_array()) {
+        for (const json& child : *it) parse_pre_tokenizer(child);
+      }
+    } else if (type == "WhitespaceSplit" || type == "Whitespace") {
+      use_whitespace_split = true;
+    } else if (type == "Metaspace") {
+      use_metaspace = true;
+      if (const auto rit = node.find("replacement"); rit != node.end() && rit->is_string() && !rit->get<std::string>().empty())
+        metaspace_rep = rit->get<std::string>();
+      if (const auto sit = node.find("prepend_scheme"); sit != node.end() && sit->is_string()) {
+        const std::string ps = sit->get<std::string>();
+        if (ps == "never") prepend_scheme = PrependScheme::never;
+        else if (ps == "first") prepend_scheme = PrependScheme::first;
+        else prepend_scheme = PrependScheme::always;
+      } else if (const auto ait = node.find("add_prefix_space"); ait != node.end() && ait->is_boolean()) {
+        prepend_scheme = ait->get<bool>() ? PrependScheme::always : PrependScheme::never;
+      }
+      if (const auto spit = node.find("split"); spit != node.end() && spit->is_boolean())
+        metaspace_split = spit->get<bool>();
+    }
+  }
 
   void load(const fs::path& path, const RobertaConfig& r) {
     const json j = read_json_file(path, "tokenizer.json");
@@ -364,6 +749,11 @@ struct UnigramTokenizer {
     if (int(vit->size()) != r.vocab_size)
       fail("tokenizer.json vocab size " + std::to_string(vit->size()) + " != roberta.vocab_size " +
            std::to_string(r.vocab_size));
+    if (const auto uit = mit->find("unk_id"); uit != mit->end() && uit->is_number_integer()) {
+      if (uit->get<int>() != r.unk_token_id)
+        fail("tokenizer.json model.unk_id " + std::to_string(uit->get<int>()) + " != roberta.unk_token_id " +
+             std::to_string(r.unk_token_id));
+    }
 
     pieces.clear();
     pieces.reserve(vit->size());
@@ -384,95 +774,166 @@ struct UnigramTokenizer {
     eos_id = r.eos_token_id;
     unk_id = r.unk_token_id;
     pad_id = r.pad_token_id;
-    add_prefix_space = true;
-    if (const auto pit = j.find("pre_tokenizer"); pit != j.end() && pit->is_object()) {
-      if (pit->contains("add_prefix_space") && (*pit)["add_prefix_space"].is_boolean())
-        add_prefix_space = (*pit)["add_prefix_space"].get<bool>();
+
+    normalizers.clear();
+    if (const auto nit = j.find("normalizer"); nit != j.end() && !nit->is_null()) parse_normalizer(*nit, normalizers);
+
+    use_whitespace_split = false;
+    use_metaspace = true;
+    metaspace_rep = k_metaspace;
+    prepend_scheme = PrependScheme::always;
+    metaspace_split = true;
+    if (const auto pit = j.find("pre_tokenizer"); pit != j.end() && !pit->is_null()) {
+      use_metaspace = false;
+      parse_pre_tokenizer(*pit);
+      if (!use_metaspace && !use_whitespace_split) use_metaspace = true;
+    }
+  }
+
+  std::vector<std::string> pretokenize(std::string_view raw) const {
+    std::string text(raw);
+    for (const NormalizerOp& op : normalizers) text = op.apply(text);
+
+    // Strip leading/trailing Unicode whitespace (SentencePiece remove_extra_whitespaces behavior).
+    const std::string_view trimmed = trim_whitespace(text);
+    if (trimmed.empty()) return {};
+
+    std::vector<std::string> segments;
+    if (use_whitespace_split) {
+      std::string cur;
+      for (std::size_t i = 0; i < trimmed.size();) {
+        const Utf8Cp u = decode_utf8(trimmed, i);
+        if (is_unicode_whitespace(u.cp)) {
+          if (!cur.empty()) {
+            segments.push_back(std::move(cur));
+            cur.clear();
+          }
+        } else {
+          cur.append(trimmed.data() + i, u.len);
+        }
+        i += u.len;
+      }
+      if (!cur.empty()) segments.push_back(std::move(cur));
+      if (use_metaspace) {
+        for (std::size_t k = 0; k < segments.size(); ++k) {
+          const bool add = (prepend_scheme == PrependScheme::always) || (prepend_scheme == PrependScheme::first && k == 0);
+          if (add && segments[k].compare(0, metaspace_rep.size(), metaspace_rep) != 0)
+            segments[k] = metaspace_rep + segments[k];
+        }
+      }
+      return segments;
+    }
+
+    if (!use_metaspace) {
+      segments.emplace_back(trimmed);
+      return segments;
+    }
+
+    // Metaspace: collapse Unicode whitespace runs to metaspace_rep, prepend if configured, and split before metaspace_rep.
+    std::string joined;
+    joined.reserve(trimmed.size() + 16);
+    const bool add_prefix = (prepend_scheme == PrependScheme::always) || (prepend_scheme == PrependScheme::first);
+    if (add_prefix && trimmed.compare(0, metaspace_rep.size(), metaspace_rep) != 0) joined += metaspace_rep;
+    bool in_ws = false;
+    for (std::size_t i = 0; i < trimmed.size();) {
+      const Utf8Cp u = decode_utf8(trimmed, i);
+      if (is_unicode_whitespace(u.cp)) {
+        if (!in_ws) {
+          joined += metaspace_rep;
+          in_ws = true;
+        }
+      } else {
+        in_ws = false;
+        joined.append(trimmed.data() + i, u.len);
+      }
+      i += u.len;
+    }
+    if (!metaspace_split) {
+      segments.push_back(std::move(joined));
+      return segments;
+    }
+    const std::size_t rep_len = metaspace_rep.size();
+    std::size_t start = 0;
+    while (start < joined.size()) {
+      const std::size_t search_from =
+          (joined.compare(start, rep_len, metaspace_rep) == 0) ? (start + rep_len) : (start + 1);
+      const std::size_t next =
+          (search_from < joined.size()) ? joined.find(metaspace_rep, search_from) : std::string::npos;
+      if (next == std::string::npos) {
+        segments.push_back(joined.substr(start));
+        break;
+      }
+      segments.push_back(joined.substr(start, next - start));
+      start = next;
+    }
+    return segments;
+  }
+
+  void encode_segment(std::string_view seg, std::vector<std::int32_t>& out) const {
+    if (seg.empty()) return;
+    std::vector<std::size_t> pos;
+    pos.reserve(seg.size() + 1);
+    for (std::size_t i = 0; i < seg.size();) {
+      pos.push_back(i);
+      i += decode_utf8(seg, i).len;
+    }
+    pos.push_back(seg.size());
+
+    const std::size_t n = pos.size() - 1;
+    constexpr double k_neg_inf = -1e300;
+    constexpr double k_unk_penalty = -100.0;
+    std::vector<double> best(n + 1, k_neg_inf);
+    std::vector<std::size_t> prev(n + 1, 0);
+    std::vector<std::int32_t> tok(n + 1, unk_id);
+    best[0] = 0.0;
+
+    for (std::size_t i = 0; i < n; ++i) {
+      if (best[i] <= k_neg_inf * 0.5) continue;
+      bool matched = false;
+      for (std::size_t j = i + 1; j <= n; ++j) {
+        const std::size_t byte_len = pos[j] - pos[i];
+        if (byte_len > max_piece_bytes) break;
+        const auto it = pieces.find(std::string(seg.substr(pos[i], byte_len)));
+        if (it != pieces.end()) {
+          matched = true;
+          const double cand = best[i] + it->second.score;
+          if (cand > best[j]) {
+            best[j] = cand;
+            prev[j] = i;
+            tok[j] = it->second.id;
+          }
+        }
+      }
+      if (!matched) {
+        const double cand = best[i] + k_unk_penalty;
+        if (cand > best[i + 1]) {
+          best[i + 1] = cand;
+          prev[i + 1] = i;
+          tok[i + 1] = unk_id;
+        }
+      }
+    }
+
+    std::vector<std::int32_t> rev;
+    for (std::size_t cur = n; cur > 0; cur = prev[cur]) rev.push_back(tok[cur]);
+    std::reverse(rev.begin(), rev.end());
+    for (const std::int32_t id : rev) {
+      if (id == unk_id && !out.empty() && out.back() == unk_id) continue;  // SentencePiece fuse_unk
+      out.push_back(id);
     }
   }
 
   std::vector<std::int32_t> encode(std::string_view raw, int max_tokens) const {
     if (max_tokens < 2) fail("max_tokens must be >= 2");
-    std::string norm;
-    norm.reserve(raw.size() + 16);
-    bool in_ws = true;
-    bool any = false;
-    for (std::size_t i = 0; i < raw.size();) {
-      const unsigned char c = static_cast<unsigned char>(raw[i]);
-      if (std::isspace(c)) {
-        if (!in_ws) {
-          norm += k_metaspace;
-          in_ws = true;
-        }
-        ++i;
-      } else {
-        if (!any && add_prefix_space) norm += k_metaspace;
-        any = true;
-        in_ws = false;
-        const std::size_t len = std::min(utf8_char_len(c), raw.size() - i);
-        norm.append(raw.data() + i, len);
-        i += len;
-      }
-    }
-    // Strip trailing metaspace left by trailing whitespace.
-    const std::size_t ms_len = std::strlen(k_metaspace);
-    if (norm.size() >= ms_len && norm.compare(norm.size() - ms_len, ms_len, k_metaspace) == 0)
-      norm.resize(norm.size() - ms_len);
-
+    const std::vector<std::string> segments = pretokenize(raw);
+    std::vector<std::int32_t> body;
+    for (const std::string& seg : segments) encode_segment(seg, body);
+    const std::size_t room = static_cast<std::size_t>(max_tokens - 2);
+    if (body.size() > room) body.resize(room);
     std::vector<std::int32_t> ids;
+    ids.reserve(body.size() + 2);
     ids.push_back(bos_id);
-    if (!norm.empty()) {
-      // Collect valid UTF-8 codepoint byte offsets.
-      std::vector<std::size_t> pos;
-      pos.reserve(norm.size() + 1);
-      for (std::size_t i = 0; i < norm.size();) {
-        pos.push_back(i);
-        i += std::min(utf8_char_len(static_cast<unsigned char>(norm[i])), norm.size() - i);
-      }
-      pos.push_back(norm.size());
-
-      const std::size_t n = pos.size() - 1;
-      constexpr double k_neg_inf = -1e300;
-      constexpr double k_unk_penalty = -100.0;
-      std::vector<double> best(n + 1, k_neg_inf);
-      std::vector<std::size_t> prev(n + 1, 0);
-      std::vector<std::int32_t> tok(n + 1, unk_id);
-      best[0] = 0.0;
-
-      for (std::size_t i = 0; i < n; ++i) {
-        if (best[i] <= k_neg_inf * 0.5) continue;
-        bool matched = false;
-        for (std::size_t j = i + 1; j <= n; ++j) {
-          const std::size_t byte_len = pos[j] - pos[i];
-          if (byte_len > max_piece_bytes) break;
-          const auto it = pieces.find(norm.substr(pos[i], byte_len));
-          if (it != pieces.end()) {
-            matched = true;
-            const double cand = best[i] + it->second.score;
-            if (cand > best[j]) {
-              best[j] = cand;
-              prev[j] = i;
-              tok[j] = it->second.id;
-            }
-          }
-        }
-        if (!matched) {
-          const double cand = best[i] + k_unk_penalty;
-          if (cand > best[i + 1]) {
-            best[i + 1] = cand;
-            prev[i + 1] = i;
-            tok[i + 1] = unk_id;
-          }
-        }
-      }
-
-      std::vector<std::int32_t> rev;
-      for (std::size_t cur = n; cur > 0; cur = prev[cur]) rev.push_back(tok[cur]);
-      std::reverse(rev.begin(), rev.end());
-      const std::size_t room = static_cast<std::size_t>(max_tokens - 2);
-      if (rev.size() > room) rev.resize(room);
-      ids.insert(ids.end(), rev.begin(), rev.end());
-    }
+    ids.insert(ids.end(), body.begin(), body.end());
     ids.push_back(eos_id);
     return ids;
   }
@@ -485,6 +946,7 @@ struct LyricTable {
   std::unordered_map<std::string, std::vector<std::int32_t>> words;
   std::unordered_map<std::string, std::vector<std::int32_t>> chars;
   std::unordered_map<std::string, std::vector<std::int32_t>> graphemes;
+  std::int32_t word_sep_id = 0;
   int vocab_count = 0;
 
   static void validate_phone_list(const json& arr, int max_phone_id, std::vector<std::int32_t>& out,
@@ -506,6 +968,7 @@ struct LyricTable {
     words.clear();
     chars.clear();
     graphemes.clear();
+    word_sep_id = 0;
     vocab_count = 0;
 
     const json vj = read_json_file(dir / "lyric_vocab.json", "lyric_vocab.json");
@@ -513,17 +976,35 @@ struct LyricTable {
     if (const auto it = vj.find("vocab"); it != vj.end() && it->is_object()) vmap = &*it;
     if (vmap->empty()) fail("lyric_vocab.json is empty");
     int max_shifted = 0;
+    std::int32_t vocab_sep = 0;
     for (auto it = vmap->begin(); it != vmap->end(); ++it) {
       if (!it.value().is_number_integer()) fail("lyric_vocab.json has non-integer id for '" + it.key() + "'");
       const std::int64_t raw = it.value().get<std::int64_t>();
       if (raw < 0 || raw >= k_max_phone_id)
         fail("lyric_vocab.json raw phone id " + std::to_string(raw) + " outside [0, " +
              std::to_string(k_max_phone_id - 1) + "]");
-      max_shifted = std::max(max_shifted, int(raw) + 1);
+      const int shifted = int(raw) + 1;
+      max_shifted = std::max(max_shifted, shifted);
+      if (it.key() == "_") vocab_sep = std::int32_t(shifted);
       ++vocab_count;
     }
 
     const json lj = read_json_file(dir / "lyric_lexicon.json", "lyric_lexicon.json");
+    if (const auto sit = lj.find("word_separator_id"); sit != lj.end()) {
+      if (!sit->is_number_integer()) fail("lyric_lexicon.json 'word_separator_id' must be an integer");
+      const std::int64_t sid = sit->get<std::int64_t>();
+      if (sid < 1 || sid > max_shifted)
+        fail("lyric_lexicon.json 'word_separator_id' " + std::to_string(sid) + " outside [1, " +
+             std::to_string(max_shifted) + "]");
+      if (vocab_sep > 0 && std::int32_t(sid) != vocab_sep)
+        fail("lyric_lexicon.json 'word_separator_id' " + std::to_string(sid) + " != lyric_vocab.json '_' id " +
+             std::to_string(vocab_sep));
+      word_sep_id = std::int32_t(sid);
+    } else {
+      word_sep_id = vocab_sep;
+    }
+    if (word_sep_id <= 0) fail("lyric_vocab.json missing word separator '_' token (and lyric_lexicon.json missing 'word_separator_id')");
+
     auto load_map = [&](const char* key, std::unordered_map<std::string, std::vector<std::int32_t>>& dst, bool req) {
       const auto it = lj.find(key);
       if (it == lj.end()) {
@@ -547,52 +1028,78 @@ struct LyricTable {
   }
 
   std::vector<std::int32_t> encode_line(std::string_view line) const {
+    enum class Script : std::uint8_t { none, en, zh };
     std::vector<std::int32_t> out;
+    bool has_emitted = false;
+    bool pending_sep = false;
+    Script last_script = Script::none;
+
+    auto emit_boundary = [&](Script next_script) {
+      if (has_emitted && (pending_sep || (last_script != Script::none && last_script != next_script)))
+        out.push_back(word_sep_id);
+      pending_sep = false;
+      has_emitted = true;
+      last_script = next_script;
+    };
+
     std::size_t i = 0;
     while (i < line.size()) {
-      const unsigned char c = static_cast<unsigned char>(line[i]);
-      if (std::isspace(c) || c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':' || c == '"' ||
-          c == '(' || c == ')' || c == '-') {
-        ++i;
+      const Utf8Cp u = decode_utf8(line, i);
+      if (is_unicode_whitespace(u.cp)) {
+        if (has_emitted) pending_sep = true;
+        i += u.len;
         continue;
       }
-      if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-        const std::size_t start = i;
-        while (i < line.size()) {
-          const unsigned char ch = static_cast<unsigned char>(line[i]);
-          if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '\'') ++i;
-          else break;
-        }
-        const std::string word = ascii_lower(line.substr(start, i - start));
-        if (const auto it = words.find(word); it != words.end()) {
-          out.insert(out.end(), it->second.begin(), it->second.end());
+      if (u.len == 1) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (c == ',' || c == '.' || c == '!' || c == '?' || c == ';' || c == ':' || c == '"' || c == '(' ||
+            c == ')' || c == '-') {
+          if (has_emitted) pending_sep = true;
+          ++i;
           continue;
         }
-        bool any_g = false;
-        for (char ch : word) {
-          if (ch == '\'') continue;
-          const std::string key(1, ch);
-          if (const auto gi = graphemes.find(key); gi != graphemes.end()) {
-            out.insert(out.end(), gi->second.begin(), gi->second.end());
-            any_g = true;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+          const std::size_t start = i;
+          while (i < line.size()) {
+            const unsigned char ch = static_cast<unsigned char>(line[i]);
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '\'') ++i;
+            else break;
           }
+          const std::string word = ascii_lower(line.substr(start, i - start));
+          if (const auto it = words.find(word); it != words.end()) {
+            emit_boundary(Script::en);
+            out.insert(out.end(), it->second.begin(), it->second.end());
+            continue;
+          }
+          std::vector<std::int32_t> g_ids;
+          for (char ch : word) {
+            if (ch == '\'') continue;
+            const std::string key(1, ch);
+            if (const auto gi = graphemes.find(key); gi != graphemes.end())
+              g_ids.insert(g_ids.end(), gi->second.begin(), gi->second.end());
+          }
+          if (g_ids.empty())
+            throw std::invalid_argument("diffrhythm2: lyric word '" + word + "' not found in lyric_lexicon.json");
+          emit_boundary(Script::en);
+          out.insert(out.end(), g_ids.begin(), g_ids.end());
+          continue;
         }
-        if (!any_g) throw std::invalid_argument("diffrhythm2: lyric word '" + word + "' not found in lyric_lexicon.json");
-        continue;
       }
-      const std::size_t len = std::min(utf8_char_len(c), line.size() - i);
-      const std::string ch_str(line.data() + i, len);
-      i += len;
+
+      const std::string ch_str(line.data() + i, u.len);
+      i += u.len;
       if (const auto it = chars.find(ch_str); it != chars.end()) {
+        emit_boundary(Script::zh);
         out.insert(out.end(), it->second.begin(), it->second.end());
-      } else if (len > 1) {
-        // Skip common CJK punctuation (full-width comma/period/quotes/brackets), fail on unknown CJK syllables.
+      } else if (u.len > 1) {
         if (ch_str == "\xEF\xBC\x8C" || ch_str == "\xE3\x80\x82" || ch_str == "\xEF\xBC\x81" ||
             ch_str == "\xEF\xBC\x9F" || ch_str == "\xE3\x80\x81" || ch_str == "\xEF\xBC\x9B" ||
             ch_str == "\xEF\xBC\x9A" || ch_str == "\xE2\x80\x9C" || ch_str == "\xE2\x80\x9D" ||
             ch_str == "\xE2\x80\x98" || ch_str == "\xE2\x80\x99" || ch_str == "\xEF\xBC\x88" ||
-            ch_str == "\xEF\xBC\x89")
+            ch_str == "\xEF\xBC\x89") {
+          if (has_emitted) pending_sep = true;
           continue;
+        }
         throw std::invalid_argument("diffrhythm2: lyric character '" + ch_str + "' not found in lyric_lexicon.json");
       }
     }
@@ -782,7 +1289,7 @@ std::string missing_lyric_g2p_error(const fs::path& text_encoder_dir, const std:
 }
 
 std::int32_t struct_tag_id(std::string_view line) {
-  const std::string low = ascii_lower(trim_ascii(line));
+  const std::string low = ascii_lower(trim_whitespace(line));
   static const std::array<std::pair<const char*, std::int32_t>, 13> k_tags = {{
       {"[start]", k_struct_start},
       {"[end]", k_struct_end},
@@ -807,7 +1314,7 @@ bool lyrics_need_g2p(std::string_view lyrics) {
   std::size_t pos = 0;
   while (pos <= lyrics.size()) {
     const std::size_t nl = lyrics.find('\n', pos);
-    const std::string_view line = trim_ascii(nl == std::string_view::npos ? lyrics.substr(pos) : lyrics.substr(pos, nl - pos));
+    const std::string_view line = trim_whitespace(nl == std::string_view::npos ? lyrics.substr(pos) : lyrics.substr(pos, nl - pos));
     if (!line.empty()) {
       const bool bracketed = line.size() >= 2 && line.front() == '[' && line.back() == ']';
       if (!bracketed) return true;
@@ -864,7 +1371,7 @@ TextEncoderConfig load_text_encoder_config(const fs::path& config_json) {
   return c;
 }
 
-TextFrontendStatus probe_text_encoder(const fs::path& text_encoder_dir, int expected_cond_dim) {
+TextFrontendStatus probe_text_encoder_impl(const fs::path& text_encoder_dir, int expected_cond_dim, bool scan_data) {
   TextFrontendStatus st;
   try {
     std::error_code ec;
@@ -884,7 +1391,14 @@ TextFrontendStatus probe_text_encoder(const fs::path& text_encoder_dir, int expe
     st.config = load_text_encoder_config(cfg_path);
     validate_config(st.config, expected_cond_dim);
     const StHeader hdr = read_safetensors_header(wt_path);
-    validate_weights_header(hdr, st.config);
+    const auto checked = validate_weights_header(hdr, st.config);
+    if (scan_data) {
+      std::ifstream in(wt_path, std::ios::binary);
+      if (!in) fail("cannot open " + wt_path.string());
+      std::vector<std::uint8_t> scratch(k_probe_chunk_bytes);
+      for (const auto& [name, entry] : checked)
+        validate_tensor_data(in, hdr.data_offset, *entry, name, scratch);
+    }
     UnigramTokenizer tok;
     tok.load(tok_path, st.config.roberta);
     st.ready = true;
@@ -912,6 +1426,10 @@ TextFrontendStatus probe_text_encoder(const fs::path& text_encoder_dir, int expe
     st.lyric_g2p_error = missing_lyric_g2p_error(text_encoder_dir, e.what());
   }
   return st;
+}
+
+TextFrontendStatus probe_text_encoder(const fs::path& text_encoder_dir, int expected_cond_dim) {
+  return probe_text_encoder_impl(text_encoder_dir, expected_cond_dim, true);
 }
 
 struct TextEncoder::Impl {
@@ -944,9 +1462,10 @@ TextEncoder& TextEncoder::operator=(TextEncoder&&) noexcept = default;
 
 void TextEncoder::load(const fs::path& text_encoder_dir, int expected_cond_dim) {
   release();
-  const TextFrontendStatus st = probe_text_encoder(text_encoder_dir, expected_cond_dim);
+  const TextFrontendStatus st = probe_text_encoder_impl(text_encoder_dir, expected_cond_dim, false);
   if (!st.ready) throw std::runtime_error("diffrhythm2: " + st.error);
 
+  try {
   Impl& m = *impl_;
   m.dir = text_encoder_dir;
   m.cfg = st.config;
@@ -1031,6 +1550,10 @@ void TextEncoder::load(const fs::path& text_encoder_dir, int expected_cond_dim) 
   if (st.lyric_g2p_ready) m.lyrics.load(text_encoder_dir);
   m.weights_bytes = bytes;
   m.loaded = true;
+  } catch (...) {
+    release();
+    throw;
+  }
 }
 
 void TextEncoder::release() {
@@ -1066,7 +1589,7 @@ std::vector<std::int32_t> TextEncoder::tokenize_style(std::string_view text) con
 
 std::vector<float> TextEncoder::encode_style(std::string_view text) const {
   if (!loaded()) fail("encode_style before load");
-  if (trim_ascii(text).empty()) throw std::invalid_argument("diffrhythm2: style text must be non-empty");
+  if (trim_whitespace(text).empty()) throw std::invalid_argument("diffrhythm2: style text must be non-empty");
   const Impl& m = *impl_;
   const auto& r = m.cfg.roberta;
   const auto& mc = m.cfg.mulan;
@@ -1211,7 +1734,7 @@ std::vector<float> TextEncoder::encode_style(std::string_view text) const {
 std::vector<std::int32_t> TextEncoder::encode_lyrics(std::string_view lyrics, bool instrumental, int max_token_id,
                                                      int max_tokens) const {
   if (max_token_id < k_struct_space || max_tokens < 4) fail("invalid lyric token bounds");
-  const std::string_view trimmed = trim_ascii(lyrics);
+  const std::string_view trimmed = trim_whitespace(lyrics);
   if (instrumental || trimmed.empty()) return {k_struct_start, k_struct_stop, k_struct_inst, k_struct_stop};
 
   std::vector<std::int32_t> ids;
@@ -1219,7 +1742,7 @@ std::vector<std::int32_t> TextEncoder::encode_lyrics(std::string_view lyrics, bo
   std::size_t pos = 0;
   while (pos <= lyrics.size()) {
     const std::size_t nl = lyrics.find('\n', pos);
-    const std::string_view line = trim_ascii(nl == std::string_view::npos ? lyrics.substr(pos) : lyrics.substr(pos, nl - pos));
+    const std::string_view line = trim_whitespace(nl == std::string_view::npos ? lyrics.substr(pos) : lyrics.substr(pos, nl - pos));
     if (!line.empty()) {
       const bool bracketed = line.size() >= 2 && line.front() == '[' && line.back() == ']';
       if (bracketed) {

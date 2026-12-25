@@ -56,6 +56,9 @@ std::uint16_t f32_to_f16(float v) {
   std::uint32_t bits = 0;
   std::memcpy(&bits, &v, 4);
   const std::uint32_t sign = (bits >> 16) & 0x8000u;
+  const std::uint32_t exp = (bits >> 23) & 0xffu;
+  const std::uint32_t mant = bits & 0x7fffffu;
+  if (exp == 0xffu) return std::uint16_t(sign | 0x7c00u | (mant ? 0x0200u : 0u));
   const std::uint32_t abs = bits & 0x7fffffffu;
   if (abs < 0x38800000u) return std::uint16_t(sign);
   std::uint32_t out = (abs >> 13) - (112u << 10);
@@ -107,19 +110,22 @@ std::vector<float> det_vec(std::size_t n, std::uint32_t seed, float scale = 0.25
 
 // Builds a complete, schema-valid tiny MuQ-MuLan text_encoder directory (real XLM-RoBERTa 1L + MuQ-MuLan 1L -> 512-d).
 struct TinyWeights {
-  int vocab = 12, rh = 8, r_heads = 2, r_inter = 16, max_pos = 16, md = 8, m_heads = 2, m_dh = 4, m_ff = 8, dim_latent = 512;
+  int vocab = 16, rh = 8, r_heads = 2, r_inter = 16, max_pos = 16, md = 8, m_heads = 2, m_dh = 4, m_ff = 8, dim_latent = 512;
   std::vector<float> word_emb, pos_emb, type_emb, emb_ln_w, emb_ln_b;
   std::vector<float> rq_w, rq_b, rk_w, rk_b, rv_w, rv_b, ro_w, ro_b, raln_w, raln_b;
   std::vector<float> ri_w, ri_b, rf_w, rf_b, rfln_w, rfln_b;
   std::vector<float> maln_w, mq_w, mkv_w, mq_s, mk_s, mo_w, mfln_w, mw1_w, mw2_w, mnorm_w, to_lat_w;
 };
 
-TinyWeights make_tiny_text_encoder(const fs::path& dir, bool as_f16, bool with_lyrics) {
+TinyWeights make_tiny_text_encoder(const fs::path& dir, bool as_f16, bool with_lyrics, bool poison_pos_nan = false,
+                                   bool poison_word_inf = false) {
   fs::create_directories(dir);
   TinyWeights w;
   const std::string dt = as_f16 ? "F16" : "F32";
   w.word_emb = det_vec(std::size_t(w.vocab) * w.rh, 1, 0.5f);
   w.pos_emb = det_vec(std::size_t(w.max_pos) * w.rh, 2, 0.2f);
+  if (poison_pos_nan) w.pos_emb[3] = std::numeric_limits<float>::quiet_NaN();
+  if (poison_word_inf) w.word_emb[5] = std::numeric_limits<float>::infinity();
   w.type_emb = det_vec(std::size_t(w.rh), 3, 0.1f);
   w.emb_ln_w = std::vector<float>(std::size_t(w.rh), 1.0f);
   w.emb_ln_b = det_vec(std::size_t(w.rh), 4, 0.05f);
@@ -226,10 +232,16 @@ TinyWeights make_tiny_text_encoder(const fs::path& dir, bool as_f16, bool with_l
   };
   std::ofstream(dir / "config.json") << cfg.dump(2);
 
-  // SentencePiece Unigram tokenizer with EN + ZH pieces.
+  // SentencePiece Unigram tokenizer with EN + ZH pieces + XLM-RoBERTa normalizer/pre_tokenizer pipeline.
   const std::string ms = "\xE2\x96\x81";
   const json tok = {
-      {"pre_tokenizer", {{"type", "Metaspace"}, {"add_prefix_space", true}}},
+      {"normalizer",
+       {{"type", "Sequence"},
+        {"normalizers",
+         json::array({{{"type", "Replace"}, {"pattern", {{"String", "``"}}}, {"content", "\""}},
+                      {{"type", "Replace"}, {"pattern", {{"Regex", " {2,}"}}}, {"content", " "}},
+                      {{"type", "Strip"}, {"strip_left", true}, {"strip_right", true}}})}}},
+      {"pre_tokenizer", {{"type", "Metaspace"}, {"replacement", ms}, {"prepend_scheme", "always"}, {"split", true}}},
       {"model",
        {{"type", "Unigram"},
         {"unk_id", 3},
@@ -245,16 +257,22 @@ TinyWeights make_tiny_text_encoder(const fs::path& dir, bool as_f16, bool with_l
                       json::array({"\xE6\xB8\xA9", -1.1}),
                       json::array({"\xE6\x9A\x96", -1.1}),
                       json::array({"\xE6\xB8\xA9\xE6\x9A\x96", -0.5}),
-                      json::array({"a", -4.0})})}}},
+                      json::array({"a", -4.0}),
+                      json::array({ms + "warm", -0.9}),
+                      json::array({ms + "piano", -0.9}),
+                      json::array({"\xE6\x98\x8E\xE4\xBA\xAE", -0.6}),
+                      json::array({ms + "\"", -2.5})})}}},
   };
   std::ofstream(dir / "tokenizer.json") << tok.dump(2);
 
   if (with_lyrics) {
-    const json vocab = {{"HH", 10}, {"EH", 11}, {"L", 12}, {"OW", 13}, {"W", 14}, {"ER", 15}, {"D", 16},
-                        {"w", 20},  {"en", 21}, {"n", 22}, {"uan", 23}, {"a", 24}};
+    // Upstream ASLP-lab/DiffRhythm2 vocab.json maps "_" -> raw 4 -> shifted token ID 5.
+    const json vocab = {{"_", 4},  {"HH", 10}, {"EH", 11}, {"L", 12},  {"OW", 13}, {"W", 14}, {"ER", 15},
+                        {"D", 16}, {"w", 20},  {"en", 21}, {"n", 22},  {"uan", 23}, {"a", 24}};
     std::ofstream(dir / "lyric_vocab.json") << vocab.dump(2);
     // Shifted phone ids (raw + 1), matching upstream CNENTokenizer.encode().
     const json lex = {
+        {"word_separator_id", 5},
         {"words", {{"hello", {11, 12, 13, 14}}, {"world", {15, 16, 13, 17}}}},
         {"chars", {{"\xE6\xB8\xA9", {21, 22}}, {"\xE6\x9A\x96", {23, 24}}}},
         {"graphemes", {{"a", {25}}}},
@@ -568,12 +586,29 @@ void check_native_text_encoder_and_lyrics_e2e(const fs::path& tmp) {
   te.load(dir_f32, 512);
   require(te.loaded() && te.lyric_g2p_loaded() && te.weights_bytes() > 0, "TextEncoder loaded");
 
-  // 1. Unigram SentencePiece tokenization (EN + ZH).
+  // 1. Unigram SentencePiece tokenization (EN + ZH + Unicode whitespace + normalizer rules).
   const std::vector<std::int32_t> tok_en = te.tokenize_style("indie pop");
   require(tok_en == std::vector<std::int32_t>({0, 4, 5, 2}), "EN SentencePiece tokenization");
   const std::vector<std::int32_t> tok_zh = te.tokenize_style("indie \xE6\xB8\xA9\xE6\x9A\x96");
   // "▁indie" (4), "▁" (7), "温暖" (10, preferred over 温+暖 because -0.5 > -1.1 + -1.1)
   require(tok_zh == std::vector<std::int32_t>({0, 4, 7, 10, 2}), "ZH+EN Viterbi Unigram tokenization");
+
+  // Unicode whitespace parity: NBSP (\u00a0), EN QUAD (\u2000), EM SPACE (\u2003), IDEOGRAPHIC SPACE (\u3000).
+  const std::vector<std::int32_t> tok_warm_space = te.tokenize_style("warm piano");
+  require(tok_warm_space == std::vector<std::int32_t>({0, 12, 13, 2}), "warm piano baseline");
+  require(te.tokenize_style("warm\xC2\xA0piano") == tok_warm_space, "warm\\u00a0piano matches warm piano");
+  require(te.tokenize_style("warm\xE2\x80\x80piano") == tok_warm_space, "warm\\u2000piano matches warm piano");
+  require(te.tokenize_style("warm\xE2\x80\x83\xE3\x80\x80piano") == tok_warm_space,
+          "warm\\u2003\\u3000piano matches warm piano");
+  require(te.tokenize_style("\xC2\xA0warm\xC2\xA0piano\xE3\x80\x80") == tok_warm_space,
+          "leading/trailing Unicode spaces trimmed");
+  const std::vector<std::int32_t> tok_mixed = te.tokenize_style("warm \xE6\xB8\xA9\xE6\x9A\x96\xE6\x98\x8E\xE4\xBA\xAE piano");
+  require(tok_mixed == std::vector<std::int32_t>({0, 12, 7, 10, 14, 13, 2}), "EN+ZH mixed prompt tokenization");
+  require(te.tokenize_style("warm\xC2\xA0\xE6\xB8\xA9\xE6\x9A\x96\xE6\x98\x8E\xE4\xBA\xAE\xE3\x80\x80piano") == tok_mixed,
+          "EN+ZH mixed prompt with NBSP & ideographic space");
+  // Exported normalizer Replace ("``" -> "\"") must take effect before Metaspace/Viterbi.
+  require(te.tokenize_style("`` warm") == std::vector<std::int32_t>({0, 15, 12, 2}),
+          "exported normalizer Replace rule applied");
 
   // 2. Real forward pass vs independent FP64 oracle.
   const std::vector<float> emb_en = te.encode_style("indie pop");
@@ -608,31 +643,56 @@ void check_native_text_encoder_and_lyrics_e2e(const fs::path& tmp) {
   for (std::size_t i = 0; i < 512; ++i) cos16 += double(emb_en[i]) * double(emb_f16[i]);
   require(cos16 > 0.999, "F16 checkpoint cosine similarity > 0.999 vs F32 (got " + std::to_string(cos16) + ")");
 
-  // 4. Lyric encoding (instrumental, structure tags, sung EN+ZH, fail-closed OOV & missing tables).
+  // 4. Lyric encoding: upstream '_' word separator (shifted token ID 5) preserved on multiword EN and mixed EN+ZH lines.
   require(te.encode_lyrics("", true) == std::vector<std::int32_t>({500, 511, 506, 511}), "instrumental ids");
   require(te.encode_lyrics("[intro]\n[inst]\n[outro]", false) ==
               std::vector<std::int32_t>({500, 511, 502, 511, 506, 511, 505, 511}),
           "structure-tag lyrics prepend [start][stop]");
+  require(te.encode_lyrics("hello", false) == std::vector<std::int32_t>({500, 511, 11, 12, 13, 14, 511}),
+          "single word emits no stray separator");
+  require(te.encode_lyrics("[verse]\nhello world", false) ==
+              std::vector<std::int32_t>({500, 511, 503, 511, 11, 12, 13, 14, 5, 15, 16, 13, 17, 511}),
+          "multiword EN emits word separator id 5");
+  require(te.encode_lyrics("[verse]\nhello\xC2\xA0world", false) ==
+              std::vector<std::int32_t>({500, 511, 503, 511, 11, 12, 13, 14, 5, 15, 16, 13, 17, 511}),
+          "multiword EN with NBSP emits word separator id 5");
   require(te.encode_lyrics("[verse]\nHello, world!\n[chorus]\n\xE6\xB8\xA9\xE6\x9A\x96", false) ==
-              std::vector<std::int32_t>({500, 511, 503, 511, 11, 12, 13, 14, 15, 16, 13, 17, 511, 504, 511, 21, 22, 23, 24, 511}),
-          "EN+ZH sung lyrics encoding");
+              std::vector<std::int32_t>(
+                  {500, 511, 503, 511, 11, 12, 13, 14, 5, 15, 16, 13, 17, 511, 504, 511, 21, 22, 23, 24, 511}),
+          "EN+ZH sung lyrics preserve '_' separator id 5 between words and omit inside contiguous ZH");
+  require(te.encode_lyrics("[verse]\nhello \xE6\xB8\xA9\xE6\x9A\x96 world", false) ==
+              std::vector<std::int32_t>(
+                  {500, 511, 503, 511, 11, 12, 13, 14, 5, 21, 22, 23, 24, 5, 15, 16, 13, 17, 511}),
+          "mixed EN+ZH line emits '_' separator id 5 at both word boundaries");
+  require(te.encode_lyrics("[verse]\nhello\xE6\xB8\xA9\xE6\x9A\x96", false) ==
+              std::vector<std::int32_t>({500, 511, 503, 511, 11, 12, 13, 14, 5, 21, 22, 23, 24, 511}),
+          "EN->ZH script boundary emits '_' separator id 5");
   expect_err([&] { te16.encode_lyrics("[verse]\nhello", false); }, "ASLP-lab/DiffRhythm2",
              "sung lyrics fail closed when lyric tables absent");
   expect_err([&] { te.encode_lyrics("[unknown_tag]", false); }, "unrecognized lyric structure tag",
              "unknown structure tag fails closed");
 
-  // 5. Full dr2::Service integration using a real TextEncoder-backed CPU backend.
+  // 5. Full dr2::Service integration using a real dr2::TextFrontend-backed CPU backend.
   class CpuTextBackend final : public dr2::Backend {
    public:
-    explicit CpuTextBackend(fs::path dir) : dir_(std::move(dir)) {}
-    void load() override { te_.load(dir_, 512); }
-    void release() override { te_.release(); }
-    dr2::Clip render(const dr2::Request& r) override {
-      require(r.source == dr2::CondSource::text, "backend receives text request");
-      const std::vector<float> style = te_.encode_style(r.style_text);
-      const std::vector<std::int32_t> ids = te_.encode_lyrics(r.lyrics, r.instrumental);
+    explicit CpuTextBackend(fs::path dir) { frontend_.probe(std::move(dir), 512); }
+    dr2::Limits limits() const {
       dr2::Limits lim;
-      dr2::check_conditioning(ids, style, lim, true);
+      frontend_.apply_to(lim);
+      return lim;
+    }
+    void load() override { frontend_.try_load_isolated(512); }
+    void release() override { frontend_.release(); }
+    dr2::Clip render(const dr2::Request& r) override {
+      const dr2::Limits lim = limits();
+      std::vector<std::int32_t> ids = r.token_ids;
+      std::vector<float> style = r.style;
+      if (r.source == dr2::CondSource::cond_path) {
+        dr2::read_cond(r.cond_path, lim, ids, style);
+      } else if (r.source == dr2::CondSource::text) {
+        frontend_.encode(r, lim, ids, style);
+      }
+      dr2::check_conditioning(ids, style, lim, r.source == dr2::CondSource::text);
       last_ids = ids;
       last_style = style;
       dr2::Clip c;
@@ -643,22 +703,114 @@ void check_native_text_encoder_and_lyrics_e2e(const fs::path& tmp) {
     std::vector<float> last_style;
 
    private:
-    fs::path dir_;
-    model::TextEncoder te_;
+    dr2::TextFrontend frontend_;
   };
 
   CpuTextBackend be(dir_f32);
   dr2::Service svc(be);
-  dr2::Limits lim;
-  lim.text_encoder_ready = st.ready;
-  lim.lyric_g2p_ready = st.lyric_g2p_ready;
   const dr2::Request req = dr2::parse_request(
       {{"caption", "indie pop"}, {"lyrics", "[verse]\nhello world"}, {"duration_s", 12.0}, {"response_format", "base64"}},
-      lim);
+      be.limits());
   svc.render(req);
   require(be.last_style == emb_en, "Service wired real TextEncoder style embedding");
-  require(be.last_ids == std::vector<std::int32_t>({500, 511, 503, 511, 11, 12, 13, 14, 15, 16, 13, 17, 511}),
-          "Service wired real lyric token ids");
+  require(be.last_ids == std::vector<std::int32_t>({500, 511, 503, 511, 11, 12, 13, 14, 5, 15, 16, 13, 17, 511}),
+          "Service wired real lyric token ids with word separator 5");
+
+  // 6. Blocker 2 negative test: valid safetensors header + NaN/Inf tensor values must report text_encoder_ready=false,
+  //    return HTTP 400 (std::invalid_argument, never HTTP 500) on natural-language /generate, and keep cond_path working.
+  auto http_status = [](auto&& fn, std::string& err_out) -> int {
+    try {
+      fn();
+      return 200;
+    } catch (const nlohmann::json::exception& e) {
+      err_out = e.what();
+      return 400;
+    } catch (const std::invalid_argument& e) {
+      err_out = e.what();
+      return 400;
+    } catch (const std::exception& e) {
+      err_out = e.what();
+      return 500;
+    }
+  };
+
+  const fs::path cond_file = tmp / "valid_cond.safetensors";
+  {
+    const std::vector<std::int32_t> tids = {500, 511, 506, 511};
+    std::vector<std::uint8_t> tid_bytes(tids.size() * sizeof(std::int32_t));
+    std::memcpy(tid_bytes.data(), tids.data(), tid_bytes.size());
+    std::vector<float> st_vec(512, 0.0f);
+    st_vec[0] = 1.0f;
+    write_safetensors(cond_file,
+                      {{"text_ids", "I32", {4}, tid_bytes}, {"style", "F32", {512}, pack_floats(st_vec, false)}});
+  }
+
+  for (const bool test_word_inf : {false, true}) {
+    const fs::path corrupt_dir = tmp / (test_word_inf ? "corrupt_word_inf" : "corrupt_pos_nan");
+    make_tiny_text_encoder(corrupt_dir, test_word_inf, true, !test_word_inf, test_word_inf);
+
+    // Startup probe rejects corrupt tensor data before advertising readiness.
+    const model::TextFrontendStatus bad_st = model::probe_text_encoder(corrupt_dir, 512);
+    require(!bad_st.ready && bad_st.error.find("non-finite") != std::string::npos,
+            "corrupt tensor fails probe with non-finite detail");
+    require(bad_st.error.find("convert_diffrhythm2_text_encoder.py") != std::string::npos,
+            "corrupt tensor error includes actionable conversion command");
+
+    CpuTextBackend corrupt_be(corrupt_dir);
+    dr2::Service corrupt_svc(corrupt_be);
+    // Preload must succeed cleanly (DiT/vocoder isolated from corrupt text_encoder).
+    corrupt_svc.load();
+    const json health_fe = dr2::frontend_json(corrupt_be.limits());
+    require(!health_fe["text_encoder_ready"].get<bool>() && !health_fe["style"].get<bool>() &&
+                health_fe["cond_path"].get<bool>(),
+            "/health reports text_encoder_ready=false while cond_path=true");
+
+    // Natural-language /generate returns HTTP 400 (std::invalid_argument), never 500.
+    std::string nl_err;
+    const int nl_code = http_status(
+        [&] {
+          const dr2::Request r = dr2::parse_request(
+              {{"style", "warm piano"}, {"instrumental", true}, {"response_format", "base64"}}, corrupt_be.limits());
+          corrupt_svc.render(r);
+        },
+        nl_err);
+    require(nl_code == 400 && nl_err.find("convert_diffrhythm2_text_encoder.py") != std::string::npos,
+            "natural-language /generate on corrupt weights returns HTTP 400 with conversion error (got " +
+                std::to_string(nl_code) + ": " + nl_err + ")");
+
+    // Precomputed cond_path /generate still succeeds (HTTP 200).
+    std::string cond_err;
+    const int cond_code = http_status(
+        [&] {
+          const dr2::Request r = dr2::parse_request(
+              {{"cond_path", cond_file.string()}, {"duration_s", 10.0}, {"response_format", "base64"}},
+              corrupt_be.limits());
+          corrupt_svc.render(r);
+        },
+        cond_err);
+    require(cond_code == 200, "cond_path /generate succeeds despite corrupt text_encoder (" + cond_err + ")");
+  }
+
+  // Late corruption after startup probe (lazy load path): must isolate load failure, flip /health to false, return 400.
+  const fs::path late_dir = tmp / "late_corrupt_te";
+  make_tiny_text_encoder(late_dir, false, true, false, false);
+  CpuTextBackend late_be(late_dir);
+  dr2::Service late_svc(late_be);
+  require(dr2::frontend_json(late_be.limits())["text_encoder_ready"].get<bool>(), "late_dir initially probes ready");
+  // Parse a natural-language request BEFORE corrupting weights on disk to hit the lazy-load render() isolation path.
+  const dr2::Request late_nl_req = dr2::parse_request(
+      {{"style", "warm piano"}, {"instrumental", true}, {"response_format", "base64"}}, late_be.limits());
+  make_tiny_text_encoder(late_dir, false, true, true, false);  // inject NaN in position_embeddings before lazy load
+  std::string late_err;
+  const int late_code = http_status([&] { late_svc.render(late_nl_req); }, late_err);
+  require(late_code == 400 && late_err.find("non-finite") != std::string::npos &&
+              late_err.find("convert_diffrhythm2_text_encoder.py") != std::string::npos,
+          "lazy-load corrupt text_encoder returns HTTP 400 (got " + std::to_string(late_code) + ": " + late_err + ")");
+  require(!dr2::frontend_json(late_be.limits())["text_encoder_ready"].get<bool>(),
+          "/health flips text_encoder_ready to false after isolated lazy-load failure");
+  const dr2::Request late_cond_req = dr2::parse_request(
+      {{"cond_path", cond_file.string()}, {"duration_s", 10.0}, {"response_format", "base64"}}, late_be.limits());
+  late_svc.render(late_cond_req);
 }
 
 }  // namespace

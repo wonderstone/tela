@@ -682,6 +682,105 @@ struct Clip {
   nlohmann::json metrics = nlohmann::json::object();
 };
 
+inline nlohmann::json frontend_json(const Limits& lim) {
+  return {{"token_ids", true},
+          {"style_emb", true},
+          {"cond_path", true},
+          {"style", lim.text_encoder_ready},
+          {"caption", lim.text_encoder_ready},
+          {"description", lim.text_encoder_ready},
+          {"style_text", lim.text_encoder_ready},
+          {"instrumental", lim.text_encoder_ready},
+          {"lyrics_structure_tags", lim.text_encoder_ready},
+          {"lyrics", lim.text_encoder_ready && lim.lyric_g2p_ready},
+          {"style_audio", false},
+          {"text_encoder_ready", lim.text_encoder_ready},
+          {"text_encoder_error", lim.text_encoder_error},
+          {"lyric_g2p_ready", lim.lyric_g2p_ready},
+          {"lyric_g2p_error", lim.lyric_g2p_error}};
+}
+
+// Isolates native TextEncoder readiness and loading from DiT/vocoder so corrupt text assets never break startup or
+// precomputed cond_path/array requests, and natural-language requests always fail closed with std::invalid_argument (400).
+class TextFrontend {
+ public:
+  void probe(std::filesystem::path dir, int expected_cond_dim) {
+    const h3::diffrhythm2::TextFrontendStatus tf = h3::diffrhythm2::probe_text_encoder(dir, expected_cond_dim);
+    std::lock_guard<std::mutex> lock(mu_);
+    dir_ = std::move(dir);
+    ready_ = tf.ready;
+    error_ = tf.error;
+    lyric_g2p_ready_ = tf.lyric_g2p_ready;
+    lyric_g2p_error_ = tf.lyric_g2p_error;
+  }
+
+  bool try_load_isolated(int expected_cond_dim, std::string* failure_detail = nullptr) {
+    std::filesystem::path dir;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!ready_) return false;
+      dir = dir_;
+    }
+    if (encoder_.loaded()) return true;
+    try {
+      encoder_.load(dir, expected_cond_dim);
+      weights_bytes_.store(encoder_.weights_bytes());
+      return true;
+    } catch (const std::exception& e) {
+      encoder_.release();
+      weights_bytes_.store(0);
+      if (failure_detail) *failure_detail = e.what();
+      std::lock_guard<std::mutex> lock(mu_);
+      ready_ = false;
+      error_ = h3::diffrhythm2::missing_text_encoder_error(dir_, e.what());
+      lyric_g2p_ready_ = false;
+      lyric_g2p_error_ = h3::diffrhythm2::missing_lyric_g2p_error(dir_, "text_encoder failed to load");
+      return false;
+    }
+  }
+
+  void release() {
+    encoder_.release();
+    weights_bytes_.store(0);
+  }
+
+  void encode(const Request& r, const Limits& lim, std::vector<std::int32_t>& ids, std::vector<float>& style) const {
+    if (!encoder_.loaded()) {
+      std::string err;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        err = error_.empty() ? h3::diffrhythm2::missing_text_encoder_error(dir_, "not loaded") : error_;
+      }
+      reject(err);
+    }
+    style = encoder_.encode_style(r.style_text);
+    ids = encoder_.encode_lyrics(r.lyrics, r.instrumental, lim.max_token_id, lim.max_tokens);
+  }
+
+  void apply_to(Limits& lim) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    lim.text_encoder_ready = ready_;
+    lim.text_encoder_error = error_;
+    lim.lyric_g2p_ready = lyric_g2p_ready_;
+    lim.lyric_g2p_error = lyric_g2p_error_;
+  }
+
+  bool loaded() const noexcept { return encoder_.loaded(); }
+  bool lyric_g2p_loaded() const noexcept { return encoder_.lyric_g2p_loaded(); }
+  std::size_t weights_bytes() const noexcept { return weights_bytes_.load(); }
+  const std::filesystem::path& dir() const noexcept { return dir_; }
+
+ private:
+  mutable std::mutex mu_;
+  std::filesystem::path dir_;
+  bool ready_ = false;
+  std::string error_;
+  bool lyric_g2p_ready_ = false;
+  std::string lyric_g2p_error_;
+  h3::diffrhythm2::TextEncoder encoder_;
+  std::atomic<std::size_t> weights_bytes_{0};
+};
+
 // The model side of the service. load() and release() must be idempotent; render() runs with the model loaded.
 class Backend {
  public:

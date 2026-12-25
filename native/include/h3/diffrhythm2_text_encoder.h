@@ -92,8 +92,8 @@ std::string missing_lyric_g2p_error(const std::filesystem::path& text_encoder_di
 
 TextEncoderConfig load_text_encoder_config(const std::filesystem::path& config_json);
 
-// Header-only validation of <dir>/{config.json,weights.safetensors,tokenizer.json} and optional lyric G2P tables
-// without uploading or allocating full model weights. Never throws on missing/invalid files; reports in status.
+// Validates <dir>/{config.json,weights.safetensors,tokenizer.json} (including bounded streaming tensor finiteness)
+// and optional lyric G2P tables without retaining full model weights. Never throws on missing/invalid files.
 TextFrontendStatus probe_text_encoder(const std::filesystem::path& text_encoder_dir,
                                       int expected_cond_dim = k_default_cond_dim);
 

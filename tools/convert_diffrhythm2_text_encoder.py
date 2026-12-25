@@ -37,6 +37,7 @@ PARITY_PROMPTS = (
     "upbeat acoustic indie pop, warm acoustic guitar, crisp drums, hopeful mood",
     "cinematic orchestral soundtrack, soaring strings, epic brass, emotional build",
     "一首适合海边风景的小提琴曲，节奏欢快，温暖明亮",
+    "warm\u00a0piano, 温暖明亮 indie pop",
 )
 
 
@@ -66,7 +67,7 @@ def cast_tensor(tensor, dtype_name: str, key: str):
     return t.contiguous()
 
 
-def resolve_mulan_submodules(mulan_wrapper):
+def resolve_mulan_submodules(mulan_wrapper, tok_kwargs: dict | None = None):
     """Locate (mulan_core, text_module, hf_roberta, hf_tokenizer) across upstream muq versions."""
     core = getattr(mulan_wrapper, "mulan_module", None) or getattr(mulan_wrapper, "mulan", None) or mulan_wrapper
     text_mod = getattr(core, "text", None) or getattr(mulan_wrapper, "text", None)
@@ -96,8 +97,33 @@ def resolve_mulan_submodules(mulan_wrapper):
         from transformers import AutoTokenizer
 
         model_name = getattr(getattr(hf_model, "config", None), "_name_or_path", None) or "xlm-roberta-base"
-        tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True, **(tok_kwargs or {}))
     return core, text_mod, hf_model, tokenizer
+
+
+def resolve_special_token_id(name: str, tokenizer, rcfg, tok_model: dict, vocab: list) -> int:
+    tok_id = getattr(tokenizer, f"{name}_token_id", None)
+    cfg_id = getattr(rcfg, f"{name}_token_id", None)
+    if name == "unk" and tok_id is None:
+        tok_id = tok_model.get("unk_id")
+    resolved = tok_id if tok_id is not None else cfg_id
+    if resolved is None:
+        sys.exit(f"cannot resolve {name}_token_id from tokenizer or model config")
+    resolved = int(resolved)
+    if cfg_id is not None and int(cfg_id) != resolved:
+        sys.exit(f"tokenizer {name}_token_id={resolved} disagrees with model config {name}_token_id={int(cfg_id)}")
+    if resolved < 0 or resolved >= len(vocab):
+        sys.exit(f"{name}_token_id={resolved} out of exported Unigram vocab range [0, {len(vocab) - 1}]")
+    if name == "unk":
+        model_unk_id = tok_model.get("unk_id")
+        if model_unk_id is not None and int(model_unk_id) != resolved:
+            sys.exit(f"tokenizer unk_token_id={resolved} disagrees with tokenizer.json model.unk_id={int(model_unk_id)}")
+    tok_str = getattr(tokenizer, f"{name}_token", None)
+    if tok_str is not None and vocab[resolved][0] != tok_str:
+        sys.exit(
+            f"exported Unigram vocab[{resolved}]={vocab[resolved][0]!r} does not match {name}_token={tok_str!r}"
+        )
+    return resolved
 
 
 def extract_linear(tensors: OrderedDict, dst_prefix: str, mod, dtype_name: str) -> None:
@@ -156,7 +182,7 @@ def export_mulan_text(args) -> tuple[dict, list[str]]:
     mulan = MuQMuLan.from_pretrained(args.mulan_repo, **kwargs)
     mulan = mulan.to("cpu").float().eval()
 
-    core, text_mod, hf_model, tokenizer = resolve_mulan_submodules(mulan)
+    core, text_mod, hf_model, tokenizer = resolve_mulan_submodules(mulan, kwargs)
     rcfg = hf_model.config
 
     tensors: "OrderedDict[str, torch.Tensor]" = OrderedDict()
@@ -280,6 +306,32 @@ def export_mulan_text(args) -> tuple[dict, list[str]]:
         sys.exit(f"expected dim_latent={EXPECTED_DIM_LATENT}, got {dim_latent}")
     extract_linear(tensors, "mulan.to_latents", to_latents_lin, args.dtype)
 
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    # Export HuggingFace fast tokenizer.json first so special token IDs are verified against the exported Unigram vocab.
+    tok_path = args.out / "tokenizer.json"
+    if hasattr(tokenizer, "backend_tokenizer"):
+        fast_tokenizer = tokenizer
+    else:
+        from transformers import AutoTokenizer
+
+        model_name = getattr(rcfg, "_name_or_path", None) or "xlm-roberta-base"
+        fast_tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True, **kwargs)
+    fast_tokenizer.backend_tokenizer.save(str(tok_path))
+
+    tok_json = json.loads(tok_path.read_text(encoding="utf-8"))
+    tok_model = tok_json.get("model")
+    if not isinstance(tok_model, dict) or tok_model.get("type") != "Unigram":
+        sys.exit(f"expected exported Unigram tokenizer model in {tok_path}")
+    vocab = tok_model.get("vocab")
+    if not isinstance(vocab, list) or len(vocab) != int(rcfg.vocab_size):
+        sys.exit(f"exported Unigram vocab size {len(vocab) if isinstance(vocab, list) else 'invalid'} != {int(rcfg.vocab_size)}")
+
+    pad_token_id = resolve_special_token_id("pad", fast_tokenizer, rcfg, tok_model, vocab)
+    bos_token_id = resolve_special_token_id("bos", fast_tokenizer, rcfg, tok_model, vocab)
+    eos_token_id = resolve_special_token_id("eos", fast_tokenizer, rcfg, tok_model, vocab)
+    unk_token_id = resolve_special_token_id("unk", fast_tokenizer, rcfg, tok_model, vocab)
+
     pooling = "cls" if has_cls_token else "mean"
     config = {
         "format": FORMAT_VERSION,
@@ -293,10 +345,10 @@ def export_mulan_text(args) -> tuple[dict, list[str]]:
             "intermediate_size": int(rcfg.intermediate_size),
             "max_position_embeddings": int(rcfg.max_position_embeddings),
             "type_vocab_size": int(rcfg.type_vocab_size),
-            "pad_token_id": int(rcfg.pad_token_id),
-            "bos_token_id": int(rcfg.bos_token_id),
-            "eos_token_id": int(rcfg.eos_token_id),
-            "unk_token_id": int(rcfg.unk_token_id),
+            "pad_token_id": pad_token_id,
+            "bos_token_id": bos_token_id,
+            "eos_token_id": eos_token_id,
+            "unk_token_id": unk_token_id,
             "layer_norm_eps": float(rcfg.layer_norm_eps),
         },
         "mulan": {
@@ -319,20 +371,9 @@ def export_mulan_text(args) -> tuple[dict, list[str]]:
         },
     }
 
-    args.out.mkdir(parents=True, exist_ok=True)
     weights_path = args.out / "weights.safetensors"
     save_file(tensors, str(weights_path), metadata={"tool": TOOL_VERSION, "format": FORMAT_VERSION})
     (args.out / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-
-    # Export HuggingFace fast tokenizer.json (Unigram model).
-    tok_path = args.out / "tokenizer.json"
-    if hasattr(tokenizer, "backend_tokenizer"):
-        tokenizer.backend_tokenizer.save(str(tok_path))
-    else:
-        from transformers import AutoTokenizer
-
-        fast = AutoTokenizer.from_pretrained("xlm-roberta-base", use_fast=True)
-        fast.backend_tokenizer.save(str(tok_path))
 
     written_files = ["config.json", "weights.safetensors", "tokenizer.json"]
 
@@ -340,10 +381,13 @@ def export_mulan_text(args) -> tuple[dict, list[str]]:
         ref = {}
         meta = {"tool": TOOL_VERSION, "source_repo": args.mulan_repo}
         with torch.inference_mode():
-            embs = mulan(texts=list(PARITY_PROMPTS)).detach().float().cpu()
-        for i, prompt in enumerate(PARITY_PROMPTS):
-            ref[f"style_{i}"] = embs[i].contiguous()
-            meta[f"prompt_{i}"] = prompt
+            for i, prompt in enumerate(PARITY_PROMPTS):
+                # Encode each prompt in an isolated batch-1 call (zero padding), matching runtime /generate.
+                emb = mulan(texts=[prompt]).detach().float().cpu().reshape(-1).contiguous()
+                tok_ids = fast_tokenizer(prompt, add_special_tokens=True)["input_ids"]
+                ref[f"style_{i}"] = emb
+                ref[f"token_ids_{i}"] = torch.tensor(tok_ids, dtype=torch.int32).contiguous()
+                meta[f"prompt_{i}"] = prompt
         save_file(ref, str(args.out / "parity_ref.safetensors"), metadata=meta)
         written_files.append("parity_ref.safetensors")
 
@@ -362,9 +406,13 @@ def export_lyric_tables(dr2_root: Path, out_dir: Path, extra_word_list: Path | N
     for phone, idx in vmap.items():
         if not isinstance(idx, int) or idx < 0 or idx >= 499:
             sys.exit(f"unexpected phone id {idx!r} for {phone!r} in {vocab_src}")
+    if "_" not in vmap:
+        sys.exit(f"missing word separator '_' in {vocab_src}")
+    word_separator_id = int(vmap["_"]) + 1
     (out_dir / "lyric_vocab.json").write_text(json.dumps(raw_vocab, indent=1, ensure_ascii=False), encoding="utf-8")
 
-    # Build real CNENTokenizer lexicon entries (English words + ASCII graphemes + Chinese characters).
+    # Build real CNENTokenizer lexicon entries (English words + ASCII graphemes + Chinese characters)
+    # and validate whole-line word separator emission ('_' -> shifted ID 5 in upstream vocab.json).
     sys.path.insert(0, str(dr2_root))
     import inference as dr2_inf
 
@@ -372,6 +420,14 @@ def export_lyric_tables(dr2_root: Path, out_dir: Path, extra_word_list: Path | N
     words: dict[str, list[int]] = {}
     chars: dict[str, list[int]] = {}
     graphemes: dict[str, list[int]] = {}
+
+    def strip_edge_seps(seq: list[int]) -> list[int]:
+        lo, hi = 0, len(seq)
+        while lo < hi and seq[lo] == word_separator_id:
+            lo += 1
+        while hi > lo and seq[hi - 1] == word_separator_id:
+            hi -= 1
+        return seq[lo:hi]
 
     seed_words: set[str] = set()
     try:
@@ -417,17 +473,17 @@ def export_lyric_tables(dr2_root: Path, out_dir: Path, extra_word_list: Path | N
         )
 
     for w in sorted(seed_words):
-        ids = [int(x) for x in tok.encode(w) if 1 <= int(x) <= 499]
+        ids = strip_edge_seps([int(x) for x in tok.encode(w) if 1 <= int(x) <= 499])
         if ids:
             words[w] = ids
     for ch in "abcdefghijklmnopqrstuvwxyz":
-        ids = [int(x) for x in tok.encode(ch) if 1 <= int(x) <= 499]
+        ids = strip_edge_seps([int(x) for x in tok.encode(ch) if 1 <= int(x) <= 499])
         if ids:
             graphemes[ch] = ids
     for cp in range(0x4E00, 0x9FA6):
         ch = chr(cp)
         try:
-            ids = [int(x) for x in tok.encode(ch) if 1 <= int(x) <= 499]
+            ids = strip_edge_seps([int(x) for x in tok.encode(ch) if 1 <= int(x) <= 499])
             if ids:
                 chars[ch] = ids
         except Exception:
@@ -435,10 +491,40 @@ def export_lyric_tables(dr2_root: Path, out_dir: Path, extra_word_list: Path | N
 
     if not words and not chars:
         sys.exit("CNENTokenizer produced zero lexicon entries")
-    lex = {"tool": TOOL_VERSION, "source": str(dr2_root), "words": words, "chars": chars, "graphemes": graphemes}
+
+    # Capture upstream whole-line references and verify the word separator token is emitted between words.
+    line_parity: dict[str, list[int]] = {}
+    for sample_line in ("hello world", "hello 温暖", "温暖明亮"):
+        line_ids = [int(x) for x in tok.encode(sample_line) if 1 <= int(x) <= 499]
+        if line_ids:
+            line_parity[sample_line] = line_ids
+    hw_ids = line_parity.get("hello world", [])
+    if hw_ids and word_separator_id not in hw_ids:
+        sys.exit(
+            f"upstream CNENTokenizer.encode('hello world')={hw_ids} did not emit word_separator_id={word_separator_id}"
+        )
+
+    lex = {
+        "tool": TOOL_VERSION,
+        "source": str(dr2_root),
+        "word_separator_id": word_separator_id,
+        "words": words,
+        "chars": chars,
+        "graphemes": graphemes,
+        "line_parity": line_parity,
+    }
     (out_dir / "lyric_lexicon.json").write_text(json.dumps(lex, ensure_ascii=False), encoding="utf-8")
-    print(f"[lyric_g2p] wrote vocab ({len(vmap)} phones) + lexicon ({len(words)} words, {len(chars)} chars) -> {out_dir}")
-    return {"vocab_phones": len(vmap), "words": len(words), "chars": len(chars), "graphemes": len(graphemes)}
+    print(
+        f"[lyric_g2p] wrote vocab ({len(vmap)} phones, word_sep={word_separator_id}) + "
+        f"lexicon ({len(words)} words, {len(chars)} chars) -> {out_dir}"
+    )
+    return {
+        "vocab_phones": len(vmap),
+        "word_separator_id": word_separator_id,
+        "words": len(words),
+        "chars": len(chars),
+        "graphemes": len(graphemes),
+    }
 
 
 def main() -> int:
