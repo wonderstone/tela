@@ -155,6 +155,31 @@ int infer_head_dim(int q_dim, int kv_dim, int fallback_head_dim) {
                            std::to_string(q_dim) + ", kv_dim=" + std::to_string(kv_dim));
 }
 
+int scan_max_block_index(const Drama3WeightStore& store, std::string_view prefix) {
+  int max_idx = -1;
+  for (const TensorDesc& t : store.tensors()) {
+    if (t.name.size() <= prefix.size() || t.name.compare(0, prefix.size(), prefix) != 0) {
+      continue;
+    }
+    const std::size_t start = prefix.size();
+    std::size_t end = start;
+    while (end < t.name.size() && t.name[end] >= '0' && t.name[end] <= '9') {
+      ++end;
+    }
+    if (end == start || end >= t.name.size() || t.name[end] != '.') {
+      throw std::runtime_error("drama3 loader: malformed block tensor name '" + t.name + "'");
+    }
+    const long idx = std::stol(t.name.substr(start, end - start));
+    if (idx < 0 || idx > 10000L) {
+      throw std::runtime_error("drama3 loader: implausible block index in '" + t.name + "'");
+    }
+    if (static_cast<int>(idx) > max_idx) {
+      max_idx = static_cast<int>(idx);
+    }
+  }
+  return max_idx;
+}
+
 }  // namespace
 
 Drama3MainSchema parse_and_validate_main_gguf(const Drama3WeightStore& store) {
@@ -209,7 +234,15 @@ Drama3MainSchema parse_and_validate_main_gguf(const Drama3WeightStore& store) {
     throw std::runtime_error("drama3 loader: ssm.inner_size must be divisible by ssm.time_step_rank");
   }
 
-  cfg.tokenizer_model = store.metadata_string("tokenizer.ggml.model").value_or("gpt2");
+  const auto tok_model = store.metadata_string("tokenizer.ggml.model");
+  if (!tok_model || tok_model->empty()) {
+    throw std::runtime_error("drama3 loader: missing required KV 'tokenizer.ggml.model'");
+  }
+  if (*tok_model != "gpt2") {
+    throw std::runtime_error("drama3 loader: unsupported tokenizer.ggml.model '" + *tok_model +
+                             "' (expected 'gpt2')");
+  }
+  cfg.tokenizer_model = *tok_model;
   cfg.tokenizer_pre = store.metadata_string("tokenizer.ggml.pre").value_or("qwen35");
   cfg.eos_token_id = require_u32_kv(store, "tokenizer.ggml.eos_token_id");
   if (store.has_metadata("tokenizer.ggml.padding_token_id")) {
@@ -234,14 +267,23 @@ Drama3MainSchema parse_and_validate_main_gguf(const Drama3WeightStore& store) {
       cfg.padding_token_id >= static_cast<std::uint32_t>(cfg.vocab_size)) {
     throw std::runtime_error("drama3 loader: padding_token_id out of vocab_size bounds");
   }
-  if (const MetadataValue* tok_arr = store.find_metadata("tokenizer.ggml.tokens")) {
-    if (tok_arr->type == MetadataType::array &&
-        tok_arr->array_count != static_cast<std::uint64_t>(cfg.vocab_size)) {
-      throw std::runtime_error("drama3 loader: tokenizer.ggml.tokens count (" +
-                               std::to_string(tok_arr->array_count) +
-                               ") disagrees with token_embd.weight vocab_size (" +
-                               std::to_string(cfg.vocab_size) + ")");
-    }
+  const MetadataValue* tok_arr = store.find_metadata("tokenizer.ggml.tokens");
+  if (!tok_arr || tok_arr->type != MetadataType::array ||
+      tok_arr->array_elem_type != MetadataType::string) {
+    throw std::runtime_error(
+        "drama3 loader: missing or invalid required string array 'tokenizer.ggml.tokens'");
+  }
+  if (tok_arr->array_count != static_cast<std::uint64_t>(cfg.vocab_size)) {
+    throw std::runtime_error("drama3 loader: tokenizer.ggml.tokens count (" +
+                             std::to_string(tok_arr->array_count) +
+                             ") disagrees with token_embd.weight vocab_size (" +
+                             std::to_string(cfg.vocab_size) + ")");
+  }
+  const MetadataValue* merges_arr = store.find_metadata("tokenizer.ggml.merges");
+  if (!merges_arr || merges_arr->type != MetadataType::array ||
+      merges_arr->array_elem_type != MetadataType::string) {
+    throw std::runtime_error(
+        "drama3 loader: missing or invalid required string array 'tokenizer.ggml.merges'");
   }
 
   schema.output_norm = &store.require_tensor("output_norm.weight");
@@ -379,6 +421,13 @@ Drama3MainSchema parse_and_validate_main_gguf(const Drama3WeightStore& store) {
     require_numel(*blk.ffn_gate_inp_shexp, H);
   }
 
+  const int max_main_blk = scan_max_block_index(store, "blk.");
+  if (max_main_blk + 1 != cfg.block_count) {
+    throw std::runtime_error("drama3 loader: main blk.* max index (" +
+                             std::to_string(max_main_blk) + ") disagrees with block_count (" +
+                             std::to_string(cfg.block_count) + ")");
+  }
+
   schema.dtype_counts = build_dtype_histogram(store);
   return schema;
 }
@@ -417,18 +466,40 @@ Drama3MmprojSchema parse_and_validate_mmproj_gguf(const Drama3WeightStore& store
   require_3d(*schema.code_head, cfg.num_residual_codebooks, cfg.code_vocab_size,
              cfg.code_hidden_size);
 
-  int code_blk_count = 0;
-  while (store.find_tensor("a.gen.code.blk." + std::to_string(code_blk_count) + ".ln1.weight")) {
-    ++code_blk_count;
+  const int scanned_code_count = scan_max_block_index(store, "a.gen.code.blk.") + 1;
+  int expected_code_count = 0;
+  const bool has_std_code_count = store.has_metadata("clip.gen.audio.block_count");
+  const bool has_alt_code_count = store.has_metadata("clip.gen.audio.code.block_count");
+  if (has_std_code_count) {
+    expected_code_count = require_positive_int_kv(store, "clip.gen.audio.block_count");
+    if (has_alt_code_count) {
+      const int alt = require_positive_int_kv(store, "clip.gen.audio.code.block_count");
+      if (alt != expected_code_count) {
+        throw std::runtime_error(
+            "drama3 loader: clip.gen.audio.block_count disagrees with "
+            "clip.gen.audio.code.block_count");
+      }
+    }
+  } else if (has_alt_code_count) {
+    expected_code_count = require_positive_int_kv(store, "clip.gen.audio.code.block_count");
   }
+
+  const int code_blk_count =
+      (expected_code_count > 0) ? expected_code_count : scanned_code_count;
   if (code_blk_count <= 0) {
     throw std::runtime_error("drama3 loader: no a.gen.code.blk.* transformer blocks found");
   }
-  if (store.has_metadata("clip.gen.audio.code.block_count")) {
-    const int expected = require_positive_int_kv(store, "clip.gen.audio.code.block_count");
-    if (expected != code_blk_count) {
-      throw std::runtime_error("drama3 loader: code block count mismatch vs metadata");
-    }
+  if (expected_code_count > 0 && scanned_code_count != expected_code_count) {
+    throw std::runtime_error("drama3 loader: a.gen.code.blk.* count (" +
+                             std::to_string(scanned_code_count) +
+                             ") disagrees with metadata block_count (" +
+                             std::to_string(expected_code_count) + ")");
+  }
+  if (code_blk_count < cfg.num_residual_codebooks) {
+    throw std::runtime_error("drama3 loader: code_block_count (" +
+                             std::to_string(code_blk_count) +
+                             ") is smaller than num_residual_codebooks (" +
+                             std::to_string(cfg.num_residual_codebooks) + ")");
   }
   cfg.code_block_count = code_blk_count;
 
@@ -537,9 +608,16 @@ Drama3MmprojSchema parse_and_validate_mmproj_gguf(const Drama3WeightStore& store
   }
 
   // ---- 3. Pre-DAC Transformer (a.gen.wav.tfm.*) ----
-  int tfm_count = 0;
-  while (store.find_tensor("a.gen.wav.tfm.blk." + std::to_string(tfm_count) + ".ln1.weight")) {
-    ++tfm_count;
+  const int scanned_tfm_count = scan_max_block_index(store, "a.gen.wav.tfm.blk.") + 1;
+  int tfm_count = scanned_tfm_count;
+  if (store.has_metadata("clip.gen.audio.wav.tfm.block_count")) {
+    const int expected = require_positive_int_kv(store, "clip.gen.audio.wav.tfm.block_count");
+    if (expected != scanned_tfm_count) {
+      throw std::runtime_error("drama3 loader: a.gen.wav.tfm.blk.* count (" +
+                               std::to_string(scanned_tfm_count) +
+                               ") disagrees with metadata (" + std::to_string(expected) + ")");
+    }
+    tfm_count = expected;
   }
   if (tfm_count <= 0) {
     throw std::runtime_error("drama3 loader: no a.gen.wav.tfm.blk.* blocks found");
@@ -605,9 +683,16 @@ Drama3MmprojSchema parse_and_validate_mmproj_gguf(const Drama3WeightStore& store
   require_1d(*schema.wav_tfm_output_norm, D);
 
   // ---- 4. ConvNeXt Upsampler (a.gen.wav.up.blk.*) ----
-  int up_count = 0;
-  while (store.find_tensor("a.gen.wav.up.blk." + std::to_string(up_count) + ".conv.weight")) {
-    ++up_count;
+  const int scanned_up_count = scan_max_block_index(store, "a.gen.wav.up.blk.") + 1;
+  int up_count = scanned_up_count;
+  if (store.has_metadata("clip.gen.audio.wav.up.block_count")) {
+    const int expected = require_positive_int_kv(store, "clip.gen.audio.wav.up.block_count");
+    if (expected != scanned_up_count) {
+      throw std::runtime_error("drama3 loader: a.gen.wav.up.blk.* count (" +
+                               std::to_string(scanned_up_count) +
+                               ") disagrees with metadata (" + std::to_string(expected) + ")");
+    }
+    up_count = expected;
   }
   if (up_count <= 0) {
     throw std::runtime_error("drama3 loader: no a.gen.wav.up.blk.* blocks found");
@@ -700,9 +785,16 @@ Drama3MmprojSchema parse_and_validate_mmproj_gguf(const Drama3WeightStore& store
   schema.wav_dac_entry_bias = &store.require_tensor("a.gen.wav.dac.entry.bias");
   require_1d(*schema.wav_dac_entry_bias, cfg.wav_dac_decoder_dim);
 
-  int dac_count = 0;
-  while (store.find_tensor("a.gen.wav.dac.blk." + std::to_string(dac_count) + ".conv.weight")) {
-    ++dac_count;
+  const int scanned_dac_count = scan_max_block_index(store, "a.gen.wav.dac.blk.") + 1;
+  int dac_count = scanned_dac_count;
+  if (store.has_metadata("clip.gen.audio.wav.dac.block_count")) {
+    const int expected = require_positive_int_kv(store, "clip.gen.audio.wav.dac.block_count");
+    if (expected != scanned_dac_count) {
+      throw std::runtime_error("drama3 loader: a.gen.wav.dac.blk.* count (" +
+                               std::to_string(scanned_dac_count) +
+                               ") disagrees with metadata (" + std::to_string(expected) + ")");
+    }
+    dac_count = expected;
   }
   if (dac_count <= 0) {
     throw std::runtime_error("drama3 loader: no a.gen.wav.dac.blk.* blocks found");
@@ -735,10 +827,7 @@ Drama3MmprojSchema parse_and_validate_mmproj_gguf(const Drama3WeightStore& store
     db.up_kernel = static_cast<int>(db.conv_weight->shape[2]);
     db.up_stride = (db.up_kernel >= 2) ? (db.up_kernel / 2) : 1;
 
-    int res_count = 0;
-    while (store.find_tensor(p + "res." + std::to_string(res_count) + ".conv1.weight")) {
-      ++res_count;
-    }
+    const int res_count = scan_max_block_index(store, p + "res.") + 1;
     if (res_count <= 0) {
       throw std::runtime_error("drama3 loader: missing res units in dac.blk." + std::to_string(b));
     }

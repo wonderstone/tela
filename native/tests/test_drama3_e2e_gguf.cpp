@@ -1,8 +1,10 @@
 #include "models/drama3/drama3_e2e.h"
 #include "models/drama3/drama3_gguf_loader.h"
+#include "models/drama3/fish_dac.h"
 #include "models/drama3/gguf_q4km.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -61,6 +63,105 @@ std::uint64_t splitmix64(std::uint64_t& s) {
 float rand_sym(std::uint64_t& rng, float scale) {
   const double u = static_cast<double>(splitmix64(rng) >> 11) * (1.0 / 9007199254740992.0);
   return static_cast<float>((2.0 * u - 1.0) * static_cast<double>(scale));
+}
+
+std::string utf8_cp(std::uint32_t cp) {
+  std::string out;
+  if (cp < 0x80u) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800u) {
+    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else {
+    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+  return out;
+}
+
+std::array<std::string, 256> test_gpt2_byte_symbols() {
+  std::array<bool, 256> direct{};
+  for (int b = 33; b <= 126; ++b) direct[static_cast<std::size_t>(b)] = true;
+  for (int b = 161; b <= 172; ++b) direct[static_cast<std::size_t>(b)] = true;
+  for (int b = 174; b <= 255; ++b) direct[static_cast<std::size_t>(b)] = true;
+  std::array<std::string, 256> tbl;
+  std::uint32_t next_cp = 256u;
+  for (int b = 0; b < 256; ++b) {
+    tbl[static_cast<std::size_t>(b)] =
+        direct[static_cast<std::size_t>(b)] ? utf8_cp(static_cast<std::uint32_t>(b))
+                                            : utf8_cp(next_cp++);
+  }
+  return tbl;
+}
+
+struct SynthVocabLayout {
+  std::vector<std::string> tokens;
+  std::vector<std::string> merges;
+  std::uint32_t eos_id = 0;
+  std::uint32_t pad_id = 0;
+  std::uint32_t im_start_id = 0;
+  std::uint32_t speaker0_id = 0;
+  std::uint32_t voice_id = 0;
+  std::uint32_t semantic_begin_id = 0;
+  std::uint32_t hello_id = 0;
+  std::uint32_t space_world_id = 0;
+};
+
+SynthVocabLayout make_bpe_vocab(std::size_t min_vocab_size, int semantic_count = 64) {
+  SynthVocabLayout layout;
+  const auto b2u = test_gpt2_byte_symbols();
+  const std::string g_sp = b2u[static_cast<std::size_t>(' ')];  // Ġ (U+0120)
+
+  for (int b = 0; b < 256; ++b) {
+    layout.tokens.push_back(b2u[static_cast<std::size_t>(b)]);
+  }
+
+  auto add_merge = [&](const std::string& a, const std::string& b) -> std::uint32_t {
+    layout.merges.push_back(a + " " + b);
+    const std::uint32_t id = static_cast<std::uint32_t>(layout.tokens.size());
+    layout.tokens.push_back(a + b);
+    return id;
+  };
+
+  (void)add_merge("h", "e");
+  (void)add_merge("he", "l");
+  (void)add_merge("hel", "l");
+  layout.hello_id = add_merge("hell", "o");
+
+  (void)add_merge(g_sp, "w");
+  (void)add_merge(g_sp + "w", "o");
+  (void)add_merge(g_sp + "wo", "r");
+  (void)add_merge(g_sp + "wor", "l");
+  layout.space_world_id = add_merge(g_sp + "worl", "d");
+
+  (void)add_merge(g_sp, "d");
+  (void)add_merge(g_sp + "d", "r");
+  (void)add_merge(g_sp + "dr", "a");
+  (void)add_merge(g_sp + "dra", "m");
+  (void)add_merge(g_sp + "dram", "a");
+
+  const std::size_t reserved_tail = 5u + static_cast<std::size_t>(semantic_count);
+  while (layout.tokens.size() + reserved_tail < min_vocab_size) {
+    layout.tokens.push_back("pad_tok_" + std::to_string(layout.tokens.size()));
+  }
+
+  layout.pad_id = static_cast<std::uint32_t>(layout.tokens.size());
+  layout.tokens.push_back("<|endoftext|>");
+  layout.im_start_id = static_cast<std::uint32_t>(layout.tokens.size());
+  layout.tokens.push_back("<|im_start|>");
+  layout.eos_id = static_cast<std::uint32_t>(layout.tokens.size());
+  layout.tokens.push_back("<|im_end|>");
+  layout.speaker0_id = static_cast<std::uint32_t>(layout.tokens.size());
+  layout.tokens.push_back("<|speaker:0|>");
+  layout.voice_id = static_cast<std::uint32_t>(layout.tokens.size());
+  layout.tokens.push_back("<|voice|>");
+
+  layout.semantic_begin_id = static_cast<std::uint32_t>(layout.tokens.size());
+  for (int i = 0; i < semantic_count; ++i) {
+    layout.tokens.push_back("<|semantic:" + std::to_string(i) + "|>");
+  }
+  return layout;
 }
 
 struct SynthKv {
@@ -186,13 +287,8 @@ std::vector<std::byte> encode_q4_k(const std::vector<float>& vals) {
   return out;
 }
 
-SynthTensor make_tensor(std::string name, std::vector<std::uint64_t> ggml_dims, TensorType type,
-                        std::uint64_t& rng, float scale, float offset = 0.0f) {
-  std::size_t n = 1;
-  for (std::uint64_t d : ggml_dims) n *= static_cast<std::size_t>(d);
-  std::vector<float> vals(n);
-  for (std::size_t i = 0; i < n; ++i) vals[i] = offset + rand_sym(rng, scale);
-
+SynthTensor make_tensor_from_vals(std::string name, std::vector<std::uint64_t> ggml_dims,
+                                  TensorType type, const std::vector<float>& vals) {
   SynthTensor t;
   t.name = std::move(name);
   t.ggml_dims = std::move(ggml_dims);
@@ -206,6 +302,15 @@ SynthTensor make_tensor(std::string name, std::vector<std::uint64_t> ggml_dims, 
     default: throw std::runtime_error("unexpected synthetic tensor type");
   }
   return t;
+}
+
+SynthTensor make_tensor(std::string name, std::vector<std::uint64_t> ggml_dims, TensorType type,
+                        std::uint64_t& rng, float scale, float offset = 0.0f) {
+  std::size_t n = 1;
+  for (std::uint64_t d : ggml_dims) n *= static_cast<std::size_t>(d);
+  std::vector<float> vals(n);
+  for (std::size_t i = 0; i < n; ++i) vals[i] = offset + rand_sym(rng, scale);
+  return make_tensor_from_vals(std::move(name), std::move(ggml_dims), type, vals);
 }
 
 std::vector<std::byte> build_gguf_v3(const std::vector<SynthKv>& kvs,
@@ -250,10 +355,26 @@ void write_bytes_file(const std::filesystem::path& path, const std::vector<std::
   require(static_cast<bool>(out), "failed writing file: " + path.string());
 }
 
-// Builds a synthetic mini drama-3-Q4_K_M.gguf matching the exact real qwen35moe schema & dtypes.
-std::vector<std::byte> build_mini_main_gguf(std::string_view arch = "qwen35moe",
-                                            std::uint64_t hidden_len = 256u,
-                                            std::string_view omit_tensor = "") {
+std::vector<char> read_all_and_close(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  require(static_cast<bool>(in), "cannot open file for read: " + p.string());
+  std::vector<char> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  in.close();
+  return data;
+}
+
+struct MainBuildOpts {
+  std::string arch = "qwen35moe";
+  std::uint64_t hidden_len = 256u;
+  std::size_t min_vocab = 384u;
+  std::string omit_tensor;
+  bool omit_merges = false;
+  bool omit_tokens = false;
+  bool scripted_two_frames_then_eos = false;
+};
+
+std::vector<std::byte> build_mini_main_gguf(const MainBuildOpts& opt = {},
+                                            SynthVocabLayout* out_layout = nullptr) {
   std::uint64_t rng = 0x529A1001ULL;
   constexpr std::uint32_t k_blocks = 4u;  // 3 SSM (0..2) + 1 Full Attention (3)
   constexpr std::uint32_t k_experts = 4u;
@@ -269,26 +390,17 @@ std::vector<std::byte> build_mini_main_gguf(std::string_view arch = "qwen35moe",
   constexpr std::uint32_t k_ssm_state = 8u;
   constexpr std::uint32_t k_ssm_groups = 2u;
   constexpr std::uint32_t k_ssm_rank = 4u;
-  constexpr std::uint32_t k_ssm_inner = 32u;  // 4 * 8
-  constexpr std::uint64_t k_vocab = 64u;
-  constexpr std::uint32_t k_eos = 62u;
-  constexpr std::uint32_t k_pad = 60u;
+  constexpr std::uint32_t k_ssm_inner = 32u;
 
-  std::vector<std::string> vocab;
-  vocab.reserve(static_cast<std::size_t>(k_vocab));
-  vocab.push_back("hello");
-  vocab.push_back(" ");
-  vocab.push_back("world");
-  vocab.push_back("drama");
-  while (vocab.size() < static_cast<std::size_t>(k_vocab)) {
-    vocab.push_back("tok_" + std::to_string(vocab.size()));
-  }
+  const SynthVocabLayout vl = make_bpe_vocab(opt.min_vocab, 64);
+  if (out_layout) *out_layout = vl;
+  const std::uint64_t vocab_sz = static_cast<std::uint64_t>(vl.tokens.size());
 
   std::vector<SynthKv> kvs = {
-      kv_str("general.architecture", arch),
+      kv_str("general.architecture", opt.arch),
       kv_u32("general.alignment", 32u),
       kv_u32("qwen35moe.block_count", k_blocks),
-      kv_u32("qwen35moe.embedding_length", static_cast<std::uint32_t>(hidden_len)),
+      kv_u32("qwen35moe.embedding_length", static_cast<std::uint32_t>(opt.hidden_len)),
       kv_u32("qwen35moe.feed_forward_length", static_cast<std::uint32_t>(k_exp_ffn)),
       kv_u32("qwen35moe.expert_count", k_experts),
       kv_u32("qwen35moe.expert_used_count", k_used),
@@ -309,75 +421,126 @@ std::vector<std::byte> build_mini_main_gguf(std::string_view arch = "qwen35moe",
       kv_u32("qwen35moe.ssm.inner_size", k_ssm_inner),
       kv_str("tokenizer.ggml.model", "gpt2"),
       kv_str("tokenizer.ggml.pre", "qwen35"),
-      kv_u32("tokenizer.ggml.eos_token_id", k_eos),
-      kv_u32("tokenizer.ggml.padding_token_id", k_pad),
-      kv_str_array("tokenizer.ggml.tokens", vocab),
+      kv_u32("tokenizer.ggml.eos_token_id", vl.eos_id),
+      kv_u32("tokenizer.ggml.padding_token_id", vl.pad_id),
   };
+  if (!opt.omit_tokens) kvs.push_back(kv_str_array("tokenizer.ggml.tokens", vl.tokens));
+  if (!opt.omit_merges) kvs.push_back(kv_str_array("tokenizer.ggml.merges", vl.merges));
 
   std::vector<SynthTensor> ts;
   auto add = [&](SynthTensor t) {
-    if (t.name != omit_tensor) ts.push_back(std::move(t));
+    if (t.name != opt.omit_tensor) ts.push_back(std::move(t));
   };
 
-  add(make_tensor("token_embd.weight", {hidden_len, k_vocab}, TensorType::f16, rng, 0.35f));
-  add(make_tensor("output_norm.weight", {hidden_len}, TensorType::f32, rng, 0.05f, 1.0f));
-  add(make_tensor("output.weight", {hidden_len, k_vocab}, TensorType::q8_0, rng, 0.15f));
+  if (opt.scripted_two_frames_then_eos) {
+    const std::size_t H = static_cast<std::size_t>(opt.hidden_len);
+    std::vector<float> tok_emb(static_cast<std::size_t>(vocab_sz) * H, 0.0f);
+    // Last prompt token (<|voice|>) -> axis 0
+    tok_emb[static_cast<std::size_t>(vl.voice_id) * H + 0u] = 1.0f;
+    // Frame 0 semantic token (c0 = 5) -> axis 1
+    tok_emb[static_cast<std::size_t>(vl.semantic_begin_id + 5u) * H + 1u] = 1.0f;
+    // Frame 1 semantic token (c0 = 7) -> axis 3
+    tok_emb[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 3u] = 1.0f;
+    add(make_tensor_from_vals("token_embd.weight", {opt.hidden_len, vocab_sz}, TensorType::f16,
+                              tok_emb));
 
-  const std::uint64_t qkv_ch = k_ssm_inner + 2u * k_ssm_groups * k_ssm_state;  // 64
+    add(make_tensor_from_vals("output_norm.weight", {opt.hidden_len}, TensorType::f32,
+                              std::vector<float>(H, 1.0f)));
+
+    std::vector<float> out_w(static_cast<std::size_t>(vocab_sz) * H, 0.0f);
+    // Frame 0: axis 0 -> c0 = 5 wins
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 5u) * H + 0u] = 10.0f;
+    // Frame 1: combined feedback = axis 1 (token_embd[sem+5]) + axis 2 (code_out_embd[c1])
+    // c0 = 7 scores +20 only if BOTH axis 1 and axis 2 are present; distractors 8 & 9 score +12.
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 1u] = 10.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 7u) * H + 2u] = 10.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 8u) * H + 1u] = 12.0f;
+    out_w[static_cast<std::size_t>(vl.semantic_begin_id + 9u) * H + 2u] = 12.0f;
+    // Frame 2: combined feedback = axis 3 (token_embd[sem+7]) + axis 2 (code_out_embd[c1]) -> EOS
+    out_w[static_cast<std::size_t>(vl.eos_id) * H + 3u] = 10.0f;
+    out_w[static_cast<std::size_t>(vl.eos_id) * H + 2u] = 10.0f;
+    add(make_tensor_from_vals("output.weight", {opt.hidden_len, vocab_sz}, TensorType::q8_0,
+                              out_w));
+  } else {
+    add(make_tensor("token_embd.weight", {opt.hidden_len, vocab_sz}, TensorType::f16, rng, 0.35f));
+    add(make_tensor("output_norm.weight", {opt.hidden_len}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor("output.weight", {opt.hidden_len, vocab_sz}, TensorType::q8_0, rng, 0.15f));
+  }
+
+  const float block_out_scale = opt.scripted_two_frames_then_eos ? 0.0f : 0.12f;
+  const std::uint64_t qkv_ch = k_ssm_inner + 2u * k_ssm_groups * k_ssm_state;
   for (std::uint32_t i = 0; i < k_blocks; ++i) {
     const std::string p = "blk." + std::to_string(i) + ".";
-    add(make_tensor(p + "attn_norm.weight", {hidden_len}, TensorType::f32, rng, 0.05f, 1.0f));
-    add(make_tensor(p + "post_attention_norm.weight", {hidden_len}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor(p + "attn_norm.weight", {opt.hidden_len}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor(p + "post_attention_norm.weight", {opt.hidden_len}, TensorType::f32, rng, 0.05f,
+                    1.0f));
 
     if ((i + 1u) % 4u == 0u) {
-      add(make_tensor(p + "attn_q.weight", {hidden_len, 2u * k_heads * k_key_len}, TensorType::q8_0,
-                      rng, 0.12f));
-      add(make_tensor(p + "attn_k.weight", {hidden_len, k_heads_kv * k_key_len}, TensorType::bf16,
-                      rng, 0.12f));
-      add(make_tensor(p + "attn_v.weight", {hidden_len, k_heads_kv * k_val_len}, TensorType::bf16,
-                      rng, 0.12f));
-      add(make_tensor(p + "attn_output.weight", {k_heads * k_val_len, hidden_len}, TensorType::q8_0,
-                      rng, 0.12f));
+      add(make_tensor(p + "attn_q.weight", {opt.hidden_len, 2u * k_heads * k_key_len},
+                      TensorType::q8_0, rng, 0.12f));
+      add(make_tensor(p + "attn_k.weight", {opt.hidden_len, k_heads_kv * k_key_len},
+                      TensorType::bf16, rng, 0.12f));
+      add(make_tensor(p + "attn_v.weight", {opt.hidden_len, k_heads_kv * k_val_len},
+                      TensorType::bf16, rng, 0.12f));
+      add(make_tensor(p + "attn_output.weight", {k_heads * k_val_len, opt.hidden_len},
+                      TensorType::q8_0, rng, block_out_scale));
       add(make_tensor(p + "attn_q_norm.weight", {k_key_len}, TensorType::f32, rng, 0.05f, 1.0f));
       add(make_tensor(p + "attn_k_norm.weight", {k_key_len}, TensorType::f32, rng, 0.05f, 1.0f));
     } else {
-      add(make_tensor(p + "attn_qkv.weight", {hidden_len, qkv_ch}, TensorType::q8_0, rng, 0.12f));
-      add(make_tensor(p + "attn_gate.weight", {hidden_len, k_ssm_inner}, TensorType::bf16, rng, 0.12f));
-      add(make_tensor(p + "ssm_a", {k_ssm_rank}, TensorType::f32, rng, 0.1f, 0.0f));
-      add(make_tensor(p + "ssm_alpha.weight", {hidden_len, k_ssm_rank}, TensorType::f32, rng, 0.1f));
-      add(make_tensor(p + "ssm_beta.weight", {hidden_len, k_ssm_rank}, TensorType::f32, rng, 0.1f));
+      add(make_tensor(p + "attn_qkv.weight", {opt.hidden_len, qkv_ch}, TensorType::q8_0, rng,
+                      0.12f));
+      add(make_tensor(p + "attn_gate.weight", {opt.hidden_len, k_ssm_inner}, TensorType::bf16, rng,
+                      0.12f));
+      // Real GGUF stores negative ssm_a = -exp(A_log).
+      add(make_tensor(p + "ssm_a", {k_ssm_rank}, TensorType::f32, rng, 0.3f, -1.5f));
+      add(make_tensor(p + "ssm_alpha.weight", {opt.hidden_len, k_ssm_rank}, TensorType::f32, rng,
+                      0.1f));
+      add(make_tensor(p + "ssm_beta.weight", {opt.hidden_len, k_ssm_rank}, TensorType::f32, rng,
+                      0.1f));
       add(make_tensor(p + "ssm_conv1d.weight", {k_ssm_k, qkv_ch}, TensorType::f32, rng, 0.2f));
       add(make_tensor(p + "ssm_dt.bias", {k_ssm_rank}, TensorType::f32, rng, 0.1f));
       add(make_tensor(p + "ssm_norm.weight", {k_ssm_state}, TensorType::f32, rng, 0.05f, 1.0f));
-      add(make_tensor(p + "ssm_out.weight", {k_ssm_inner, hidden_len}, TensorType::q8_0, rng, 0.12f));
+      add(make_tensor(p + "ssm_out.weight", {k_ssm_inner, opt.hidden_len}, TensorType::q8_0, rng,
+                      block_out_scale));
     }
 
-    add(make_tensor(p + "ffn_gate_inp.weight", {hidden_len, k_experts}, TensorType::f32, rng, 0.2f));
-    add(make_tensor(p + "ffn_gate_exps.weight", {hidden_len, k_exp_ffn, k_experts}, TensorType::q4_k,
-                    rng, 0.12f));
-    add(make_tensor(p + "ffn_up_exps.weight", {hidden_len, k_exp_ffn, k_experts}, TensorType::q4_k,
-                    rng, 0.12f));
-    add(make_tensor(p + "ffn_down_exps.weight", {k_exp_ffn, hidden_len, k_experts}, TensorType::q4_k,
-                    rng, 0.12f));
-    add(make_tensor(p + "ffn_gate_shexp.weight", {hidden_len, k_sh_ffn}, TensorType::q8_0, rng, 0.12f));
-    add(make_tensor(p + "ffn_up_shexp.weight", {hidden_len, k_sh_ffn}, TensorType::q8_0, rng, 0.12f));
-    add(make_tensor(p + "ffn_down_shexp.weight", {k_sh_ffn, hidden_len}, TensorType::q8_0, rng, 0.12f));
-    add(make_tensor(p + "ffn_gate_inp_shexp.weight", {hidden_len}, TensorType::f32, rng, 0.15f));
+    add(make_tensor(p + "ffn_gate_inp.weight", {opt.hidden_len, k_experts}, TensorType::f32, rng,
+                    0.2f));
+    add(make_tensor(p + "ffn_gate_exps.weight", {opt.hidden_len, k_exp_ffn, k_experts},
+                    TensorType::q4_k, rng, 0.12f));
+    add(make_tensor(p + "ffn_up_exps.weight", {opt.hidden_len, k_exp_ffn, k_experts},
+                    TensorType::q4_k, rng, 0.12f));
+    add(make_tensor(p + "ffn_down_exps.weight", {k_exp_ffn, opt.hidden_len, k_experts},
+                    TensorType::q4_k, rng, block_out_scale));
+    add(make_tensor(p + "ffn_gate_shexp.weight", {opt.hidden_len, k_sh_ffn}, TensorType::q8_0, rng,
+                    0.12f));
+    add(make_tensor(p + "ffn_up_shexp.weight", {opt.hidden_len, k_sh_ffn}, TensorType::q8_0, rng,
+                    0.12f));
+    add(make_tensor(p + "ffn_down_shexp.weight", {k_sh_ffn, opt.hidden_len}, TensorType::q8_0, rng,
+                    block_out_scale));
+    add(make_tensor(p + "ffn_gate_inp_shexp.weight", {opt.hidden_len}, TensorType::f32, rng,
+                    0.15f));
   }
 
   return build_gguf_v3(kvs, ts);
 }
 
-// Builds a synthetic mini mmproj-drama-3-BF16.gguf matching the exact real drama3_gen schema.
-std::vector<std::byte> build_mini_mmproj_gguf(std::string_view proj_type = "drama3_gen",
-                                              std::uint64_t code_hidden = 256u,
-                                              std::string_view omit_tensor = "") {
+struct MmprojBuildOpts {
+  std::string proj_type = "drama3_gen";
+  std::uint64_t code_hidden = 256u;
+  std::uint32_t code_blocks = 13u;  // 4 shared + 9 residual (exact real Drama 3 schedule)
+  std::uint32_t meta_code_blocks = 13u;
+  bool use_legacy_code_block_key = false;
+  std::string omit_tensor;
+  bool scripted_axis2_out_embd = false;
+};
+
+std::vector<std::byte> build_mini_mmproj_gguf(const MmprojBuildOpts& opt = {}) {
   std::uint64_t rng = 0x529B2002ULL;
   constexpr std::uint64_t k_num_cb = 10u;
   constexpr std::uint64_t k_num_res = 9u;
   constexpr std::uint64_t k_code_vocab = 64u;
   constexpr std::uint64_t k_rest_vocab = 32u;
-  constexpr std::uint64_t k_code_blocks = 2u;
   constexpr std::uint64_t k_code_q = 64u;
   constexpr std::uint64_t k_code_kv = 32u;
   constexpr std::uint64_t k_code_hd = 16u;
@@ -389,58 +552,75 @@ std::vector<std::byte> build_mini_mmproj_gguf(std::string_view proj_type = "dram
   constexpr std::uint64_t k_tfm_kv = 8u;
   constexpr std::uint64_t k_tfm_ffn = 32u;
   constexpr std::uint64_t k_up_blocks = 2u;
-  constexpr std::uint64_t k_dac_dec = 32u;  // 32 -> 16 -> 8 -> 4 -> 2 -> 1
+  constexpr std::uint64_t k_dac_dec = 32u;
 
   std::vector<SynthKv> kvs = {
-      kv_str("clip.gen.audio.projector_type", proj_type),
+      kv_str("clip.gen.audio.projector_type", opt.proj_type),
       kv_u32("general.alignment", 32u),
       kv_u32("clip.gen.audio.sample_rate", 44100u),
-      kv_u32("clip.gen.audio.code.block_count", static_cast<std::uint32_t>(k_code_blocks)),
+      kv_u32(opt.use_legacy_code_block_key ? "clip.gen.audio.code.block_count"
+                                           : "clip.gen.audio.block_count",
+             opt.meta_code_blocks),
       kv_u32("clip.gen.audio.wav.tfm.head_dim", 8u),
   };
 
   std::vector<SynthTensor> ts;
   auto add = [&](SynthTensor t) {
-    if (t.name != omit_tensor) ts.push_back(std::move(t));
+    if (t.name != opt.omit_tensor) ts.push_back(std::move(t));
   };
 
-  // Codebook-MTP (a.gen.code.*)
-  add(make_tensor("a.gen.code.embd.weight", {code_hidden, k_code_vocab, k_num_cb}, TensorType::bf16,
-                  rng, 0.3f));
-  add(make_tensor("a.gen.code.out_embd.weight", {code_hidden, k_code_vocab}, TensorType::bf16, rng,
-                  0.3f));
-  add(make_tensor("a.gen.code.head.weight", {code_hidden, k_code_vocab, k_num_res}, TensorType::bf16,
-                  rng, 0.3f));
+  add(make_tensor("a.gen.code.embd.weight", {opt.code_hidden, k_code_vocab, k_num_cb},
+                  TensorType::bf16, rng, 0.3f));
+  if (opt.scripted_axis2_out_embd) {
+    std::vector<float> out_emb(static_cast<std::size_t>(k_code_vocab * opt.code_hidden), 0.0f);
+    for (std::size_t r = 0; r < k_code_vocab; ++r) {
+      out_emb[r * static_cast<std::size_t>(opt.code_hidden) + 2u] = 1.0f;
+    }
+    add(make_tensor_from_vals("a.gen.code.out_embd.weight", {opt.code_hidden, k_code_vocab},
+                              TensorType::bf16, out_emb));
+  } else {
+    add(make_tensor("a.gen.code.out_embd.weight", {opt.code_hidden, k_code_vocab},
+                    TensorType::bf16, rng, 0.3f));
+  }
+  add(make_tensor("a.gen.code.head.weight", {opt.code_hidden, k_code_vocab, k_num_res},
+                  TensorType::bf16, rng, 0.3f));
 
-  for (std::uint64_t b = 0; b < k_code_blocks; ++b) {
+  for (std::uint32_t b = 0; b < opt.code_blocks; ++b) {
     const std::string p = "a.gen.code.blk." + std::to_string(b) + ".";
-    add(make_tensor(p + "embd.weight", {code_hidden, k_code_vocab}, TensorType::bf16, rng, 0.25f));
-    add(make_tensor(p + "eh_proj.weight", {2u * code_hidden, code_hidden}, TensorType::bf16, rng,
-                    0.12f));
-    add(make_tensor(p + "enorm.weight", {code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
-    add(make_tensor(p + "hnorm.weight", {code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
-    add(make_tensor(p + "out_norm.weight", {code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
-    add(make_tensor(p + "ln1.weight", {code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
-    add(make_tensor(p + "ln2.weight", {code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
-    add(make_tensor(p + "attn_q.weight", {code_hidden, k_code_q}, TensorType::bf16, rng, 0.15f));
-    add(make_tensor(p + "attn_k.weight", {code_hidden, k_code_kv}, TensorType::bf16, rng, 0.15f));
-    add(make_tensor(p + "attn_v.weight", {code_hidden, k_code_kv}, TensorType::bf16, rng, 0.15f));
-    add(make_tensor(p + "attn_out.weight", {k_code_q, code_hidden}, TensorType::bf16, rng, 0.15f));
-    add(make_tensor(p + "attn_gate.weight", {code_hidden, k_code_q}, TensorType::bf16, rng, 0.15f));
+    add(make_tensor(p + "embd.weight", {opt.code_hidden, k_code_vocab}, TensorType::bf16, rng,
+                    0.25f));
+    add(make_tensor(p + "eh_proj.weight", {2u * opt.code_hidden, opt.code_hidden},
+                    TensorType::bf16, rng, 0.12f));
+    add(make_tensor(p + "enorm.weight", {opt.code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor(p + "hnorm.weight", {opt.code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor(p + "out_norm.weight", {opt.code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor(p + "ln1.weight", {opt.code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor(p + "ln2.weight", {opt.code_hidden}, TensorType::f32, rng, 0.05f, 1.0f));
+    add(make_tensor(p + "attn_q.weight", {opt.code_hidden, k_code_q}, TensorType::bf16, rng,
+                    0.15f));
+    add(make_tensor(p + "attn_k.weight", {opt.code_hidden, k_code_kv}, TensorType::bf16, rng,
+                    0.15f));
+    add(make_tensor(p + "attn_v.weight", {opt.code_hidden, k_code_kv}, TensorType::bf16, rng,
+                    0.15f));
+    add(make_tensor(p + "attn_out.weight", {k_code_q, opt.code_hidden}, TensorType::bf16, rng,
+                    0.15f));
+    add(make_tensor(p + "attn_gate.weight", {opt.code_hidden, k_code_q}, TensorType::bf16, rng,
+                    0.15f));
     add(make_tensor(p + "attn_q_norm.weight", {k_code_hd}, TensorType::f32, rng, 0.05f, 1.0f));
     add(make_tensor(p + "attn_k_norm.weight", {k_code_hd}, TensorType::f32, rng, 0.05f, 1.0f));
-    add(make_tensor(p + "ffn_gate.weight", {code_hidden, k_code_ffn}, TensorType::bf16, rng, 0.15f));
-    add(make_tensor(p + "ffn_up.weight", {code_hidden, k_code_ffn}, TensorType::bf16, rng, 0.15f));
-    add(make_tensor(p + "ffn_down.weight", {k_code_ffn, code_hidden}, TensorType::bf16, rng, 0.15f));
+    add(make_tensor(p + "ffn_gate.weight", {opt.code_hidden, k_code_ffn}, TensorType::bf16, rng,
+                    0.15f));
+    add(make_tensor(p + "ffn_up.weight", {opt.code_hidden, k_code_ffn}, TensorType::bf16, rng,
+                    0.15f));
+    add(make_tensor(p + "ffn_down.weight", {k_code_ffn, opt.code_hidden}, TensorType::bf16, rng,
+                    0.15f));
   }
 
-  // Quantizer codebooks (a.gen.wav.quant.*)
   add(make_tensor("a.gen.wav.quant.first.codebook.weight", {k_latent, k_code_vocab},
                   TensorType::bf16, rng, 0.45f));
   add(make_tensor("a.gen.wav.quant.rest.codebook.weight", {k_latent, k_rest_vocab, k_num_res},
                   TensorType::bf16, rng, 0.35f));
 
-  // Pre-DAC Transformer (a.gen.wav.tfm.*)
   for (std::uint64_t b = 0; b < k_tfm_blocks; ++b) {
     const std::string p = "a.gen.wav.tfm.blk." + std::to_string(b) + ".";
     add(make_tensor(p + "ln1.weight", {k_latent}, TensorType::f32, rng, 0.05f, 1.0f));
@@ -455,12 +635,11 @@ std::vector<std::byte> build_mini_mmproj_gguf(std::string_view proj_type = "dram
     add(make_tensor(p + "ffn_up.weight", {k_latent, k_tfm_ffn}, TensorType::bf16, rng, 0.2f));
     add(make_tensor(p + "ffn_down.weight", {k_tfm_ffn, k_latent}, TensorType::bf16, rng, 0.2f));
   }
-  add(make_tensor("a.gen.wav.tfm.output_norm.weight", {k_latent}, TensorType::f32, rng, 0.05f, 1.0f));
+  add(make_tensor("a.gen.wav.tfm.output_norm.weight", {k_latent}, TensorType::f32, rng, 0.05f,
+                  1.0f));
 
-  // 2-stage ConvNeXt Upsampler (a.gen.wav.up.blk.0..1.*)
   for (std::uint64_t u = 0; u < k_up_blocks; ++u) {
     const std::string p = "a.gen.wav.up.blk." + std::to_string(u) + ".";
-    // ConvTranspose1d [in=16, out=16, K=2] -> ggml [2, 16, 16]
     add(make_tensor(p + "conv.weight", {2u, k_latent, k_latent}, TensorType::bf16, rng, 0.25f));
     add(make_tensor(p + "conv.bias", {k_latent}, TensorType::f32, rng, 0.05f));
     add(make_tensor(p + "dwconv.weight", {3u, 1u, k_latent}, TensorType::bf16, rng, 0.25f));
@@ -474,20 +653,19 @@ std::vector<std::byte> build_mini_mmproj_gguf(std::string_view proj_type = "dram
     add(make_tensor(p + "gamma", {k_latent}, TensorType::f32, rng, 0.05f, 0.5f));
   }
 
-  // 4-stage SnakeBeta/ConvT DAC Decoder (a.gen.wav.dac.*)
-  // entry Conv1d [out=32, in=16, K=7] -> ggml [7, 16, 32]
-  add(make_tensor("a.gen.wav.dac.entry.weight", {7u, k_latent, k_dac_dec}, TensorType::bf16, rng, 0.2f));
+  add(make_tensor("a.gen.wav.dac.entry.weight", {7u, k_latent, k_dac_dec}, TensorType::bf16, rng,
+                  0.2f));
   add(make_tensor("a.gen.wav.dac.entry.bias", {k_dac_dec}, TensorType::f32, rng, 0.05f));
 
-  const std::uint64_t up_kernels[4] = {16u, 16u, 8u, 4u};  // strides {8, 8, 4, 2} -> hop 512
+  const std::uint64_t up_kernels[4] = {16u, 16u, 8u, 4u};
   std::uint64_t cur_ch = k_dac_dec;
   for (int b = 0; b < 4; ++b) {
     const std::uint64_t next_ch = cur_ch / 2u;
     const std::string p = "a.gen.wav.dac.blk." + std::to_string(b) + ".";
     add(make_tensor(p + "snake.alpha", {cur_ch}, TensorType::f32, rng, 0.2f, 0.0f));
     add(make_tensor(p + "snake.beta", {cur_ch}, TensorType::f32, rng, 0.2f, 0.0f));
-    // ConvTranspose1d [in=cur_ch, out=next_ch, K] -> ggml [K, next_ch, cur_ch]
-    add(make_tensor(p + "conv.weight", {up_kernels[b], next_ch, cur_ch}, TensorType::bf16, rng, 0.2f));
+    add(make_tensor(p + "conv.weight", {up_kernels[b], next_ch, cur_ch}, TensorType::bf16, rng,
+                    0.2f));
     add(make_tensor(p + "conv.bias", {next_ch}, TensorType::f32, rng, 0.05f));
 
     for (int r = 0; r < 3; ++r) {
@@ -506,7 +684,8 @@ std::vector<std::byte> build_mini_mmproj_gguf(std::string_view proj_type = "dram
 
   add(make_tensor("a.gen.wav.dac.post_snake.alpha", {cur_ch}, TensorType::f32, rng, 0.2f, 0.0f));
   add(make_tensor("a.gen.wav.dac.post_snake.beta", {cur_ch}, TensorType::f32, rng, 0.2f, 0.0f));
-  add(make_tensor("a.gen.wav.dac.post_conv.weight", {7u, cur_ch, 1u}, TensorType::bf16, rng, 0.35f));
+  add(make_tensor("a.gen.wav.dac.post_conv.weight", {7u, cur_ch, 1u}, TensorType::bf16, rng,
+                  0.35f));
   add(make_tensor("a.gen.wav.dac.post_conv.bias", {1u}, TensorType::f32, rng, 0.05f));
 
   return build_gguf_v3(kvs, ts);
@@ -548,7 +727,6 @@ void test_q8_0_bf16_f16_q4k_matvec_oracles() {
     }
   }
 
-  // Verify Q8_0 fp16 helper matches fp32->fp16 roundtrip.
   const std::vector<std::byte> q8_bytes = encode_q8_0(w_f32);
   std::vector<float> q8_f32(w_f32.size());
   std::vector<std::uint16_t> q8_f16(w_f32.size());
@@ -561,6 +739,229 @@ void test_q8_0_bf16_f16_q4k_matvec_oracles() {
   }
 }
 
+// Blocker #1: real GPT-2/Qwen3.5 BPE merges + special tokens + Drama 3 prompt template on vocab > 4,096.
+void test_bpe_tokenizer_large_vocab_and_template() {
+  const SynthVocabLayout vl = make_bpe_vocab(5000u, 64);
+  require(vl.tokens.size() >= 5000u, "test vocab must exceed legacy 4096 cutoff");
+
+  Drama3BpeTokenizer tok;
+  tok.init(vl.tokens, vl.merges);
+
+  // Verify BPE merges fire on vocab > 4096 (NOT byte-level fallback).
+  const std::vector<std::uint32_t> merged = tok.encode("hello world", true);
+  require(merged.size() == 2u && merged[0] == vl.hello_id && merged[1] == vl.space_world_id,
+          "expected BPE merged tokens [hello, Ġworld], got count=" + std::to_string(merged.size()));
+
+  // Verify special tokens > 4096 are matched verbatim alongside BPE text.
+  const std::vector<std::uint32_t> special =
+      tok.encode("<|im_start|>user\n<|speaker:0|>hello world<|im_end|>", true);
+  require(special.front() == vl.im_start_id, "leading special token <|im_start|> mismatch");
+  require(special.back() == vl.eos_id, "trailing special token <|im_end|> mismatch");
+  require(std::find(special.begin(), special.end(), vl.speaker0_id) != special.end(),
+          "<|speaker:0|> special token not matched");
+  require(std::find(special.begin(), special.end(), vl.hello_id) != special.end(),
+          "BPE merged token 'hello' missing after special token");
+  require(std::find(special.begin(), special.end(), vl.space_world_id) != special.end(),
+          "BPE merged token 'Ġworld' missing after special token");
+
+  // Verify Drama 3 text-only prompt template wrapping and engine loading on vocab > 4,096.
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto main_p = tmp_dir / "tela_test_drama3_bpe_main.gguf";
+  const auto mmproj_p = tmp_dir / "tela_test_drama3_bpe_mmproj.gguf";
+  const auto bad_p = tmp_dir / "tela_test_drama3_bpe_bad.gguf";
+
+  MainBuildOpts mopt;
+  mopt.min_vocab = 4200u;
+  SynthVocabLayout eng_vl;
+  write_bytes_file(main_p, build_mini_main_gguf(mopt, &eng_vl));
+  write_bytes_file(mmproj_p, build_mini_mmproj_gguf());
+
+  {
+    Drama3Engine engine(main_p, mmproj_p);
+    require(engine.audit().main_config.vocab_size >= 4200, "engine vocab must exceed 4096");
+    const std::vector<std::uint32_t> prompt_ids = engine.tokenize_prompt("hello world");
+    require(prompt_ids.front() == eng_vl.im_start_id, "templated prompt must begin with <|im_start|>");
+    require(prompt_ids.back() == eng_vl.voice_id, "templated prompt must end with <|voice|>");
+    require(std::find(prompt_ids.begin(), prompt_ids.end(), eng_vl.speaker0_id) != prompt_ids.end(),
+            "templated prompt must contain <|speaker:0|>");
+    require(std::find(prompt_ids.begin(), prompt_ids.end(), eng_vl.hello_id) != prompt_ids.end(),
+            "templated prompt must BPE-merge 'hello'");
+    require(std::find(prompt_ids.begin(), prompt_ids.end(), eng_vl.space_world_id) != prompt_ids.end(),
+            "templated prompt must BPE-merge 'Ġworld'");
+  }
+
+  // Fail-closed when required tokenizer metadata (merges or tokens) is missing.
+  MainBuildOpts no_merges;
+  no_merges.omit_merges = true;
+  write_bytes_file(bad_p, build_mini_main_gguf(no_merges));
+  require_throws([&] { Drama3Engine e(bad_p, mmproj_p); }, "missing tokenizer.ggml.merges");
+
+  MainBuildOpts no_tokens;
+  no_tokens.omit_tokens = true;
+  write_bytes_file(bad_p, build_mini_main_gguf(no_tokens));
+  require_throws([&] { Drama3Engine e(bad_p, mmproj_p); }, "missing tokenizer.ggml.tokens");
+
+  std::filesystem::remove(bad_p);
+  std::filesystem::remove(mmproj_p);
+  std::filesystem::remove(main_p);
+}
+
+// Blocker #2: GGUF stores pre-converted negative ssm_a; retention at ssm_a=-2, dt=1 must be exp(-2).
+void test_ssm_a_decay_coefficient_oracle() {
+  const double expected_decay = std::exp(-2.0);
+  const float got_decay = ssm_decay_from_gguf_a(1.0f, -2.0f);
+  require(std::fabs(static_cast<double>(got_decay) - expected_decay) < 1e-6,
+          "ssm_decay_from_gguf_a(dt=1, ssm_a=-2) mismatch: got " + std::to_string(got_decay) +
+              ", expected " + std::to_string(expected_decay));
+
+  // Verify 2-step Gated DeltaNet recurrence applies exp(dt * ssm_a) directly to state.
+  constexpr int k_state = 2;
+  constexpr int k_vdim = 2;
+  float state[k_state * k_vdim] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const float q[k_state] = {1.0f, 0.0f};
+  const float k[k_state] = {1.0f, 0.0f};
+  const float v1[k_vdim] = {1.0f, 0.5f};
+  const float v2[k_vdim] = {0.0f, 0.0f};
+  float y1[k_vdim] = {0.0f, 0.0f};
+  float y2[k_vdim] = {0.0f, 0.0f};
+
+  // Step 1: write v1 into empty state (beta = 1).
+  ssm_gated_delta_step_cpu(q, k, v1, 1.0f, -2.0f, 1.0f, k_state, k_vdim, state, y1);
+  require(std::fabs(y1[0] - 1.0f) < 1e-6f && std::fabs(y1[1] - 0.5f) < 1e-6f,
+          "SSM step 1 state write mismatch");
+
+  // Step 2: pure decay with ssm_a = -2, dt = 1, beta = 0 -> state retains exp(-2) ≈ 0.135335.
+  ssm_gated_delta_step_cpu(q, k, v2, 1.0f, -2.0f, 0.0f, k_state, k_vdim, state, y2);
+  require(std::fabs(static_cast<double>(state[0]) - expected_decay) < 1e-6,
+          "SSM step 2 state retention mismatch: got " + std::to_string(state[0]));
+  require(std::fabs(static_cast<double>(y2[0]) - expected_decay) < 1e-6 &&
+              std::fabs(static_cast<double>(y2[1]) - 0.5 * expected_decay) < 1e-6,
+          "SSM step 2 output retention mismatch");
+}
+
+// Blocker #3: output.weight semantic+EOS head, combined feedback, EOS early stop, and 4+9 tower.
+void test_frame_generation_eos_feedback_and_4plus9_tower() {
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto main_p = tmp_dir / "tela_test_drama3_eos_main.gguf";
+  const auto mmproj_p = tmp_dir / "tela_test_drama3_eos_mmproj.gguf";
+  const auto wav_p = tmp_dir / "tela_test_drama3_eos_out.wav";
+
+  MainBuildOpts mopt;
+  mopt.scripted_two_frames_then_eos = true;
+  MmprojBuildOpts mmopt;
+  mmopt.scripted_axis2_out_embd = true;
+
+  write_bytes_file(main_p, build_mini_main_gguf(mopt));
+  write_bytes_file(mmproj_p, build_mini_mmproj_gguf(mmopt));
+
+  {
+    Drama3Engine engine(main_p, mmproj_p);
+    require(engine.audit().mmproj_config.code_block_count == 13,
+            "expected 13 code tower blocks (4 shared + 9 residual)");
+
+    Drama3SynthOptions opts;
+    opts.seed = 529;
+    opts.max_frames = 6;
+    opts.min_frames = 1;
+    opts.temperature = 0.0f;  // greedy argmax over output.weight semantic band + EOS
+    opts.repetition_penalty = 1.0f;
+
+    const Drama3SynthResult res = engine.synthesize_wav("hello", wav_p, opts);
+    require(res.stopped_by_eos, "generation must stop via EOS sampled from output.weight");
+    require(res.frames_generated == 2,
+            "expected exactly 2 frames before EOS (< max_frames=6), got " +
+                std::to_string(res.frames_generated));
+    require(res.pcm_samples == 2u * 4u * 512u,
+            "expected 2 * 2048 = 4096 PCM samples, got " + std::to_string(res.pcm_samples));
+  }
+
+  std::filesystem::remove(wav_p);
+  std::filesystem::remove(mmproj_p);
+  std::filesystem::remove(main_p);
+}
+
+// Blocker #4: causal left padding & causal right-only transposed-conv crop (Fish DAC parity).
+void test_causal_dac_left_padding_and_right_crop() {
+  // 3-tap impulse check: x=[1,0,0,0], w=[0,1,0] -> causal=[0,1,0,0] (NOT centered=[1,0,0,0]).
+  const float x4[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+  const float w3[3] = {0.0f, 1.0f, 0.0f};
+  float y_dw[4] = {};
+  causal_depthwise_conv1d_cpu(x4, 1, 4, w3, nullptr, 3, 1, y_dw);
+  const float expected[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+  for (int i = 0; i < 4; ++i) {
+    require(std::fabs(y_dw[i] - expected[i]) < 1e-6f,
+            "causal depthwise 3-tap impulse mismatch at idx " + std::to_string(i));
+  }
+
+  // Causal dilated Conv1d check: dilation=3, K=3 -> left_pad=6, right_pad=0.
+  Conv1dLayer c1;
+  c1.in_channels = 1;
+  c1.out_channels = 1;
+  c1.kernel_size = 3;
+  c1.stride = 1;
+  c1.dilation = 3;
+  c1.left_pad = (c1.kernel_size - 1) * c1.dilation;
+  c1.right_pad = 0;
+  c1.weight = {0.0f, 1.0f, 0.0f};
+  const float x7[7] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float y7[7] = {};
+  conv1d_cpu(x7, 7, c1, y7);
+  for (int i = 0; i < 7; ++i) {
+    const float exp_v = (i == 3) ? 1.0f : 0.0f;
+    require(std::fabs(y7[i] - exp_v) < 1e-6f,
+            "causal dilated conv1d impulse mismatch at idx " + std::to_string(i));
+  }
+
+  // Causal ConvTranspose1d right-only crop: K=4, S=2, crop_left=0, crop_right=2.
+  ConvTranspose1dLayer ct;
+  ct.in_channels = 1;
+  ct.out_channels = 1;
+  ct.kernel_size = 4;
+  ct.stride = 2;
+  ct.left_pad = 0;
+  ct.right_pad = ct.kernel_size - ct.stride;
+  ct.out_pad = 0;
+  ct.weight = {10.0f, 20.0f, 30.0f, 40.0f};
+  const float x2[2] = {1.0f, 0.0f};
+  float y_ct[4] = {};
+  require(conv_transpose1d_out_frames(2, ct) == 4, "causal ConvT output frame length mismatch");
+  conv_transpose1d_cpu(x2, 2, ct, y_ct);
+  const float exp_ct[4] = {10.0f, 20.0f, 30.0f, 40.0f};
+  for (int i = 0; i < 4; ++i) {
+    require(std::fabs(y_ct[i] - exp_ct[i]) < 1e-6f,
+            "causal ConvT right-only crop mismatch at idx " + std::to_string(i));
+  }
+
+  // End-to-end Fish DAC causality check: modifying future frame t=1 must not alter early frame t=0 PCM.
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto main_p = tmp_dir / "tela_test_drama3_causal_main.gguf";
+  const auto mmproj_p = tmp_dir / "tela_test_drama3_causal_mmproj.gguf";
+  write_bytes_file(main_p, build_mini_main_gguf());
+  write_bytes_file(mmproj_p, build_mini_mmproj_gguf());
+
+  {
+    Drama3Engine engine(main_p, mmproj_p);
+    // [Q=10, T=2]
+    std::vector<std::int32_t> codes_a(10u * 2u, 1);
+    std::vector<std::int32_t> codes_b = codes_a;
+    for (int q = 0; q < 10; ++q) {
+      codes_b[static_cast<std::size_t>(q) * 2u + 1u] = 17;  // alter future frame t=1 only
+    }
+    const std::vector<float> pcm_a = engine.decode_codes_to_pcm(codes_a.data(), 2);
+    const std::vector<float> pcm_b = engine.decode_codes_to_pcm(codes_b.data(), 2);
+    require(pcm_a.size() == 2u * 2048u && pcm_b.size() == pcm_a.size(), "DAC PCM size mismatch");
+    for (std::size_t i = 0; i < 2048u; ++i) {
+      require(std::fabs(pcm_a[i] - pcm_b[i]) < 1e-5f,
+              "future frame t=1 leaked causally backward into frame t=0 sample " +
+                  std::to_string(i));
+    }
+  }
+
+  std::filesystem::remove(mmproj_p);
+  std::filesystem::remove(main_p);
+}
+
+// Blocker #5: strict --inspect block count & completeness validation (no silent truncation).
 void test_inspect_fail_closed_and_json() {
   const auto tmp_dir = std::filesystem::temp_directory_path();
   const auto main_p = tmp_dir / "tela_test_drama3_e2e_main.gguf";
@@ -577,7 +978,10 @@ void test_inspect_fail_closed_and_json() {
     require(audit.main_ssm_blocks == 3 && audit.main_full_attn_blocks == 1,
             "hybrid SSM/Full-Attn block split mismatch");
     require(audit.mmproj_config.projector_type == "drama3_gen", "mmproj projector_type mismatch");
+    require(audit.mmproj_config.code_block_count == 13, "mmproj code_block_count mismatch");
     require(audit.mmproj_config.num_codebooks == 10, "mmproj num_codebooks mismatch");
+    require(audit.mmproj_config.wav_tfm_block_count == 2, "mmproj wav_tfm_block_count mismatch");
+    require(audit.mmproj_config.wav_up_block_count == 2, "mmproj wav_up_block_count mismatch");
     require(audit.mmproj_config.wav_dac_block_count == 4, "mmproj wav_dac_block_count mismatch");
     require(audit.main_dtype_counts.count("Q4_K") > 0u &&
                 audit.main_dtype_counts.count("Q8_0") > 0u &&
@@ -594,33 +998,152 @@ void test_inspect_fail_closed_and_json() {
             "audit JSON missing license policy");
   }
 
-  // Fail-closed: wrong architecture
-  write_bytes_file(bad_p, build_mini_main_gguf("llama"));
-  require_throws([&] { (void)Drama3Engine::inspect_checkpoints(bad_p, mmproj_p); },
-                 "wrong general.architecture");
+  // Fallback compatibility when only legacy clip.gen.audio.code.block_count is present.
+  {
+    MmprojBuildOpts legacy_key;
+    legacy_key.use_legacy_code_block_key = true;
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(legacy_key));
+    const Drama3CheckpointAudit audit = Drama3Engine::inspect_checkpoints(main_p, bad_p);
+    require(audit.valid && audit.mmproj_config.code_block_count == 13,
+            "legacy clip.gen.audio.code.block_count fallback failed");
+  }
 
-  // Fail-closed: missing required SSM tensor
-  write_bytes_file(bad_p, build_mini_main_gguf("qwen35moe", 256u, "blk.0.ssm_out.weight"));
-  require_throws([&] { (void)Drama3Engine::inspect_checkpoints(bad_p, mmproj_p); },
-                 "missing blk.0.ssm_out.weight");
+  // Blocker #5 negative test: deleting a.gen.wav.tfm.blk.1.ln1.weight MUST fail closed.
+  {
+    MmprojBuildOpts missing_tfm1_ln1;
+    missing_tfm1_ln1.omit_tensor = "a.gen.wav.tfm.blk.1.ln1.weight";
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(missing_tfm1_ln1));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
+                   "missing a.gen.wav.tfm.blk.1.ln1.weight");
+  }
 
-  // Fail-closed: wrong mmproj projector_type
-  write_bytes_file(bad_p, build_mini_mmproj_gguf("other_proj"));
-  require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
-                 "wrong clip.gen.audio.projector_type");
+  // Deleting a.gen.wav.up.blk.1.conv.weight MUST fail closed.
+  {
+    MmprojBuildOpts missing_up1;
+    missing_up1.omit_tensor = "a.gen.wav.up.blk.1.conv.weight";
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(missing_up1));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
+                   "missing a.gen.wav.up.blk.1.conv.weight");
+  }
 
-  // Fail-closed: missing DAC post_conv tensor
-  write_bytes_file(bad_p, build_mini_mmproj_gguf("drama3_gen", 256u, "a.gen.wav.dac.post_conv.weight"));
-  require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
-                 "missing a.gen.wav.dac.post_conv.weight");
+  // Deleting a.gen.wav.dac.blk.2.res.1.conv1.weight MUST fail closed.
+  {
+    MmprojBuildOpts missing_dac_res;
+    missing_dac_res.omit_tensor = "a.gen.wav.dac.blk.2.res.1.conv1.weight";
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(missing_dac_res));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
+                   "missing a.gen.wav.dac.blk.2.res.1.conv1.weight");
+  }
 
-  // Fail-closed: main.embedding_length != mmproj.code_hidden_size
-  write_bytes_file(bad_p, build_mini_mmproj_gguf("drama3_gen", 128u));
-  require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
-                 "cross-checkpoint hidden_size mismatch");
+  // Standard key clip.gen.audio.block_count mismatch MUST fail closed.
+  {
+    MmprojBuildOpts bad_code_meta;
+    bad_code_meta.code_blocks = 12u;
+    bad_code_meta.meta_code_blocks = 13u;
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(bad_code_meta));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
+                   "clip.gen.audio.block_count mismatch");
+  }
 
-  // Windows-safe cleanup: all mmap views already closed at scope exit.
+  // Wrong architecture, missing SSM tensor, wrong projector_type, missing post_conv, dim mismatch.
+  {
+    MainBuildOpts bad_arch;
+    bad_arch.arch = "llama";
+    write_bytes_file(bad_p, build_mini_main_gguf(bad_arch));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(bad_p, mmproj_p); },
+                   "wrong general.architecture");
+  }
+  {
+    MainBuildOpts missing_ssm;
+    missing_ssm.omit_tensor = "blk.0.ssm_out.weight";
+    write_bytes_file(bad_p, build_mini_main_gguf(missing_ssm));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(bad_p, mmproj_p); },
+                   "missing blk.0.ssm_out.weight");
+  }
+  {
+    MmprojBuildOpts bad_proj;
+    bad_proj.proj_type = "other_proj";
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(bad_proj));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
+                   "wrong clip.gen.audio.projector_type");
+  }
+  {
+    MmprojBuildOpts missing_post;
+    missing_post.omit_tensor = "a.gen.wav.dac.post_conv.weight";
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(missing_post));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
+                   "missing a.gen.wav.dac.post_conv.weight");
+  }
+  {
+    MmprojBuildOpts bad_dim;
+    bad_dim.code_hidden = 128u;
+    write_bytes_file(bad_p, build_mini_mmproj_gguf(bad_dim));
+    require_throws([&] { (void)Drama3Engine::inspect_checkpoints(main_p, bad_p); },
+                   "cross-checkpoint hidden_size mismatch");
+  }
+
   std::filesystem::remove(bad_p);
+  std::filesystem::remove(mmproj_p);
+  std::filesystem::remove(main_p);
+}
+
+// Blocker #6: reject output paths colliding with model, mmproj, or @prompt_file without truncating.
+void test_reject_output_overwriting_inputs() {
+  const auto tmp_dir = std::filesystem::temp_directory_path();
+  const auto main_p = tmp_dir / "tela_test_drama3_ow_main.gguf";
+  const auto mmproj_p = tmp_dir / "tela_test_drama3_ow_mmproj.gguf";
+  const auto prompt_p = tmp_dir / "tela_test_drama3_ow_prompt.txt";
+  const auto prompt_link_p = tmp_dir / "tela_test_drama3_ow_prompt_link.txt";
+
+  const std::vector<std::byte> main_bytes = build_mini_main_gguf();
+  const std::vector<std::byte> mmproj_bytes = build_mini_mmproj_gguf();
+  write_bytes_file(main_p, main_bytes);
+  write_bytes_file(mmproj_p, mmproj_bytes);
+
+  const std::string prompt_contents = "hello drama world\n";
+  {
+    std::ofstream pf(prompt_p, std::ios::binary);
+    require(static_cast<bool>(pf), "cannot write temp prompt file");
+    pf.write(prompt_contents.data(), static_cast<std::streamsize>(prompt_contents.size()));
+    pf.close();
+  }
+
+  std::error_code sym_ec;
+  std::filesystem::remove(prompt_link_p, sym_ec);
+  std::filesystem::create_symlink(prompt_p, prompt_link_p, sym_ec);
+  const bool have_symlink = !sym_ec;
+
+  {
+    Drama3Engine engine(main_p, mmproj_p);
+    Drama3SynthOptions opts;
+    opts.max_frames = 2;
+
+    require_throws([&] { (void)engine.synthesize_wav("hello", main_p, opts); },
+                   "output colliding with main checkpoint");
+    require_throws([&] { (void)engine.synthesize_wav("hello", mmproj_p, opts); },
+                   "output colliding with mmproj checkpoint");
+
+    require_throws([&] {
+      reject_output_overwriting_inputs(prompt_p, {main_p, mmproj_p, prompt_p});
+    }, "output colliding with @prompt_file");
+
+    if (have_symlink) {
+      require_throws([&] {
+        reject_output_overwriting_inputs(prompt_link_p, {main_p, mmproj_p, prompt_p});
+      }, "output symlink colliding with @prompt_file");
+    }
+  }
+
+  // Verify none of the input files were truncated or modified.
+  require(std::filesystem::file_size(main_p) == main_bytes.size(), "main checkpoint size altered");
+  require(std::filesystem::file_size(mmproj_p) == mmproj_bytes.size(),
+          "mmproj checkpoint size altered");
+  const std::vector<char> prompt_after = read_all_and_close(prompt_p);
+  require(std::string(prompt_after.begin(), prompt_after.end()) == prompt_contents,
+          "prompt file contents altered");
+
+  if (have_symlink) std::filesystem::remove(prompt_link_p, sym_ec);
+  std::filesystem::remove(prompt_p);
   std::filesystem::remove(mmproj_p);
   std::filesystem::remove(main_p);
 }
@@ -645,39 +1168,28 @@ void test_e2e_synthesize_wav_and_windows_safe_cleanup() {
     Drama3SynthOptions opts;
     opts.seed = 529;
     opts.max_frames = 3;
+    opts.min_frames = 3;
     opts.temperature = 0.75f;
     opts.top_p = 0.9f;
     opts.top_k = 16;
 
-    // Empty prompt must fail closed.
     require_throws([&] { (void)engine.synthesize_wav("", wav1_p, opts); }, "empty prompt");
 
     const Drama3SynthResult r1 = engine.synthesize_wav("hello drama world", wav1_p, opts);
     require(r1.sample_rate_hz == 44100, "expected 44.1 kHz sample rate");
     require(r1.channels == 1, "expected mono WAV output");
     require(r1.frames_generated == 3, "expected 3 acoustic frames");
-    // 2x ConvNeXt upsample (2*2=4) * 4-stage DAC (8*8*4*2=512) => 2048 samples/frame => 6144 samples.
     require(r1.pcm_samples == 3u * 4u * 512u,
             "expected exact 3 * 2048 = 6144 PCM samples, got " + std::to_string(r1.pcm_samples));
     require(std::isfinite(r1.rms_level) && r1.rms_level > 1e-4,
             "synthesized WAV must be non-silent");
 
-    // Deterministic replay with same seed & prompt must produce byte-identical WAV.
     const Drama3SynthResult r2 = engine.synthesize_wav("hello drama world", wav2_p, opts);
     require(r2.pcm_samples == r1.pcm_samples, "replay sample count mismatch");
 
-    // Verify RIFF/WAVE PCM16 header and close ifstream BEFORE remove() (Windows-safe).
-    auto read_all_and_close = [](const std::filesystem::path& p) {
-      std::ifstream in(p, std::ios::binary);
-      require(static_cast<bool>(in), "cannot open WAV for verification: " + p.string());
-      std::vector<char> data((std::istreambuf_iterator<char>(in)),
-                             std::istreambuf_iterator<char>());
-      in.close();
-      return data;
-    };
     wav1_bytes = read_all_and_close(wav1_p);
     wav2_bytes = read_all_and_close(wav2_p);
-  }  // Drama3Engine destroyed here: unmaps main_p and mmproj_p before Windows file removal!
+  }
 
   require(wav1_bytes.size() == 44u + 6144u * 2u, "WAV byte length mismatch");
   require(std::memcmp(wav1_bytes.data(), "RIFF", 4) == 0 &&
@@ -698,7 +1210,6 @@ void test_e2e_synthesize_wav_and_windows_safe_cleanup() {
           "WAV format must be PCM16 mono 44100 Hz");
   require(wav1_bytes == wav2_bytes, "deterministic synthesis WAV mismatch on identical seed");
 
-  // Windows-safe temp file cleanup: all handles and mmaps closed prior to remove().
   require(std::filesystem::remove(wav1_p), "failed to remove temp wav1");
   require(std::filesystem::remove(wav2_p), "failed to remove temp wav2");
   require(std::filesystem::remove(mmproj_p), "failed to remove temp mmproj");
@@ -710,9 +1221,14 @@ void test_e2e_synthesize_wav_and_windows_safe_cleanup() {
 int main() {
   try {
     test_q8_0_bf16_f16_q4k_matvec_oracles();
+    test_bpe_tokenizer_large_vocab_and_template();
+    test_ssm_a_decay_coefficient_oracle();
+    test_frame_generation_eos_feedback_and_4plus9_tower();
+    test_causal_dac_left_padding_and_right_crop();
     test_inspect_fail_closed_and_json();
+    test_reject_output_overwriting_inputs();
     test_e2e_synthesize_wav_and_windows_safe_cleanup();
-    std::printf("test_drama3_e2e_gguf: ALL 3 SUITES PASSED\n");
+    std::printf("test_drama3_e2e_gguf: ALL 8 SUITES PASSED\n");
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "test_drama3_e2e_gguf FAILED: %s\n", ex.what());

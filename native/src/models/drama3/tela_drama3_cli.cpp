@@ -9,6 +9,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -22,14 +23,16 @@ void print_usage(const char* prog) {
       << "\nPolicy: strict text-only TTS per fish-audio-community-license (no voice cloning).\n";
 }
 
-std::string load_prompt_arg(const std::string& arg) {
+std::string load_prompt_arg(const std::string& arg, std::filesystem::path* out_prompt_file) {
   if (arg.empty()) {
     throw std::invalid_argument("--prompt must not be empty");
   }
   if (arg[0] != '@') {
+    if (out_prompt_file) out_prompt_file->clear();
     return arg;
   }
   const std::filesystem::path p(arg.substr(1));
+  if (out_prompt_file) *out_prompt_file = p;
   std::ifstream in(p, std::ios::binary);
   if (!in) {
     throw std::runtime_error("cannot open prompt file: " + p.string());
@@ -114,14 +117,21 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("synthesis requires both --prompt and -o <out.wav>");
     }
 
-    const std::string prompt = load_prompt_arg(prompt_raw);
+    std::filesystem::path prompt_file_path;
+    const std::string prompt = load_prompt_arg(prompt_raw, &prompt_file_path);
+    std::vector<std::filesystem::path> protected_inputs = {model_path, mmproj_path};
+    if (!prompt_file_path.empty()) {
+      protected_inputs.push_back(prompt_file_path);
+    }
+    h3::drama3::reject_output_overwriting_inputs(out_wav_path, protected_inputs);
+
     h3::drama3::Drama3Engine engine(model_path, mmproj_path);
     const auto res = engine.synthesize_wav(prompt, out_wav_path, opts);
     std::printf(
-        "tela_drama3_cli: wrote %s (sample_rate=%d Hz, channels=%d, frames=%d, samples=%zu, "
-        "prompt_tokens=%d, rms=%.6f)\n",
+        "tela_drama3_cli: wrote %s (sample_rate=%d Hz, channels=%d, frames=%d, eos=%s, "
+        "samples=%zu, prompt_tokens=%d, rms=%.6f)\n",
         res.out_wav_path.c_str(), res.sample_rate_hz, res.channels, res.frames_generated,
-        res.pcm_samples, res.prompt_tokens, res.rms_level);
+        res.stopped_by_eos ? "true" : "false", res.pcm_samples, res.prompt_tokens, res.rms_level);
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "tela_drama3_cli ERROR: %s\n", ex.what());
