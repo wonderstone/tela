@@ -186,6 +186,7 @@ class BinaryReader {
         }
         mv.array_elem_type = elem_type;
         mv.array_count = count;
+        mv.array_data_offset_bytes = pos();
         for (std::uint64_t i = 0; i < count; ++i) {
           skip_value(elem_type, 1);
         }
@@ -200,13 +201,6 @@ class BinaryReader {
   std::size_t size_;
   std::size_t pos_ = 0;
 };
-
-void dequant_q8_0_block_fp32(const BlockQ8_0& block, float* dst) noexcept {
-  const float d = fp16_to_fp32(block.d);
-  for (int i = 0; i < k_qk8_0; ++i) {
-    dst[i] = d * static_cast<float>(block.qs[i]);
-  }
-}
 
 void dequant_q5_k_block_fp32(const BlockQ5K& block, float* dst) noexcept {
   const float d = fp16_to_fp32(block.d);
@@ -514,6 +508,46 @@ float bf16_to_fp32(std::uint16_t bits) noexcept {
   return out;
 }
 
+std::uint16_t fp32_to_bf16(float value) noexcept {
+  std::uint32_t x = 0;
+  std::memcpy(&x, &value, sizeof(x));
+  if ((x & 0x7FFFFFFFu) > 0x7F800000u) {
+    return static_cast<std::uint16_t>((x >> 16) | 0x0040u);
+  }
+  const std::uint32_t rounding_bias = 0x00007FFFu + ((x >> 16) & 1u);
+  return static_cast<std::uint16_t>((x + rounding_bias) >> 16);
+}
+
+void dequant_q8_0_block_fp32(const BlockQ8_0& block, float* dst) noexcept {
+  const float d = fp16_to_fp32(block.d);
+  for (int i = 0; i < k_qk8_0; ++i) {
+    dst[i] = d * static_cast<float>(block.qs[i]);
+  }
+}
+
+void dequant_q8_0_block_fp16(const BlockQ8_0& block, std::uint16_t* dst) noexcept {
+  const float d = fp16_to_fp32(block.d);
+  for (int i = 0; i < k_qk8_0; ++i) {
+    dst[i] = fp32_to_fp16(d * static_cast<float>(block.qs[i]));
+  }
+}
+
+void dequant_q8_0_to_fp32(const BlockQ8_0* blocks, std::size_t num_blocks, float* dst) {
+  if (num_blocks == 0) return;
+  if (!blocks || !dst) throw std::invalid_argument("drama3 gguf: null pointer in dequant_q8_0_to_fp32");
+  for (std::size_t b = 0; b < num_blocks; ++b) {
+    dequant_q8_0_block_fp32(blocks[b], dst + b * k_qk8_0);
+  }
+}
+
+void dequant_q8_0_to_fp16(const BlockQ8_0* blocks, std::size_t num_blocks, std::uint16_t* dst) {
+  if (num_blocks == 0) return;
+  if (!blocks || !dst) throw std::invalid_argument("drama3 gguf: null pointer in dequant_q8_0_to_fp16");
+  for (std::size_t b = 0; b < num_blocks; ++b) {
+    dequant_q8_0_block_fp16(blocks[b], dst + b * k_qk8_0);
+  }
+}
+
 void unpack_scale_min_k4(int sub_block, const std::uint8_t scales[k_q4_k_scales_bytes],
                          std::uint8_t& out_scale, std::uint8_t& out_min) noexcept {
   if (sub_block < 4) {
@@ -744,6 +778,36 @@ void dequant_to_fp16(TensorType type, const std::byte* src, std::size_t numel, s
   }
 }
 
+void matvec_q8_0_fp32(const BlockQ8_0* weights, const float* x, float* y, int rows, int cols) {
+  if (rows <= 0 || cols <= 0) {
+    throw std::invalid_argument("drama3 gguf: matvec_q8_0_fp32 requires positive rows and cols");
+  }
+  if (cols % k_qk8_0 != 0) {
+    throw std::invalid_argument("drama3 gguf: matvec_q8_0_fp32 requires cols divisible by 32");
+  }
+  if (!weights || !x || !y) {
+    throw std::invalid_argument("drama3 gguf: null pointer in matvec_q8_0_fp32");
+  }
+
+  const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_qk8_0);
+  for (int r = 0; r < rows; ++r) {
+    const BlockQ8_0* row_blocks = weights + static_cast<std::size_t>(r) * blocks_per_row;
+    float acc = 0.0f;
+    for (std::size_t b = 0; b < blocks_per_row; ++b) {
+      BlockQ8_0 blk{};
+      std::memcpy(&blk, row_blocks + b, sizeof(BlockQ8_0));
+      const float d = fp16_to_fp32(blk.d);
+      const float* xb = x + b * k_qk8_0;
+      float block_dot = 0.0f;
+      for (int i = 0; i < k_qk8_0; ++i) {
+        block_dot += static_cast<float>(blk.qs[i]) * xb[i];
+      }
+      acc += d * block_dot;
+    }
+    y[r] = acc;
+  }
+}
+
 void matvec_q4_k_fp32(const BlockQ4K* weights, const float* x, float* y, int rows, int cols) {
   if (rows <= 0 || cols <= 0) {
     throw std::invalid_argument("drama3 gguf: matvec_q4_k_fp32 requires positive rows and cols");
@@ -761,7 +825,9 @@ void matvec_q4_k_fp32(const BlockQ4K* weights, const float* x, float* y, int row
     const BlockQ4K* row_blocks = weights + static_cast<std::size_t>(r) * blocks_per_row;
     float acc = 0.0f;
     for (std::size_t b = 0; b < blocks_per_row; ++b) {
-      dequant_q4_k_block_fp32(row_blocks[b], w_block);
+      BlockQ4K blk{};
+      std::memcpy(&blk, row_blocks + b, sizeof(BlockQ4K));
+      dequant_q4_k_block_fp32(blk, w_block);
       const float* xb = x + b * k_qk_k;
       for (int i = 0; i < k_qk_k; ++i) {
         acc += w_block[i] * xb[i];
@@ -769,6 +835,107 @@ void matvec_q4_k_fp32(const BlockQ4K* weights, const float* x, float* y, int row
     }
     y[r] = acc;
   }
+}
+
+void matvec_tensor_fp32(TensorType type, const std::byte* weights, const float* x, float* y,
+                        int rows, int cols) {
+  if (rows <= 0 || cols <= 0) {
+    throw std::invalid_argument("drama3 gguf: matvec_tensor_fp32 requires positive rows and cols");
+  }
+  if (!weights || !x || !y) {
+    throw std::invalid_argument("drama3 gguf: null pointer in matvec_tensor_fp32");
+  }
+
+  switch (type) {
+    case TensorType::f32: {
+      for (int r = 0; r < rows; ++r) {
+        const std::byte* row = weights + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) * sizeof(float);
+        float acc = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+          float w = 0.0f;
+          std::memcpy(&w, row + static_cast<std::size_t>(c) * sizeof(float), sizeof(float));
+          acc += w * x[c];
+        }
+        y[r] = acc;
+      }
+      return;
+    }
+    case TensorType::f16: {
+      for (int r = 0; r < rows; ++r) {
+        const std::byte* row = weights + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) * 2u;
+        float acc = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+          std::uint16_t bits = 0;
+          std::memcpy(&bits, row + static_cast<std::size_t>(c) * 2u, 2u);
+          acc += fp16_to_fp32(bits) * x[c];
+        }
+        y[r] = acc;
+      }
+      return;
+    }
+    case TensorType::bf16: {
+      for (int r = 0; r < rows; ++r) {
+        const std::byte* row = weights + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) * 2u;
+        float acc = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+          std::uint16_t bits = 0;
+          std::memcpy(&bits, row + static_cast<std::size_t>(c) * 2u, 2u);
+          acc += bf16_to_fp32(bits) * x[c];
+        }
+        y[r] = acc;
+      }
+      return;
+    }
+    case TensorType::q8_0: {
+      matvec_q8_0_fp32(reinterpret_cast<const BlockQ8_0*>(weights), x, y, rows, cols);
+      return;
+    }
+    case TensorType::q4_k: {
+      matvec_q4_k_fp32(reinterpret_cast<const BlockQ4K*>(weights), x, y, rows, cols);
+      return;
+    }
+    case TensorType::q5_k: {
+      if (cols % k_qk_k != 0) {
+        throw std::invalid_argument("drama3 gguf: matvec_tensor_fp32 Q5_K requires cols divisible by 256");
+      }
+      const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_qk_k);
+      float w_block[k_qk_k];
+      for (int r = 0; r < rows; ++r) {
+        const std::byte* row = weights + static_cast<std::size_t>(r) * blocks_per_row * sizeof(BlockQ5K);
+        float acc = 0.0f;
+        for (std::size_t b = 0; b < blocks_per_row; ++b) {
+          BlockQ5K blk{};
+          std::memcpy(&blk, row + b * sizeof(BlockQ5K), sizeof(BlockQ5K));
+          dequant_q5_k_block_fp32(blk, w_block);
+          const float* xb = x + b * k_qk_k;
+          for (int i = 0; i < k_qk_k; ++i) acc += w_block[i] * xb[i];
+        }
+        y[r] = acc;
+      }
+      return;
+    }
+    case TensorType::q6_k: {
+      if (cols % k_qk_k != 0) {
+        throw std::invalid_argument("drama3 gguf: matvec_tensor_fp32 Q6_K requires cols divisible by 256");
+      }
+      const std::size_t blocks_per_row = static_cast<std::size_t>(cols / k_qk_k);
+      float w_block[k_qk_k];
+      for (int r = 0; r < rows; ++r) {
+        const std::byte* row = weights + static_cast<std::size_t>(r) * blocks_per_row * sizeof(BlockQ6K);
+        float acc = 0.0f;
+        for (std::size_t b = 0; b < blocks_per_row; ++b) {
+          BlockQ6K blk{};
+          std::memcpy(&blk, row + b * sizeof(BlockQ6K), sizeof(BlockQ6K));
+          dequant_q6_k_block_fp32(blk, w_block);
+          const float* xb = x + b * k_qk_k;
+          for (int i = 0; i < k_qk_k; ++i) acc += w_block[i] * xb[i];
+        }
+        y[r] = acc;
+      }
+      return;
+    }
+  }
+  throw std::runtime_error("drama3 gguf: unsupported tensor type in matvec_tensor_fp32");
 }
 
 Drama3WeightStore::Drama3WeightStore(const std::filesystem::path& path) : mapped_file_(path) {
@@ -981,6 +1148,25 @@ std::optional<bool> Drama3WeightStore::metadata_bool(std::string_view key) const
   return mv->bool_val;
 }
 
+std::optional<std::vector<std::string>> Drama3WeightStore::metadata_string_array(
+    std::string_view key) const {
+  const MetadataValue* mv = find_metadata(key);
+  if (!mv || mv->type != MetadataType::array || mv->array_elem_type != MetadataType::string) {
+    return std::nullopt;
+  }
+  if (!buffer_data_ || mv->array_data_offset_bytes > buffer_size_bytes_) {
+    throw std::runtime_error("drama3 gguf: string array offset out of buffer bounds");
+  }
+  BinaryReader r(buffer_data_ + mv->array_data_offset_bytes,
+                 buffer_size_bytes_ - mv->array_data_offset_bytes);
+  std::vector<std::string> out;
+  out.reserve(static_cast<std::size_t>(mv->array_count));
+  for (std::uint64_t i = 0; i < mv->array_count; ++i) {
+    out.push_back(r.read_string());
+  }
+  return out;
+}
+
 const TensorDesc* Drama3WeightStore::find_tensor(std::string_view name) const noexcept {
   const auto it = tensor_index_.find(std::string(name));
   return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
@@ -1034,6 +1220,33 @@ void Drama3WeightStore::read_tensor_fp32(std::string_view name, float* dst, std:
     throw std::invalid_argument("drama3 gguf: destination element count mismatch for '" + desc.name + "'");
   }
   dequant_to_fp32(desc.type, desc.data, dst_elems, dst);
+}
+
+void Drama3WeightStore::read_tensor_row_fp32(std::string_view name, std::int64_t row_index,
+                                             float* dst, std::size_t dst_elems) const {
+  const TensorDesc& desc = require_tensor(name);
+  verify_owned_tensor(desc);
+  if (desc.shape.size() < 2u) {
+    throw std::invalid_argument("drama3 gguf: read_tensor_row_fp32 requires rank >= 2 for '" + desc.name + "'");
+  }
+  const std::int64_t cols = desc.ggml_dims[0];
+  std::uint64_t total_rows = 1u;
+  for (std::size_t i = 1; i < desc.ggml_dims.size(); ++i) {
+    total_rows = checked_mul_u64(total_rows, static_cast<std::uint64_t>(desc.ggml_dims[i]), "tensor rows");
+  }
+  if (row_index < 0 || static_cast<std::uint64_t>(row_index) >= total_rows) {
+    throw std::out_of_range("drama3 gguf: row_index out of range for '" + desc.name + "'");
+  }
+  if (static_cast<std::uint64_t>(cols) != dst_elems) {
+    throw std::invalid_argument("drama3 gguf: row width mismatch for '" + desc.name + "'");
+  }
+  const std::size_t row_bytes = compute_tensor_bytes(desc.type, {cols});
+  const std::uint64_t byte_off =
+      checked_mul_u64(static_cast<std::uint64_t>(row_index), static_cast<std::uint64_t>(row_bytes), "row byte offset");
+  if (byte_off > desc.size_bytes || row_bytes > desc.size_bytes - static_cast<std::size_t>(byte_off)) {
+    throw std::runtime_error("drama3 gguf: row slice exceeds tensor bounds for '" + desc.name + "'");
+  }
+  dequant_to_fp32(desc.type, desc.data + static_cast<std::size_t>(byte_off), dst_elems, dst);
 }
 
 std::vector<std::uint16_t> Drama3WeightStore::read_tensor_fp16(std::string_view name) const {

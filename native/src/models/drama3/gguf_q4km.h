@@ -105,6 +105,7 @@ struct MetadataValue {
   bool bool_val = false;
   MetadataType array_elem_type = MetadataType::uint8;
   std::uint64_t array_count = 0;
+  std::size_t array_data_offset_bytes = 0;
 };
 
 struct TensorDesc {
@@ -165,6 +166,7 @@ std::size_t compute_tensor_bytes(TensorType type, const std::vector<std::int64_t
 float fp16_to_fp32(std::uint16_t bits) noexcept;
 std::uint16_t fp32_to_fp16(float value) noexcept;
 float bf16_to_fp32(std::uint16_t bits) noexcept;
+std::uint16_t fp32_to_bf16(float value) noexcept;
 
 // Q4_K 6-bit scale/min packing and unpacking (sub-block index j in [0, 7]).
 void unpack_scale_min_k4(int sub_block, const std::uint8_t scales[k_q4_k_scales_bytes],
@@ -173,6 +175,11 @@ void pack_scales_mins_k4(const std::uint8_t scales[8], const std::uint8_t mins[8
                          std::uint8_t out_packed[k_q4_k_scales_bytes]) noexcept;
 
 // Exact CPU block and tensor dequantizers.
+void dequant_q8_0_block_fp32(const BlockQ8_0& block, float* dst) noexcept;
+void dequant_q8_0_block_fp16(const BlockQ8_0& block, std::uint16_t* dst) noexcept;
+void dequant_q8_0_to_fp32(const BlockQ8_0* blocks, std::size_t num_blocks, float* dst);
+void dequant_q8_0_to_fp16(const BlockQ8_0* blocks, std::size_t num_blocks, std::uint16_t* dst);
+
 void dequant_q4_k_block_fp32(const BlockQ4K& block, float* dst) noexcept;
 void dequant_q4_k_block_fp16(const BlockQ4K& block, std::uint16_t* dst) noexcept;
 void dequant_q4_k_to_fp32(const BlockQ4K* blocks, std::size_t num_blocks, float* dst);
@@ -186,8 +193,11 @@ void dequant_q6_k_to_fp16(const BlockQ6K* blocks, std::size_t num_blocks, std::u
 void dequant_to_fp32(TensorType type, const std::byte* src, std::size_t numel, float* dst);
 void dequant_to_fp16(TensorType type, const std::byte* src, std::size_t numel, std::uint16_t* dst);
 
-// Exact CPU reference Q4_K matrix-vector multiply: y[rows] = W_q4k[rows, cols] * x[cols].
+// Exact CPU reference matrix-vector multiplies: y[rows] = W[rows, cols] * x[cols].
+void matvec_q8_0_fp32(const BlockQ8_0* weights, const float* x, float* y, int rows, int cols);
 void matvec_q4_k_fp32(const BlockQ4K* weights, const float* x, float* y, int rows, int cols);
+void matvec_tensor_fp32(TensorType type, const std::byte* weights, const float* x, float* y,
+                        int rows, int cols);
 
 // Strict bounds-checked GGUF v3 weight store for Fish Audio Drama 3 (consumed by M1 MoE & M3 MTP).
 class Drama3WeightStore {
@@ -212,6 +222,7 @@ class Drama3WeightStore {
   std::optional<std::int64_t> metadata_i64(std::string_view key) const;
   std::optional<double> metadata_f64(std::string_view key) const;
   std::optional<bool> metadata_bool(std::string_view key) const;
+  std::optional<std::vector<std::string>> metadata_string_array(std::string_view key) const;
   const MetadataValue* find_metadata(std::string_view key) const;
 
   const std::vector<TensorDesc>& tensors() const noexcept { return tensors_; }
@@ -221,6 +232,8 @@ class Drama3WeightStore {
   std::vector<float> read_tensor_fp32(std::string_view name) const;
   void read_tensor_fp32(std::string_view name, float* dst, std::size_t dst_elems) const;
   void read_tensor_fp32(const TensorDesc&, float*, std::size_t) const = delete;
+  void read_tensor_row_fp32(std::string_view name, std::int64_t row_index, float* dst,
+                            std::size_t dst_elems) const;
 
   std::vector<std::uint16_t> read_tensor_fp16(std::string_view name) const;
   void read_tensor_fp16(std::string_view name, std::uint16_t* dst, std::size_t dst_elems) const;
@@ -252,11 +265,14 @@ class Drama3WeightStore {
 };
 
 #if defined(__CUDACC__) || defined(TELA_HAS_CUDA)
-// SM86 CUDA dequantization & warp-cooperative Q4_K matvec entrypoints (implemented in gguf_q4km.cu).
+// SM86 CUDA dequantization & warp-cooperative Q8_0 / Q4_K matvec entrypoints (implemented in gguf_q4km.cu).
+void cuda_dequant_q8_0_fp32(const BlockQ8_0* d_blocks, std::size_t num_blocks, float* d_dst, cudaStream_t stream);
 void cuda_dequant_q4_k_fp32(const BlockQ4K* d_blocks, std::size_t num_blocks, float* d_dst, cudaStream_t stream);
 void cuda_dequant_q4_k_fp16(const BlockQ4K* d_blocks, std::size_t num_blocks, __half* d_dst, cudaStream_t stream);
 void cuda_dequant_q6_k_fp32(const BlockQ6K* d_blocks, std::size_t num_blocks, float* d_dst, cudaStream_t stream);
 void cuda_dequant_q6_k_fp16(const BlockQ6K* d_blocks, std::size_t num_blocks, __half* d_dst, cudaStream_t stream);
+void cuda_matvec_q8_0_fp32(const BlockQ8_0* d_weights, const float* d_x, float* d_y, int rows, int cols,
+                           cudaStream_t stream);
 void cuda_matvec_q4_k_fp32(const BlockQ4K* d_weights, const float* d_x, float* d_y, int rows, int cols,
                            cudaStream_t stream);
 #endif

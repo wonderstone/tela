@@ -122,7 +122,7 @@ endif()
 
 # The encoder and decoder models, each one library at the model level that only engine/codecs.cpp calls.
 # Each spec maps target suffix -> folder under src/models/ so test auto-discovery stays unchanged.
-foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "audio_codec:models/audio_codec" "acestep:models/acestep" "music3:models/music3" "yue2:models/yue2" "ltx23:models/ltx23" "steppe:models/steppe" "lms_upscaler:models/lms_upscaler" "qwen21_vae:models/vae/qwen21" "qwen21_dit:models/qwen21" "longcat_vae:models/vae/longcat" "longcat_dit:models/longcat" "qwen3_tts:models/qwen3_tts" "drama3:models/drama3")
+foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models/vae/audio" "audio_codec:models/audio_codec" "acestep:models/acestep" "music3:models/music3" "yue2:models/yue2" "ltx23:models/ltx23" "steppe:models/steppe" "lms_upscaler:models/lms_upscaler" "qwen21_vae:models/vae/qwen21" "qwen21_dit:models/qwen21" "longcat_vae:models/vae/longcat" "longcat_dit:models/longcat" "qwen3_tts:models/qwen3_tts")
   string(REPLACE ":" ";" pair ${spec})
   list(GET pair 0 target)
   list(GET pair 1 folder)
@@ -133,8 +133,28 @@ foreach(spec "text_encoder:models/text" "vae:models/vae/video" "audio_vae:models
     target_link_libraries(h3_engine PUBLIC h3_${target})
   endif()
 endforeach()
-if(TARGET h3_drama3)
+# Fish Audio Drama 3 links only h3_core + CUDA::cudart (not h3_kernels/CUTLASS) so Windows CUDA 12.2 builds cleanly.
+if(EXISTS ${PROJECT_SOURCE_DIR}/src/models/drama3)
+  add_library(h3_drama3 STATIC
+    src/models/drama3/codebook_mtp.cpp
+    src/models/drama3/drama3_e2e.cpp
+    src/models/drama3/drama3_gguf_loader.cpp
+    src/models/drama3/fish_dac.cpp
+    src/models/drama3/fish_dac.cu
+    src/models/drama3/gguf_q4km.cpp
+    src/models/drama3/gguf_q4km.cu
+    src/models/drama3/moe_offload.cpp
+    src/models/drama3/moe_offload.cu
+  )
+  target_link_libraries(h3_drama3 PUBLIC h3_core CUDA::cudart)
+  target_include_directories(h3_drama3 PUBLIC src include)
+  target_include_directories(h3_drama3 SYSTEM PRIVATE third_party)
   target_compile_definitions(h3_drama3 PUBLIC TELA_HAS_CUDA=1 H3_ENABLE_CUDA=1)
+  target_link_libraries(h3_engine PUBLIC h3_drama3)
+
+  add_executable(tela_drama3_cli src/models/drama3/tela_drama3_cli.cpp)
+  target_link_libraries(tela_drama3_cli PRIVATE h3_drama3)
+  target_include_directories(tela_drama3_cli PRIVATE src)
 endif()
 if(TARGET h3_qwen3_tts AND TARGET h3_text_encoder)
   target_link_libraries(h3_qwen3_tts PUBLIC h3_text_encoder)

@@ -35,6 +35,42 @@ __device__ __forceinline__ void d_unpack_scale_min_k4(int sub, const std::uint8_
   }
 }
 
+// One 32-thread warp per 32-element Q8_0 block (SM86 coalesced writes).
+__global__ void dequant_q8_0_kernel(const BlockQ8_0* __restrict__ blocks, std::size_t num_blocks,
+                                    float* __restrict__ dst) {
+  const std::size_t b = static_cast<std::size_t>(blockIdx.x) * 8u + static_cast<std::size_t>(threadIdx.x >> 5);
+  if (b >= num_blocks) return;
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const BlockQ8_0& blk = blocks[b];
+  const float d = d_fp16_bits_to_f32(blk.d);
+  dst[b * k_qk8_0 + static_cast<std::size_t>(lane)] = d * static_cast<float>(blk.qs[lane]);
+}
+
+// SM86 warp-cooperative Q8_0 matvec: 1 warp (32 threads) per output row.
+__global__ void matvec_q8_0_f32_kernel(const BlockQ8_0* __restrict__ weights, const float* __restrict__ x,
+                                       float* __restrict__ y, int rows, int blocks_per_row) {
+  constexpr int k_warps_per_block = 4;
+  const int warp_in_block = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int row = static_cast<int>(blockIdx.x) * k_warps_per_block + warp_in_block;
+  if (row >= rows) return;
+
+  const BlockQ8_0* row_blocks = weights + static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row);
+  float acc = 0.0f;
+  for (int b = 0; b < blocks_per_row; ++b) {
+    const BlockQ8_0& blk = row_blocks[b];
+    const float d = d_fp16_bits_to_f32(blk.d);
+    const float xv = x[static_cast<std::size_t>(b) * k_qk8_0 + static_cast<std::size_t>(lane)];
+    acc = fmaf(d * static_cast<float>(blk.qs[lane]), xv, acc);
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    acc += __shfl_down_sync(0xFFFFFFFFu, acc, offset);
+  }
+  if (lane == 0) {
+    y[row] = acc;
+  }
+}
+
 // One 256-thread block per 256-element Q4_K super-block (SM86 coalesced writes).
 template <typename OutT>
 __global__ void dequant_q4_k_kernel(const BlockQ4K* __restrict__ blocks, std::size_t num_blocks,
@@ -153,6 +189,15 @@ __global__ void matvec_q4_k_f32_kernel(const BlockQ4K* __restrict__ weights, con
 
 }  // namespace
 
+void cuda_dequant_q8_0_fp32(const BlockQ8_0* d_blocks, std::size_t num_blocks, float* d_dst, cudaStream_t stream) {
+  if (num_blocks == 0) return;
+  if (!d_blocks || !d_dst) throw std::invalid_argument("drama3 gguf cuda: null pointer in cuda_dequant_q8_0_fp32");
+  const std::size_t grid = (num_blocks + 7u) / 8u;
+  if (grid > 0x7FFFFFFFu) throw std::invalid_argument("drama3 gguf cuda: num_blocks exceeds gridDim.x");
+  dequant_q8_0_kernel<<<static_cast<unsigned int>(grid), 256, 0, stream>>>(d_blocks, num_blocks, d_dst);
+  check_cuda(cudaGetLastError(), "dequant_q8_0_kernel");
+}
+
 void cuda_dequant_q4_k_fp32(const BlockQ4K* d_blocks, std::size_t num_blocks, float* d_dst, cudaStream_t stream) {
   if (num_blocks == 0) return;
   if (!d_blocks || !d_dst) throw std::invalid_argument("drama3 gguf cuda: null pointer in cuda_dequant_q4_k_fp32");
@@ -183,6 +228,21 @@ void cuda_dequant_q6_k_fp16(const BlockQ6K* d_blocks, std::size_t num_blocks, __
   if (num_blocks > 0x7FFFFFFFu) throw std::invalid_argument("drama3 gguf cuda: num_blocks exceeds gridDim.x");
   dequant_q6_k_kernel<__half><<<static_cast<unsigned int>(num_blocks), k_qk_k, 0, stream>>>(d_blocks, num_blocks, d_dst);
   check_cuda(cudaGetLastError(), "dequant_q6_k_kernel<__half>");
+}
+
+void cuda_matvec_q8_0_fp32(const BlockQ8_0* d_weights, const float* d_x, float* d_y, int rows, int cols,
+                           cudaStream_t stream) {
+  if (rows <= 0 || cols <= 0 || cols % k_qk8_0 != 0) {
+    throw std::invalid_argument("drama3 gguf cuda: invalid rows/cols in cuda_matvec_q8_0_fp32");
+  }
+  if (!d_weights || !d_x || !d_y) {
+    throw std::invalid_argument("drama3 gguf cuda: null pointer in cuda_matvec_q8_0_fp32");
+  }
+  constexpr int k_warps_per_block = 4;
+  constexpr int k_threads = k_warps_per_block * 32;
+  const unsigned int grid = static_cast<unsigned int>((rows + k_warps_per_block - 1) / k_warps_per_block);
+  matvec_q8_0_f32_kernel<<<grid, k_threads, 0, stream>>>(d_weights, d_x, d_y, rows, cols / k_qk8_0);
+  check_cuda(cudaGetLastError(), "matvec_q8_0_f32_kernel");
 }
 
 void cuda_matvec_q4_k_fp32(const BlockQ4K* d_weights, const float* d_x, float* d_y, int rows, int cols,
