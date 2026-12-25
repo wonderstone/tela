@@ -160,8 +160,9 @@ endif()
 if(TARGET h3_diffrhythm2 AND TARGET h3_qwen35 AND TARGET h3_audio_codec)
   target_link_libraries(h3_diffrhythm2 PUBLIC h3_qwen35 h3_audio_codec)  # qwen35 norm/rope/softmax ops, write_audio
 endif()
-if(TARGET h3_songgen AND TARGET h3_audio_codec)
-  target_link_libraries(h3_songgen PUBLIC h3_audio_codec)  # the Stable Audio VAE runs audio_codec::AutoencoderOobleck
+if(TARGET h3_songgen AND TARGET h3_audio_codec AND TARGET h3_text_encoder)
+  target_link_libraries(h3_songgen PUBLIC h3_audio_codec h3_text_encoder)  # Stable Audio VAE + Qwen2 BPE tokenizer
+  target_compile_definitions(h3_songgen PRIVATE H3_ASSETS_DIR="${PROJECT_SOURCE_DIR}/assets")
 endif()
 
 add_library(h3 SHARED $<TARGET_OBJECTS:h3_engine>)  # the C API for servers and other languages

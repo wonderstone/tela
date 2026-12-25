@@ -106,6 +106,10 @@ void write_tokens(const fs::path& file, const lm::Result& result, int frame_rate
 void Pipeline::load(const fs::path& root, const PipelineOptions& options) {
   release();
   lm_.load(root / "lm", options.lm);
+  if (options.load_conditioner) {
+    const fs::path tok_dir = find_tokenizer_dir(root, options.tokenizer_dir);
+    conditioner_.load(root / "lm", tok_dir);
+  }
   if (options.load_vae) vae_.load(root / "vae");
   if (options.load_flow) {
     flow_.load(root / "flow_septoken", options.flow_storage);
@@ -115,6 +119,7 @@ void Pipeline::load(const fs::path& root, const PipelineOptions& options) {
 }
 
 void Pipeline::release() {
+  conditioner_.release();
   lm_.release();
   vae_.release();
   flow_.release();
@@ -148,10 +153,23 @@ SongResult Pipeline::generate(const SongRequest& request) {
   if (!(request.duration_seconds > 0.0) || request.duration_seconds > cfg.max_dur)
     fail("duration must be in (0, " + std::to_string(cfg.max_dur) + "] seconds");
   lm::Request lr;
-  read_conditions(request.conditions, cfg.dim, lr);
   lr.frames = int(std::lround(request.duration_seconds * cfg.frame_rate));
   lr.seed = request.seed;
   lr.sampling = request.sampling.value_or(lm::default_sampling(cfg));
+  if (request.text) {
+    if (!request.conditions.empty()) fail("provide either conditions or text, not both");
+    if (!conditioner_.loaded()) fail("text conditioning needs PipelineOptions::load_conditioner");
+    TextPrompt prompt = *request.text;
+    prompt.bgm_mode = prompt.bgm_mode || request.output == Output::bgm;
+    ConditionRows rows = conditioner_.encode(prompt, lr.sampling.cfg_coef != 1.0);
+    lr.cond_prefix = std::move(rows.cond_prefix);
+    lr.cond_track = std::move(rows.cond_track);
+    lr.uncond_prefix = std::move(rows.uncond_prefix);
+    lr.uncond_track = std::move(rows.uncond_track);
+    lr.banned_mixed = std::move(rows.banned_mixed);
+  } else {
+    read_conditions(request.conditions, cfg.dim, lr);
+  }
   SongResult out;
   out.tokens = lm::generate(lm_, lr);
   out.stage_reached = "tokens";

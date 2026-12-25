@@ -266,6 +266,16 @@ def convert_lm(ckpt_dir: Path, out: Path, dtype: str, manifest: dict, inspect_on
     head_rows = int(mapped["primary.head"].shape[0])
     in_rows = int(mapped["embed.mixed"].shape[0])
 
+    cond_yaml = cfg_yaml.get("conditioners", {}) or {}
+    cond_max_len = {}
+    for cname, mkey in (("description", "QwTokenizer"), ("type_info", "QwTextTokenizer")):
+        val = ((cond_yaml.get(cname) or {}).get(mkey) or {}).get("max_len")
+        if isinstance(val, int) and val > 0:
+            cond_max_len[cname] = val
+    prompt_len_val = float(literal(cfg_yaml, "prompt_len", 10, prov, "root"))
+    frame_rate_val = int(literal(cfg_yaml, "audio_tokenizer_frame_rate", 25, prov, "root"))
+    cond_max_len["prompt_audio"] = int(round(prompt_len_val * frame_rate_val)) + 2
+
     config = {
         "format": LM_FORMAT,
         "source": {"checkpoint": str(model_path), "config": str(cfg_path)},
@@ -299,11 +309,12 @@ def convert_lm(ckpt_dir: Path, out: Path, dtype: str, manifest: dict, inspect_on
         "sampling": {"temperature": 0.9, "top_k": 50, "top_p": 0.0, "record_window": 50, "repetition_penalty": 1.1,
                      "residual_top_k": 1},
         "eos": "per_codebook",
-        "frame_rate": int(literal(cfg_yaml, "audio_tokenizer_frame_rate", 25, prov, "root")),
+        "frame_rate": frame_rate_val,
         "sample_rate": int(literal(cfg_yaml, "sample_rate", 48000, prov, "root")),
         "max_dur": float(literal(cfg_yaml, "max_dur", 150, prov, "root")),
-        "prompt_len": float(literal(cfg_yaml, "prompt_len", 10, prov, "root")),
+        "prompt_len": prompt_len_val,
         "conditioners": sorted({n.split(".")[1] for n in mapped if n.startswith("cond.")}),
+        "conditioner_max_len": cond_max_len,
         "provenance": prov,
         "verified": "R2: release source (lm_levo.py, levo.py, conditioners.py, pattern.py, codeclm.py, generate.py) "
                     "and the checkpoint inventory",

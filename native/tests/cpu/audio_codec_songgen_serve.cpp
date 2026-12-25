@@ -88,25 +88,63 @@ void check_parse(const fs::path& tmp) {
   random_seed["seed"] = -1;
   sg::parse_request(random_seed, lim);
 
-  // No Python frontend: raw text never reaches the model, with or without a conditions file.
-  json lyrics_only = {{"lyrics", "[verse]\nhello"}, {"description", "female, pop"},
-                      {"output_path", (tmp / "x.wav").string()}};
-  expect_reject(lyrics_only, lim, "no", "lyrics without conditions");
-  expect_reject(lyrics_only, lim, "Python frontend", "lyrics without conditions names the frontend");
-  json desc_only = {{"description", "pop"}, {"response_format", "base64"}};
-  expect_reject(desc_only, lim, "none is attached", "description alone");
+  // Natural-language text requests: style/caption/description, optional lyrics, instrumental, duration_s, output_mode.
+  json text_req = {{"style", "upbeat synthpop, female vocal, 120 bpm"},
+                   {"lyrics", "[intro-short] ; [verse] hello world ; [outro-short]"},
+                   {"duration_s", 20.0},
+                   {"output_mode", "mixed"},
+                   {"steps", 12},
+                   {"seed", 42},
+                   {"output_path", (tmp / "text.wav").string()}};
+  const sg::Request tr = sg::parse_request(text_req, lim);
+  check::require(tr.source == sg::Source::text && tr.style == "upbeat synthpop, female vocal, 120 bpm" &&
+                     tr.lyrics == "[intro-short] ; [verse] hello world ; [outro-short]" && !tr.instrumental &&
+                     tr.frames == 500 && tr.steps == 12 && tr.seed == 42 && tr.mode == sg::Mode::mixed,
+                 "natural-language text request");
+
+  json inst_req = {{"caption", "warm ambient piano, soft strings"},
+                   {"instrumental", true},
+                   {"duration_s", 15.0},
+                   {"response_format", "base64"}};
+  const sg::Request ir = sg::parse_request(inst_req, lim);
+  check::require(ir.source == sg::Source::text && ir.style == "warm ambient piano, soft strings" && ir.lyrics.empty() &&
+                     ir.instrumental && ir.frames == 375 && ir.mode == sg::Mode::mixed && ir.base64,
+                 "instrumental caption request");
+
+  // Missing tokenizer fails closed with explicit error instead of synthesizing fake codes.
+  sg::Limits no_tok = lim;
+  no_tok.text_frontend_ready = false;
+  no_tok.text_frontend_error = "missing vocab.json + merges.txt or tokenizer.json";
+  expect_reject(text_req, no_tok, "vocab.json", "text rejected when tokenizer missing");
+
+  // Contradictions and unsupported prompt-audio fail closed.
+  json inst_with_lyrics = inst_req;
+  inst_with_lyrics["lyrics"] = "[verse] singing";
+  expect_reject(inst_with_lyrics, lim, "'instrumental': true cannot be combined with non-empty", "instrumental + lyrics");
+  json bgm_with_lyrics = {{"style", "cinematic strings"},
+                          {"lyrics", "[verse] singing"},
+                          {"output_mode", "bgm"},
+                          {"response_format", "base64"}};
+  expect_reject(bgm_with_lyrics, lim, "\"bgm\" cannot be combined with non-empty", "bgm + lyrics");
+  json inst_vocal = inst_req;
+  inst_vocal["output_mode"] = "vocal";
+  expect_reject(inst_vocal, lim, "output_mode", "instrumental + vocal mode");
+  json blank_text = {{"style", "   "}, {"response_format", "base64"}};
+  expect_reject(blank_text, lim, "non-empty", "blank style");
+  json dup_style = {{"style", "pop"}, {"caption", "rock"}, {"response_format", "base64"}};
+  expect_reject(dup_style, lim, "not both", "duplicate style aliases");
   json lyrics_and_cond = cond_body(tmp);
   lyrics_and_cond["lyrics"] = "[verse] hi";
-  expect_reject(lyrics_and_cond, lim, "'lyrics' needs the SongGeneration Python frontend", "lyrics + conditions");
+  expect_reject(lyrics_and_cond, lim, "only one source", "lyrics + conditions");
   json prompt_audio = cond_body(tmp);
   prompt_audio["prompt_audio_path"] = (tmp / "ref.wav").string();
-  expect_reject(prompt_audio, lim, "Python frontend", "prompt audio");
+  expect_reject(prompt_audio, lim, "prompt-audio encoder", "prompt audio");
 
-  expect_reject(json{{"output_path", (tmp / "x.wav").string()}}, lim, "is required", "no source");
+  expect_reject(json{{"output_path", (tmp / "x.wav").string()}}, lim, "provide natural-language", "no source");
   json both = cond_body(tmp);
   both["vocal_codes"] = {1, 2};
   both["bgm_codes"] = {1, 2};
-  expect_reject(both, lim, "not both", "conditions and codes");
+  expect_reject(both, lim, "only one source", "conditions and codes");
   json half = codes_body(tmp, 10);
   half.erase("bgm_codes");
   expect_reject(half, lim, "'bgm_codes' is required", "vocal without bgm");

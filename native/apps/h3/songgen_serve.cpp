@@ -1,17 +1,19 @@
-// SongGeneration (LeVo) resident HTTP service (:18700): the LeLM, the Flow1dVAESeparate decoder and the Stable Audio
-// VAE load once (16-bit LM / estimator storage by default) and every /generate runs hot: condition rows -> LeLM tokens
-// -> vocal + bgm codes -> flow latents -> 48 kHz stereo -> one peak ceiling over the outputs -> files / base64.
+// SongGeneration (LeVo) resident HTTP service (:18700): the LeLM, native Qwen2 text conditioner, Flow1dVAESeparate
+// decoder and Stable Audio VAE load once (16-bit LM / estimator storage by default) and every /generate runs hot:
+// text prompt / condition rows -> LeLM tokens -> vocal + bgm codes -> flow latents -> 48 kHz stereo -> peak ceiling.
 // Between songs the LM's K/V caches are freed, so an idle service holds the weights only. /yield frees the GPU for a
 // peer and the next request reloads lazily. Request parsing and the lifecycle live in songgen_service.h.
 #include "songgen_serve.h"
 
 #include "core/check.h"
+#include "h3/songgen_conditioner.h"
 #include "h3/songgen_e2e.h"
 #include "h3/songgen_flow_vae.h"
 #include "h3/songgen_lm.h"
 #include "models/audio_codec/audio_io.h"
 #include "peak_limit.h"
 #include "songgen_service.h"
+#include "songgen_text_frontend.h"
 
 #include <cuda_runtime.h>
 
@@ -67,7 +69,10 @@ std::vector<std::int32_t> codebook_row(const songgen::lm::Result& r, int k) {
 class GpuBackend final : public sg::Backend {
  public:
   GpuBackend(const SonggenServeConfig& cfg, int device, fs::path root)
-      : device_(device), root_(std::move(root)), storage_(songgen::parse_storage(cfg.dtype)) {
+      : device_(device),
+        root_(std::move(root)),
+        storage_(songgen::parse_storage(cfg.dtype)),
+        text_frontend_(root_, cfg.tokenizer_dir.empty() ? fs::path{} : utf8_to_path(cfg.tokenizer_dir)) {
     const songgen::lm::Config lc = songgen::lm::read_config(root_ / "lm");
     const songgen::flow_vae::FlowConfig fc = songgen::flow_vae::read_flow_config(root_ / "flow_septoken");
     if (!fc.has_estimator)
@@ -85,6 +90,12 @@ class GpuBackend final : public sg::Backend {
     options_.flow_storage = storage_;
     options_.lm.capacity =
         int(std::ceil(limits_.max_duration_s * lc.frame_rate)) + lc.max_delay() + 1 + k_prefix_reserve;
+    options_.load_conditioner = false;  // decoupled: text_frontend_ loads independently of legacy GPU models
+    const sg::TextFrontend::Status ts = text_frontend_.status();
+    if (!ts.ready) {
+      std::fprintf(stderr, "[songgen] text frontend unavailable at startup: %s\n", ts.error.c_str());
+      std::fflush(stderr);
+    }
   }
 
   void load() override {
@@ -96,14 +107,19 @@ class GpuBackend final : public sg::Backend {
     lm_bytes_.store(pipeline_.lm().weights_bytes());
     flow_bytes_.store(pipeline_.flow().weights_bytes());
     vae_bytes_.store(pipeline_.vae().weights_bytes());
-    std::fprintf(stderr, "[songgen] loaded (lm %s %.0f MiB, flow %s %.0f MiB, vae f32 %.0f MiB) in %.0f ms\n",
+    text_frontend_.try_load();
+    const sg::TextFrontend::Status ts = text_frontend_.status();
+    std::fprintf(stderr,
+                 "[songgen] loaded (lm %s %.0f MiB, flow %s %.0f MiB, vae f32 %.0f MiB, text=%s) in %.0f ms\n",
                  songgen::storage_name(storage_), double(lm_bytes_.load()) / k_mib, songgen::storage_name(storage_),
-                 double(flow_bytes_.load()) / k_mib, double(vae_bytes_.load()) / k_mib, ms_since(t));
+                 double(flow_bytes_.load()) / k_mib, double(vae_bytes_.load()) / k_mib,
+                 text_frontend_.loaded() ? ts.tokenizer_dir.string().c_str() : "unavailable", ms_since(t));
     std::fflush(stderr);
   }
 
   void release() override {
     CUDA_CHECK(cudaSetDevice(device_));
+    text_frontend_.release();
     pipeline_.release();
     lm_bytes_.store(0);
     flow_bytes_.store(0);
@@ -118,10 +134,10 @@ class GpuBackend final : public sg::Backend {
     std::vector<std::int32_t> vocal, bgm;
     nlohmann::json metrics = nlohmann::json::object();
 
-    if (r.source == sg::Source::conditions) {
+    if (r.source == sg::Source::text || r.source == sg::Source::conditions) {
       songgen::lm::Model& lm = pipeline_.lm();
       const songgen::lm::Config& lc = lm.config();
-      songgen::lm::Request lr = read_request(r, lc);
+      songgen::lm::Request lr = r.source == sg::Source::text ? build_text_request(r, lc, metrics) : read_request(r, lc);
       const auto t0 = Clock::now();
       songgen::lm::Result tokens;
       try {
@@ -181,8 +197,9 @@ class GpuBackend final : public sg::Backend {
       song.bgm = std::move(bgm);
     }
     const double audio_s = double(samples) / double(song.sample_rate);
+    const double cond_ms = metrics.value("cond_ms", 0.0);
     const double lm_ms = metrics.value("lm_ms", 0.0);
-    const double total_ms = lm_ms + flow_ms + vae_ms;
+    const double total_ms = cond_ms + lm_ms + flow_ms + vae_ms;
     metrics["flow_ms"] = flow_ms;
     metrics["vae_ms"] = vae_ms;
     metrics["windows"] = windows;
@@ -196,7 +213,12 @@ class GpuBackend final : public sg::Backend {
   }
 
   bool loaded() { return pipeline_.lm().loaded() && pipeline_.flow().loaded() && pipeline_.vae().loaded(); }
-  const sg::Limits& limits() const { return limits_; }
+  sg::Limits limits() {
+    sg::Limits lim = limits_;
+    text_frontend_.apply_to_limits(lim);
+    return lim;
+  }
+  void fill_text_health(nlohmann::json& j) { text_frontend_.fill_health(j); }
   const char* storage() const { return songgen::storage_name(storage_); }
   std::size_t lm_bytes() const { return lm_bytes_.load(); }
   std::size_t flow_bytes() const { return flow_bytes_.load(); }
@@ -204,6 +226,42 @@ class GpuBackend final : public sg::Backend {
   const fs::path& root() const { return root_; }
 
  private:
+  void apply_sampling(const sg::Request& r, const songgen::lm::Config& lc, songgen::lm::Request& lr) {
+    lr.frames = r.frames;
+    lr.seed = r.seed;
+    lr.sampling = songgen::lm::default_sampling(lc);
+    lr.sampling.cfg_coef = r.cfg;
+    if (r.temperature) lr.sampling.temperature = *r.temperature;
+    if (r.top_k) lr.sampling.top_k = *r.top_k;
+    if (r.top_p) lr.sampling.top_p = *r.top_p;
+    const std::size_t dim = std::size_t(lc.dim);
+    const int prefix_rows = int(std::max(lr.cond_prefix.size(), lr.uncond_prefix.size()) / dim);
+    const int rows = prefix_rows + 1 + lr.frames + lc.max_delay();
+    if (rows > pipeline_.lm().capacity())
+      sg::reject("the conditions (" + std::to_string(prefix_rows) + " rows) plus " + std::to_string(lr.frames) +
+                 " frames need " + std::to_string(rows) + " LM rows, more than the " +
+                 std::to_string(pipeline_.lm().capacity()) + " this server planned (--songgen-max-duration)");
+  }
+
+  songgen::lm::Request build_text_request(const sg::Request& r, const songgen::lm::Config& lc,
+                                          nlohmann::json& metrics) {
+    const auto t0 = Clock::now();
+    songgen::TextPrompt tp{r.style, r.lyrics, r.instrumental, r.mode == sg::Mode::bgm};
+    songgen::ConditionRows rows = text_frontend_.encode_or_reject(tp, r.cfg != 1.0);
+    metrics["cond_ms"] = ms_since(t0);
+    metrics["cond_rows"] = rows.rows;
+    metrics["desc_tokens"] = rows.desc_tokens;
+    metrics["type_tokens"] = rows.type_tokens;
+    songgen::lm::Request lr;
+    lr.cond_prefix = std::move(rows.cond_prefix);
+    lr.cond_track = std::move(rows.cond_track);
+    lr.uncond_prefix = std::move(rows.uncond_prefix);
+    lr.uncond_track = std::move(rows.uncond_track);
+    lr.banned_mixed = std::move(rows.banned_mixed);
+    apply_sampling(r, lc, lr);
+    return lr;
+  }
+
   // The conditions file -> an LM request; a file the LM cannot take is the client's error (HTTP 400).
   songgen::lm::Request read_request(const sg::Request& r, const songgen::lm::Config& lc) {
     std::error_code ec;
@@ -215,29 +273,17 @@ class GpuBackend final : public sg::Backend {
     } catch (const std::exception& e) {
       sg::reject(std::string("'conditions_path': ") + e.what());
     }
-    lr.frames = r.frames;
-    lr.seed = r.seed;
-    lr.sampling = songgen::lm::default_sampling(lc);
-    lr.sampling.cfg_coef = r.cfg;
-    if (r.temperature) lr.sampling.temperature = *r.temperature;
-    if (r.top_k) lr.sampling.top_k = *r.top_k;
-    if (r.top_p) lr.sampling.top_p = *r.top_p;
-    if (lr.sampling.cfg_coef != 1.0 && lr.uncond_prefix.empty() && !lr.cond_prefix.empty())
+    if (r.cfg != 1.0 && lr.uncond_prefix.empty() && !lr.cond_prefix.empty())
       sg::reject("'cfg_scale' != 1 needs uncond_prefix / uncond_track rows in the conditions file (or send "
                  "\"cfg_scale\": 1)");
-    const std::size_t dim = std::size_t(lc.dim);
-    const int prefix_rows = int(std::max(lr.cond_prefix.size(), lr.uncond_prefix.size()) / dim);
-    const int rows = prefix_rows + 1 + lr.frames + lc.max_delay();
-    if (rows > pipeline_.lm().capacity())
-      sg::reject("the conditions (" + std::to_string(prefix_rows) + " rows) plus " + std::to_string(lr.frames) +
-                 " frames need " + std::to_string(rows) + " LM rows, more than the " +
-                 std::to_string(pipeline_.lm().capacity()) + " this server planned (--songgen-max-duration)");
+    apply_sampling(r, lc, lr);
     return lr;
   }
 
   int device_ = 0;
   fs::path root_;
   songgen::Storage storage_ = songgen::Storage::bf16;
+  sg::TextFrontend text_frontend_;
   songgen::PipelineOptions options_;
   sg::Limits limits_;
   songgen::Pipeline pipeline_;
@@ -302,7 +348,7 @@ std::unique_ptr<SonggenServer, SonggenServerDeleter> create_songgen_server(const
 
 nlohmann::json songgen_health(SonggenServer& srv, const std::string& gpu_name) {
   const Vram v = query_vram(srv.device);
-  const sg::Limits& lim = srv.backend->limits();
+  const sg::Limits lim = srv.backend->limits();
   const double lm_mib = double(srv.backend->lm_bytes()) / k_mib, flow_mib = double(srv.backend->flow_bytes()) / k_mib;
   const double vae_mib = double(srv.backend->vae_bytes()) / k_mib;
   nlohmann::json j = srv.service->health();
@@ -327,8 +373,7 @@ nlohmann::json songgen_health(SonggenServer& srv, const std::string& gpu_name) {
                    {"output_mode", "mixed"},
                    {"sample_rate", sg::k_sample_rate}};
   j["outputs"] = {"mixed", "vocal", "bgm", "separate"};
-  j["frontend"] = {{"conditions_path", true}, {"codes", true},          {"lyrics", false},
-                   {"description", false},    {"prompt_audio", false}};
+  srv.backend->fill_text_health(j);
   return j;
 }
 
@@ -407,7 +452,8 @@ nlohmann::json songgen_generate(SonggenServer& srv, const std::string& body_json
   reply["frames"] = song.frames;
   reply["finish"] = song.finish;
   reply["steps"] = request.steps;
-  if (request.source == sg::Source::conditions) reply["cfg_scale"] = request.cfg;
+  if (request.source != sg::Source::codes) reply["cfg_scale"] = request.cfg;
+  if (request.source == sg::Source::text) reply["instrumental"] = request.instrumental;
   reply["flow_cfg_scale"] = request.flow_cfg;
   reply["storage"] = srv.backend->storage();
   reply["reloaded"] = result.load_ms > 0.0;

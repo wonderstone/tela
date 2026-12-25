@@ -43,10 +43,17 @@ constexpr double k_min_peak_dbfs = -24.0;
 constexpr double k_max_peak_dbfs = -1.0;  // the hard ceiling; requests may only go stricter
 constexpr double k_default_peak_dbfs = k_max_peak_dbfs;
 
-enum class Source : std::uint8_t { conditions, codes };
+enum class Source : std::uint8_t { text, conditions, codes };
 enum class Mode : std::uint8_t { mixed, vocal, bgm, separate };
 
-inline const char* source_name(Source s) { return s == Source::codes ? "codes" : "conditions"; }
+inline const char* source_name(Source s) {
+  switch (s) {
+    case Source::text: return "text";
+    case Source::codes: return "codes";
+    case Source::conditions: break;
+  }
+  return "conditions";
+}
 
 inline const char* mode_name(Mode m) {
   switch (m) {
@@ -64,16 +71,21 @@ struct Limits {
   int vocal_codebook = 16384;                    // flow_septoken RVQ codebook sizes (codes lie in [0, size))
   int bgm_codebook = 16384;
   std::vector<std::string> allowed_roots;  // output and conditions paths must sit under one of these; none: no paths
+  bool text_frontend_ready = true;         // false when Qwen2 tokenizer files are missing (fail-closed on text)
+  std::string text_frontend_error;         // actionable message naming missing tokenizer files when !ready
 };
 
 struct Request {
   Source source = Source::conditions;
+  std::string style;                     // natural-language musical style / caption / description (Source::text)
+  std::string lyrics;                    // optional lyrics (Source::text; empty when instrumental)
+  bool instrumental = false;             // true: lyric-free '.' conditioning (Source::text)
   std::filesystem::path conditions;      // safetensors: cond_prefix / cond_track (+ uncond_*, banned_mixed)
   std::vector<std::int32_t> vocal, bgm;  // codes [frames] for Source::codes
   Mode mode = Mode::mixed;
-  int frames = 0;  // LM frames to generate (conditions) or the codes' length
+  int frames = 0;  // LM frames to generate (text / conditions) or the codes' length
   int steps = k_default_steps;
-  double cfg = k_default_cfg;            // LeLM CFG (conditions only)
+  double cfg = k_default_cfg;            // LeLM CFG (text / conditions only)
   double flow_cfg = k_default_flow_cfg;  // Flow1dVAE CFG
   std::optional<double> temperature, top_p;
   std::optional<int> top_k;
@@ -273,6 +285,28 @@ inline std::vector<std::int32_t> codes(const nlohmann::json& v, const char* key,
   return out;
 }
 
+inline bool is_blank(std::string_view s) {
+  for (char c : s)
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false;
+  return true;
+}
+
+inline const nlohmann::json* field_unique(const nlohmann::json& j, std::initializer_list<const char*> keys,
+                                          const char** which = nullptr) {
+  const nlohmann::json* hit = nullptr;
+  const char* hit_key = nullptr;
+  for (const char* key : keys) {
+    if (const nlohmann::json* v = field(j, key)) {
+      if (hit)
+        reject(std::string("send only one of '") + hit_key + "' or '" + key + "', not both");
+      hit = v;
+      hit_key = key;
+    }
+  }
+  if (which && hit_key) *which = hit_key;
+  return hit;
+}
+
 inline Mode parse_mode(const nlohmann::json& v, const char* key) {
   if (!v.is_string()) reject(std::string("'") + key + "' must be \"mixed\", \"vocal\", \"bgm\" or \"separate\"");
   const std::string m = lower(v.get<std::string>());
@@ -293,25 +327,39 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
   Request r;
   const int max_frames = static_cast<int>(std::floor(lim.max_duration_s * k_frame_rate + 1e-9));
 
-  // Text / audio inputs only the Python frontend (lyric tokenizer, description and prompt-audio conditioners) can turn
-  // into condition rows. Present in a request, they fail it: this server never fabricates conditioning.
-  const char* text_key = nullptr;
-  if (field_any(j,
-                {"lyrics", "lyric", "description", "descriptions", "prompt", "text", "style", "style_text", "genre",
-                 "prompt_audio", "prompt_audio_path", "auto_prompt", "auto_prompt_type"},
-                &text_key))
-    reject(std::string("'") + text_key +
-           "' needs the SongGeneration Python frontend (lyric tokenizer, description and prompt-audio conditioners), "
-           "and none is attached to this native server: send 'conditions_path' (safetensors with cond_prefix / "
-           "cond_track [/ uncond_prefix / uncond_track], written by tools/dump_songgen_parity.py --conditions) or "
+  // Prompt-audio conditioning still requires the reference audio encoder / Demucs frontend (not wired yet).
+  const char* audio_key = nullptr;
+  if (field_any(j, {"prompt_audio", "prompt_audio_path", "auto_prompt", "auto_prompt_type"}, &audio_key))
+    reject(std::string("'") + audio_key +
+           "' requires the prompt-audio encoder frontend (encode-s12k / Demucs), which is not attached to this server: "
+           "send natural-language 'style'/'caption'/'description' + optional 'lyrics', 'conditions_path', or "
            "'vocal_codes' + 'bgm_codes'");
+
+  const char* style_key = "style";
+  const nlohmann::json* style = detail::field_unique(
+      j, {"style", "caption", "description", "descriptions", "prompt", "text", "style_text", "genre"}, &style_key);
+  const char* lyrics_key = "lyrics";
+  const nlohmann::json* lyrics = detail::field_unique(j, {"lyrics", "lyric"}, &lyrics_key);
+  const nlohmann::json* instrumental = field(j, "instrumental");
+  const bool has_text = style != nullptr || lyrics != nullptr || instrumental != nullptr;
 
   const char* cond_key = "conditions_path";
   const nlohmann::json* cond = field_any(j, {"conditions_path", "conditions", "cond_path"}, &cond_key);
   const nlohmann::json* vocal = field(j, "vocal_codes");
   const nlohmann::json* bgm = field(j, "bgm_codes");
-  if (cond && (vocal || bgm)) reject("send '" + std::string(cond_key) + "' or 'vocal_codes' + 'bgm_codes', not both");
-  if (!cond && !vocal && !bgm) reject("'conditions_path' or 'vocal_codes' + 'bgm_codes' is required");
+  const bool has_codes = vocal != nullptr || bgm != nullptr;
+
+  const int sources = (has_text ? 1 : 0) + (cond ? 1 : 0) + (has_codes ? 1 : 0);
+  if (sources == 0)
+    reject("provide natural-language 'style'/'caption'/'description'/'lyrics', 'conditions_path', or 'vocal_codes' + "
+           "'bgm_codes'");
+  if (sources > 1)
+    reject("send only one source: natural-language text ('style'/'lyrics'), 'conditions_path', or 'vocal_codes' + "
+           "'bgm_codes'");
+
+  const char* mode_key = "output_mode";
+  if (const nlohmann::json* mode = field_any(j, {"output_mode", "output", "mode"}, &mode_key))
+    r.mode = detail::parse_mode(*mode, mode_key);
 
   const char* duration_key = "duration_s";
   const nlohmann::json* duration = field_any(j, {"duration_s", "duration", "seconds"}, &duration_key);
@@ -321,10 +369,7 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
   const nlohmann::json* top_k = field(j, "top_k");
   const nlohmann::json* top_p = field(j, "top_p");
 
-  if (cond) {
-    r.source = Source::conditions;
-    if (!cond->is_string()) reject("'" + std::string(cond_key) + "' must be a path string");
-    r.conditions = detail::checked_path(cond->get<std::string>(), cond_key, {".safetensors"}, lim.allowed_roots);
+  const auto parse_lm_knobs = [&] {
     const double fallback = std::min(k_default_duration_s, lim.max_duration_s);
     const double seconds = detail::number(duration, duration_key, k_min_duration_s, lim.max_duration_s, fallback);
     r.frames = static_cast<int>(std::lround(seconds * k_frame_rate));
@@ -332,6 +377,39 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
     if (temperature) r.temperature = detail::number(temperature, "temperature", 0.0, 5.0, 0.0);
     if (top_k) r.top_k = detail::integer(top_k, "top_k", 0, 100000, 0);
     if (top_p) r.top_p = detail::number(top_p, "top_p", 0.0, 1.0, 0.0);
+  };
+
+  if (has_text) {
+    if (!lim.text_frontend_ready)
+      reject(lim.text_frontend_error.empty()
+                 ? "natural-language text frontend unavailable: missing Qwen2 tokenizer files (expected vocab.json + "
+                   "merges.txt or tokenizer.json)"
+                 : lim.text_frontend_error);
+    r.source = Source::text;
+    if (style) {
+      if (!style->is_string()) reject("'" + std::string(style_key) + "' must be a string");
+      r.style = style->get<std::string>();
+    }
+    if (lyrics) {
+      if (!lyrics->is_string()) reject("'" + std::string(lyrics_key) + "' must be a string");
+      r.lyrics = lyrics->get<std::string>();
+    }
+    r.instrumental = detail::boolean(instrumental, "instrumental", false);
+    if (r.instrumental && !detail::is_blank(r.lyrics))
+      reject("'instrumental': true cannot be combined with non-empty '" + std::string(lyrics_key) + "'");
+    if (r.mode == Mode::bgm && !detail::is_blank(r.lyrics))
+      reject("'" + std::string(mode_key) + "': \"bgm\" cannot be combined with non-empty '" +
+             std::string(lyrics_key) + "'");
+    if (r.instrumental && r.mode == Mode::vocal)
+      reject("'instrumental': true cannot be combined with '" + std::string(mode_key) + "': \"vocal\"");
+    if (detail::is_blank(r.style) && detail::is_blank(r.lyrics))
+      reject("provide a non-empty 'style'/'caption'/'description' or 'lyrics'");
+    parse_lm_knobs();
+  } else if (cond) {
+    r.source = Source::conditions;
+    if (!cond->is_string()) reject("'" + std::string(cond_key) + "' must be a path string");
+    r.conditions = detail::checked_path(cond->get<std::string>(), cond_key, {".safetensors"}, lim.allowed_roots);
+    parse_lm_knobs();
   } else {
     if (!vocal || !bgm) reject(std::string("'") + (vocal ? "bgm_codes" : "vocal_codes") + "' is required as well");
     r.source = Source::codes;
@@ -352,9 +430,6 @@ inline Request parse_request(const nlohmann::json& j, const Limits& lim) {
     lm_only(top_p, "top_p");
   }
 
-  const char* mode_key = "output_mode";
-  if (const nlohmann::json* mode = field_any(j, {"output_mode", "output", "mode"}, &mode_key))
-    r.mode = detail::parse_mode(*mode, mode_key);
   r.steps = detail::integer(field(j, "steps"), "steps", 1, k_max_steps, k_default_steps);
   const char* flow_key = "flow_cfg_scale";
   r.flow_cfg = detail::number(field_any(j, {"flow_cfg_scale", "guidance_scale", "flow_guidance"}, &flow_key), flow_key,

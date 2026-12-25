@@ -37,6 +37,7 @@ template <class Map>
 struct VocabSax : nlohmann::json::json_sax_t {
   Map& vocab;
   int depth = 0;
+  std::size_t entries = 0;
   std::string current_key;
 
   explicit VocabSax(Map& v) : vocab(v) {}
@@ -45,11 +46,13 @@ struct VocabSax : nlohmann::json::json_sax_t {
   bool boolean(bool) override { return false; }
   bool number_integer(number_integer_t val) override {
     if (depth != 1) return false;
+    ++entries;
     vocab.emplace(std::move(current_key), std::int32_t(val));
     return true;
   }
   bool number_unsigned(number_unsigned_t val) override {
     if (depth != 1) return false;
+    ++entries;
     vocab.emplace(std::move(current_key), std::int32_t(val));
     return true;
   }
@@ -577,6 +580,9 @@ struct TokenizerJsonSax : nlohmann::json::json_sax_t {
   bool in_merges = false;
   bool in_merge_pair = false;
   int merge_rank = 0;
+  std::size_t vocab_entries = 0;
+  std::size_t merge_entries = 0;
+  std::string model_type;
   std::string merge_a, merge_b;
   int merge_elem = 0;
 
@@ -590,21 +596,24 @@ struct TokenizerJsonSax : nlohmann::json::json_sax_t {
   }
   bool number_integer(number_integer_t val) override {
     if (in_added_obj && depth == 3 && key_d3 == "id") { cur_id = std::int32_t(val); has_id = true; }
-    else if (in_vocab && depth == 3) { vocab.emplace(std::move(key_d3), std::int32_t(val)); }
+    else if (in_vocab && depth == 3) { ++vocab_entries; vocab.emplace(std::move(key_d3), std::int32_t(val)); }
     return true;
   }
   bool number_unsigned(number_unsigned_t val) override {
     if (in_added_obj && depth == 3 && key_d3 == "id") { cur_id = std::int32_t(val); has_id = true; }
-    else if (in_vocab && depth == 3) { vocab.emplace(std::move(key_d3), std::int32_t(val)); }
+    else if (in_vocab && depth == 3) { ++vocab_entries; vocab.emplace(std::move(key_d3), std::int32_t(val)); }
     return true;
   }
   bool number_float(number_float_t, const string_t&) override { return true; }
   bool string(string_t& val) override {
     if (depth >= 2 && key_d1 == "pre_tokenizer" && val.find("\\p{M}") != std::string::npos) marks = true;
-    if (in_added_obj && depth == 3 && key_d3 == "content") {
+    if (in_model && depth == 2 && key_d2 == "type") {
+      model_type = val;
+    } else if (in_added_obj && depth == 3 && key_d3 == "content") {
       cur_content = std::move(val);
       has_content = true;
     } else if (in_merges && depth == 3 && !in_merge_pair) {
+      ++merge_entries;
       ranks.emplace(std::move(val), merge_rank++);
     } else if (in_merge_pair && depth == 4) {
       if (merge_elem == 0) merge_a = std::move(val);
@@ -659,6 +668,7 @@ struct TokenizerJsonSax : nlohmann::json::json_sax_t {
         std::string pair = merge_a;
         pair.push_back(' ');
         pair += merge_b;
+        ++merge_entries;
         ranks.emplace(std::move(pair), merge_rank++);
       }
       in_merge_pair = false;
@@ -678,6 +688,99 @@ struct TokenizerJsonSax : nlohmann::json::json_sax_t {
   }
   bool parse_error(std::size_t, const std::string&, const nlohmann::json::exception& ex) override { throw ex; }
 };
+
+constexpr std::size_t k_qwen2_base_vocab_size = 151643;
+constexpr std::size_t k_qwen2_base_merges_count = 151387;
+
+// Invariant anchors for Qwen2-7B base BPE (IDs 0..151642, merges 0..151386).
+constexpr std::array<std::pair<std::string_view, std::int32_t>, 13> k_qwen2_vocab_anchors = {{
+    {"!", 0},
+    {".", 13},
+    {"0", 15},
+    {"9", 24},
+    {"A", 32},
+    {"a", 64},
+    {"\xC4\x8A", 198},                                                   // Ċ
+    {"\xC4\xA0", 220},                                                   // Ġ
+    {"\xC4\xA0" "a", 264},                                               // Ġa
+    {"\xC4\xA0" "the", 279},                                             // Ġthe
+    {"\xC3\xA4\xC2\xBD\xC5\x82", 56568},                                 // ä½ł
+    {"\xC3\xA5\xC2\xA5\xC2\xBD", 52801},                                 // å¥½
+    {"\xC3\xA4\xC2\xB8\xC4\xB8\xC3\xA7\xC4\xB7\xC4\xAE", 99489},         // ä¸ĸçķĮ
+}};
+
+constexpr std::array<std::pair<std::string_view, int>, 12> k_qwen2_merge_anchors = {{
+    {"\xC4\xA0 \xC4\xA0", 0},
+    {"\xC4\xA0\xC4\xA0 \xC4\xA0\xC4\xA0", 1},
+    {"i n", 2},
+    {"\xC4\xA0 t", 3},
+    {"e r", 5},
+    {"a t", 10},
+    {"\xC4\xA0 C", 100},
+    {"ect or", 1000},
+    {"Int erval", 10000},
+    {"sl ash", 50000},
+    {"\xC3\xA4\xC2\xBA \xC2\xA1", 100000},
+    {"\xC3\xA2\xC2\xBD \xC4\xB9", 151386},
+}};
+
+constexpr std::array<std::pair<std::string_view, std::int32_t>, 3> k_qwen2_special_anchors = {{
+    {"<|endoftext|>", 151643},
+    {"<|im_start|>", 151644},
+    {"<|im_end|>", 151645},
+}};
+
+template <class VocabMap, class AddedMap>
+void validate_qwen2_base_bpe(const VocabMap& vocab, std::size_t vocab_entries,
+                             const std::unordered_map<std::string, int>& ranks, std::size_t merge_entries,
+                             const AddedMap& file_added,
+                             std::span<const std::pair<std::string_view, std::int32_t>> caller_added,
+                             std::string_view model_type, const std::filesystem::path& dir) {
+  const auto bad = [&](const std::string& reason) -> void {
+    throw std::runtime_error("tokenizer: Qwen2-7B base BPE validation failed in " + dir.string() + ": " + reason);
+  };
+  if (!model_type.empty() && model_type != "BPE")
+    bad("expected model.type 'BPE', got '" + std::string(model_type) + "'");
+  if (vocab.size() != k_qwen2_base_vocab_size || vocab_entries != k_qwen2_base_vocab_size)
+    bad("expected base vocab size " + std::to_string(k_qwen2_base_vocab_size) + ", got " +
+        std::to_string(vocab.size()) + " unique (" + std::to_string(vocab_entries) + " entries)");
+
+  std::vector<std::uint8_t> seen(k_qwen2_base_vocab_size, 0);
+  for (const auto& [piece, id] : vocab) {
+    if (id < 0 || std::size_t(id) >= k_qwen2_base_vocab_size)
+      bad("base vocab token '" + piece + "' has out-of-range id " + std::to_string(id));
+    if (seen[std::size_t(id)]++) bad("duplicate base vocab id " + std::to_string(id));
+  }
+  for (const auto& [piece, want_id] : k_qwen2_vocab_anchors) {
+    const auto it = vocab.find(piece);
+    if (it == vocab.end() || it->second != want_id)
+      bad("vocab anchor '" + std::string(piece) + "' expected id " + std::to_string(want_id) + ", got " +
+          (it == vocab.end() ? std::string("missing") : std::to_string(it->second)));
+  }
+
+  if (ranks.size() != k_qwen2_base_merges_count || merge_entries != k_qwen2_base_merges_count)
+    bad("expected " + std::to_string(k_qwen2_base_merges_count) + " BPE merges, got " + std::to_string(ranks.size()) +
+        " unique (" + std::to_string(merge_entries) + " entries)");
+  for (const auto& [pair, want_rank] : k_qwen2_merge_anchors) {
+    const auto it = ranks.find(std::string(pair));
+    if (it == ranks.end() || it->second != want_rank)
+      bad("merge anchor rank " + std::to_string(want_rank) + " mismatch (got " +
+          (it == ranks.end() ? std::string("missing") : std::to_string(it->second)) + ")");
+  }
+
+  for (const auto& [tok, want_id] : k_qwen2_special_anchors) {
+    if (const auto it = file_added.find(tok); it != file_added.end() && it->second.id != want_id)
+      bad("special token '" + std::string(tok) + "' expected id " + std::to_string(want_id) + ", got " +
+          std::to_string(it->second.id));
+  }
+  for (const auto& [tok, id] : caller_added) {
+    for (const auto& [special, want_id] : k_qwen2_special_anchors) {
+      if (tok == special && id != want_id)
+        bad("caller special token '" + std::string(tok) + "' expected id " + std::to_string(want_id) + ", got " +
+            std::to_string(id));
+    }
+  }
+}
 
 }  // namespace
 
@@ -743,6 +846,65 @@ Tokenizer Tokenizer::from_json_str(std::string_view json_text, bool add_h3_extra
   }
   tok.marks_ = sax.marks;
   tok.finalize(add_h3_extras, "tokenizer.json");
+  return tok;
+}
+
+Tokenizer Tokenizer::from_base_bpe(const std::filesystem::path& dir,
+                                   std::span<const std::pair<std::string_view, std::int32_t>> added_tokens) {
+  namespace fs = std::filesystem;
+  Tokenizer tok;
+  tok.vocab_.reserve(200000);
+  tok.ranks_.reserve(200000);
+  tok.added_map_.reserve(added_tokens.size() + 8);
+  std::error_code ec;
+  const fs::path vocab_path = dir / "vocab.json";
+  const fs::path merges_path = dir / "merges.txt";
+  const fs::path tok_json_path = dir / "tokenizer.json";
+  std::size_t vocab_entries = 0;
+  std::size_t merge_entries = 0;
+  std::string model_type;
+  std::unordered_map<std::string, AddedToken, StringHash, StringEq> file_added;
+  if (fs::is_regular_file(vocab_path, ec) && fs::is_regular_file(merges_path, ec)) {
+    const std::string json_buf = read_file(vocab_path);
+    VocabSax sax(tok.vocab_);
+    if (!nlohmann::json::sax_parse(json_buf, &sax) || sax.depth != 0)
+      throw std::runtime_error("tokenizer: malformed vocab.json in " + dir.string());
+    vocab_entries = sax.entries;
+    const std::string merges_buf = read_file(merges_path);
+    const std::string_view sv(merges_buf);
+    std::size_t pos = 0;
+    int rank = 0;
+    while (pos < sv.size()) {
+      std::size_t nl = sv.find('\n', pos);
+      if (nl == std::string_view::npos) nl = sv.size();
+      std::string_view line = sv.substr(pos, nl - pos);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      pos = nl + 1;
+      if (line.empty() || (rank == 0 && line.starts_with("#version:"))) continue;
+      ++merge_entries;
+      tok.ranks_.emplace(std::string(line), rank++);
+    }
+  } else if (fs::is_regular_file(tok_json_path, ec)) {
+    const std::string json_buf = read_file(tok_json_path);
+    TokenizerJsonSax sax(tok.vocab_, tok.ranks_, file_added);
+    if (!nlohmann::json::sax_parse(json_buf, &sax) || sax.depth != 0)
+      throw std::runtime_error("tokenizer: malformed tokenizer.json in " + dir.string());
+    vocab_entries = sax.vocab_entries;
+    merge_entries = sax.merge_entries;
+    model_type = std::move(sax.model_type);
+  } else {
+    throw std::runtime_error("tokenizer: missing Qwen2 BPE files (expected vocab.json + merges.txt or tokenizer.json) in " +
+                             dir.string());
+  }
+  validate_qwen2_base_bpe(tok.vocab_, vocab_entries, tok.ranks_, merge_entries, file_added, added_tokens, model_type,
+                          dir);
+  tok.marks_ = false;
+  for (const auto& [content, id] : added_tokens) {
+    if (content.empty() || id < 0)
+      throw std::runtime_error("tokenizer: invalid added token in " + dir.string());
+    tok.added_map_.insert_or_assign(std::string(content), AddedToken{id, true});
+  }
+  tok.finalize(false, dir.string());
   return tok;
 }
 
