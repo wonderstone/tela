@@ -1,4 +1,5 @@
 #include "h3/songgen_lm.h"
+#include "models/songgen/sampling.h"
 
 #include <algorithm>
 #include <chrono>
@@ -113,8 +114,6 @@ Result generate(Model& model, const Request& request) {
   if (prefix_rows + columns > model.capacity())
     fail("prefix + pattern (" + std::to_string(prefix_rows + columns) + " rows) exceeds the capacity " +
          std::to_string(model.capacity()));
-  const std::int32_t penalty_limit = std::int32_t(v - 1);  // tmp = min(len(bincount), code_size - 1): EOS is exempt
-
   Result res;
   res.code_depth = depth;
   const int slots = use_cfg ? 2 : 1;
@@ -142,14 +141,13 @@ Result generate(Model& model, const Request& request) {
     if (sp.record_window > 0 && sp.repetition_penalty != 1.0) {
       const float penalty = float(sp.repetition_penalty);
       for (int k = 0; k < depth; ++k) {
-        std::vector<char> seen(std::size_t(penalty_limit), 0);
+        std::vector<char> seen(std::size_t(v), 0);
         for (const auto& col : window) {
           const std::int32_t id = col[std::size_t(k)];
-          if (id >= 0 && id < penalty_limit) seen[std::size_t(id)] = 1;
+          if (id >= 0 && id < v) seen[std::size_t(id)] = 1;
         }
-        float* row = logits.data() + std::size_t(k) * v;
-        for (std::int32_t id = 0; id < penalty_limit; ++id)
-          if (seen[std::size_t(id)]) row[id] /= penalty;
+        std::span<float> row(logits.data() + std::size_t(k) * v, std::size_t(v));
+        penalize_repeats(row, seen, std::size_t(cfg.eos_token), penalty);
       }
     }
     for (std::int32_t id : request.banned_mixed)

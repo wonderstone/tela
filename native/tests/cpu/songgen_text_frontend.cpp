@@ -558,8 +558,9 @@ void verify_v1_conditioner(const fs::path& tmp, const fs::path& asset_tok, const
     }
   }
 
-  // Oracle for type_info block (rows 22..29): lowercased style "female, pop"
-  const std::vector<std::int32_t> t_ids = type_tok.encode("<|im_start|>female, pop");
+  // Oracle for type_info block (rows 22..29): lowercased, punctuated v1 style.
+  const std::vector<std::int32_t> t_ids = type_tok.encode("<|im_start|>female, pop.");
+  require(rows.type_tokens == static_cast<int>(t_ids.size()), "v1 style includes a terminal period");
   for (int t = 0; t < 8; ++t) {
     const int tok = t < static_cast<int>(t_ids.size()) ? t_ids[static_cast<std::size_t>(t)] : 151643;
     const int utok = t == 0 ? 151644 : 151643;
@@ -574,26 +575,34 @@ void verify_v1_conditioner(const fs::path& tmp, const fs::path& asset_tok, const
     }
   }
 
-  // v1 instrumental & BGM requests normalize description to explicit structural instrumental spans
-  // ([intro-short] ; [inst-medium] ; [inst-medium] ; [outro-short]) rather than v2-only '.'.
   const h3::songgen::ConditionRows inst = cond.encode({"Ambient Jazz", "", true, false}, false);
-  const std::vector<std::int32_t> want_inst_ids =
-      desc_tok.encode("<|im_start|>[intro-short] ; [inst-medium] ; [inst-medium] ; [outro-short]");
-  require(inst.uncond_prefix.empty() && inst.uncond_track.empty() &&
-              inst.desc_tokens == static_cast<int>(want_inst_ids.size()) && inst.desc_tokens > 2,
-          "v1 instrumental no-cfg encodes structural instrumental spans");
+  require(inst.uncond_prefix.empty() && inst.uncond_track.empty() && inst.desc_tokens == 2,
+          "v1 instrumental no-cfg encodes <|im_start|>.");
   for (int c = 0; c < 8; ++c) {
-    // Row 1 is [intro-short] (151649), struct_idx = 151649 - 151645 = 4.
-    const float want_intro = synth_val(1, 151649, c) + synth_val(2, 4, c);
-    require(std::fabs(inst.cond_prefix[8 + static_cast<std::size_t>(c)] - want_intro) < 1e-6f,
-            "v1 instrumental row 1 is [intro-short] (151649) + struct_idx 4");
+    const float want_period = synth_val(1, 13, c) + synth_val(2, 0, c);
+    require(std::fabs(inst.cond_prefix[8 + static_cast<std::size_t>(c)] - want_period) < 1e-6f,
+            "v1 instrumental row 1 is the '.' token with structure index 0");
   }
 
-  // v1 BGM mode also normalizes description to structural instrumental spans even if lyrics were passed.
   const h3::songgen::ConditionRows bgm = cond.encode({"Ambient Jazz", "[verse] ignored lyric", false, true}, false);
-  require(bgm.desc_tokens == inst.desc_tokens, "v1 bgm_mode matches v1 instrumental structural spans");
-  require(bgm.cond_prefix == inst.cond_prefix && bgm.cond_track == inst.cond_track,
+  require(bgm.desc_tokens == inst.desc_tokens && bgm.cond_prefix == inst.cond_prefix && bgm.cond_track == inst.cond_track,
           "v1 bgm_mode description/type_info rows match v1 instrumental rows");
+
+  const h3::songgen::ConditionRows style_only = cond.encode({"Ambient Jazz.  ", "", false, false}, false);
+  require(style_only.desc_tokens == inst.desc_tokens && style_only.cond_prefix == inst.cond_prefix &&
+              style_only.cond_track == inst.cond_track,
+          "v1 style-only uses '.' for lyrics and preserves the style's terminal period");
+
+  for (char punctuation : {'!', '?'}) {
+    const h3::songgen::ConditionRows punctuated = cond.encode({style + punctuation, lyrics, false, false}, false);
+    const auto ids = type_tok.encode(std::string("<|im_start|>female, pop") + punctuation);
+    require(punctuated.type_tokens == static_cast<int>(ids.size()), "v1 preserves existing sentence punctuation");
+    const std::size_t off = (22 + ids.size() - 1) * 8;
+    for (int c = 0; c < 8; ++c) {
+      require(std::fabs(punctuated.cond_prefix[off + c] - synth_val(3, ids.back(), c)) < 1e-6f,
+              "v1 type_info ends with the existing punctuation token");
+    }
+  }
 
   cond.release();
   require(!cond.loaded(), "release clears loaded state");
